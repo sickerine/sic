@@ -9,20 +9,38 @@ A search engine written from scratch in [Blood](https://github.com/anomalyco/blo
 <!-- short -->
 | sic against | Meilisearch | Elasticsearch |
 |---|---:|---:|
-| a typical search, typos allowed | **3.2× faster** | **4.3× faster** |
+| *short titles, typos allowed* | *1 million* | *1 million* |
+| a typical search | **3.2× faster** | **4.3× faster** |
 | answers a second, 16 clients | **3.5× more** | **3.7× more** |
-| memory at rest | **6.2× less** | **549× less** |
+| answers a second, 4,000 clients | **5.4× more** | **2.8× more** |
 | start to first answer | **12× faster** | **1,329× faster** |
+| memory at rest | **6.2× less** | **549× less** |
+| size of the program | **8.6× smaller** | **36× smaller** |
+| *papers with abstracts* | *100,000* | *10.3 million* |
 | loading, until all can be searched | **6.0× faster** | **1.4× faster** |
 | most memory while loading | **14× less** | **2.1× less** |
 | on disk | **27× smaller** | **2.7× smaller** |
 
-<sub>The first four rows: 1 million short titles, sic c9d9038f, Meilisearch 1.60.1 and Elasticsearch 9.5.5. The others: 100,000 papers against Meilisearch (sic nightly.19 and Meilisearch 1.60.1) and 10.3 million against Elasticsearch (sic 129870fd and Elasticsearch 9.5.5). The numbers themselves: [the first four rows](bench/load.md), [Meilisearch](bench/meilisearch.md), [Elasticsearch](bench/elasticsearch.md#five-runs-in-turns)</sub>
+<sub>[Titles](bench/load.md): sic c9d9038f, Meilisearch 1.60.1 and Elasticsearch 9.5.5. Papers: sic nightly.19 and Meilisearch 1.60.1 ([numbers](bench/meilisearch.md)), sic 129870fd and Elasticsearch 9.5.5 ([numbers](bench/elasticsearch.md#five-runs-in-turns)).</sub>
 <!-- end -->
 
 - **The same answers.** sic passes 1,174 of Meilisearch's own 1,180 tests and 1,763 of the 1,765 of its JavaScript SDK. In 54,000 ordinary searches every document, order, score and total was the same. [All results](conformance/README.md#results)
 - **100 million papers on one machine.** On 18 cores they loaded in 32 minutes with 1.9 GB of memory, and took up to 4.5 GB while the files were merged afterwards. [How it does with them](bench/goals.md#100-million-papers)
-- **Moving is quick.** A Meilisearch dump of 1 million papers takes 25 seconds to import, where Meilisearch needs 187. [How to move](server/README.md#moving-from-meilisearch)
+- **Moving is quick.** A Meilisearch dump of 1 million papers takes 25 seconds and 0.4 GB of memory to import. Meilisearch needs 187 seconds and 5.3 GB. [How to move](server/README.md#moving-from-meilisearch)
+
+<!-- large -->
+| 10.3 million papers | Elasticsearch | sic | sic is |
+|---|---:|---:|---:|
+| a question of 40 words ¹ | 110 ms | 5.09 ms | **22× faster** |
+| count all papers by author | 1,265 ms | 118 ms | **11× faster** |
+| count what a new filter finds | 3.33 ms | 1.04 ms | **3.2× faster** |
+| any of the words, with a filter ¹ | 5.59 ms | 1.90 ms | **2.9× faster** |
+| all words, ranked by BM25 ¹ | 1.59 ms | 0.77 ms | **2.1× faster** |
+| all words, typos allowed | 6.48 ms | 6.20 ms | **the same** |
+| each engine's default search | 3.48 ms | 5.55 ms | 1.6× slower |
+
+<sub>Typical times with files in memory, one search at a time. sic nightly.23 and Elasticsearch 9.5.5, the question of 40 words sic 23d108fb. ¹ With `/ask`, which is experimental and off by default. sic spreads a long question over all cores: in processor time it's 2.2 times ahead. [Every kind, the slow searches too, and with nothing in memory](bench/elasticsearch.md#five-runs-in-turns)</sub>
+<!-- end -->
 
 ## Running it
 
@@ -95,10 +113,20 @@ Give a search `boolean` in place of `q`, and it takes brackets, phrases, wildcar
 ```
 
 - **The total is always complete**, however many match.
-- **It's faster than Elasticsearch** in all 13 kinds we timed among 10.3 million papers, typically 2.1 to 6.3 times with files in memory.
 - **It reads searches from other databases** as they stand: Ovid, PubMed, Embase, Scopus, Web of Science, EBSCO, the Cochrane Library and the ACM Digital Library.
 
-[The language](boolean/README.md) · [All times, also where Elasticsearch is ahead](bench/boolean.md)
+<!-- few_boolean -->
+| 10.3 million papers | Elasticsearch | sic | sic is |
+|---|---:|---:|---:|
+| a phrase of common words, *of the* | 72.1 ms | 11.5 ms | **6.3× faster** |
+| a reviewer's search, 20 to 183 terms | 7.13 ms | 2.0 ms | **3.6× faster** |
+| two words with `NEAR/3` | 3.61 ms | 1.6 ms | **2.3× faster** |
+| 2 to 4 words with `AND` | 2.79 ms | 1.3 ms | **2.1× faster** |
+
+<sub>Typical times with files in memory. sic c9d9038f and Elasticsearch 9.5.5.</sub>
+<!-- end -->
+
+[The language](boolean/README.md) · [All 14 kinds, also where Elasticsearch is ahead](bench/boolean.md#how-they-compare)
 
 ## What each can do
 
@@ -128,7 +156,7 @@ Give a search `boolean` in place of `q`, and it takes brackets, phrases, wildcar
 
 ## Where sic still loses
 
-- **The default search among 10 million papers.** Elasticsearch typically answers in 3.5 ms and sic in 5.6. Elasticsearch takes papers with any of the words, sic looks for all of them first.
+- **The default search among 10 million papers**, by 1.6 times. Elasticsearch takes papers with any of the words, sic looks for all of them first.
 - **Its slowest searches.** In that race one in twenty took sic more than 21 ms, and Elasticsearch more than 8.8.
 - **Many features in one search.** Among a million records one in twenty of such searches takes sic 0.29 seconds or more, and Meilisearch 0.03.
 - **Common words in larger shops.** With 100,000 products one in twenty takes 2.7 ms or more, and 2.0 in Meilisearch.

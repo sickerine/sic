@@ -186,19 +186,49 @@ def short():
     many, papers, large = (json.load(open(kept(name))) for name in ("load", "meilisearch", "elasticsearch"))
     small, engines = papers["sets"]["openalex"], ("meilisearch", "elasticsearch")
     asked, rest = many["typos"], many["rest"]
-    rows = [("a typical search, typos allowed", ("faster", "slower"), False, lambda e: asked["1"][e]["typical"]),
+    rows = [("a typical search", ("faster", "slower"), False, lambda e: asked["1"][e]["typical"]),
             ("answers a second, 16 clients", ("more", "less"), True, lambda e: asked["16"][e]["a second"]),
+            ("answers a second, 4,000 clients", ("more", "less"), True, lambda e: asked["4000"][e]["a second"]),
+            ("start to first answer", ("faster", "slower"), False, lambda e: rest[e]["files in memory"]),
             ("memory at rest", ("less", "more"), False, lambda e: rest[e]["own"]),
-            ("start to first answer", ("faster", "slower"), False, lambda e: rest[e]["files in memory"])]
-    out = [[name, *(than(get("sic"), get(e), words, more) for e in engines)] for name, words, more, get in rows]
+            ("size of the program", ("smaller", "bigger"), False, lambda e: rest[e]["installed"])]
+    out = [["*short titles, typos allowed*", *["*1 million*"] * 2], *([name, *(than(get("sic"), get(e), words, more) for e in engines)] for name, words, more, get in rows),
+           ["*papers with abstracts*", f"*{small['documents']:,}*", "*10.3 million*"]]
     for k, name in (("load_seconds", "ready to search"), ("load_memory_bytes", "most memory"), ("disk_bytes", "on disk")):
         _, o, m = large["loads"][name]
         text = {"ready to search": "loading, until all can be searched", "most memory": "most memory while loading"}.get(name, name)
         out.append([text, than(small["sic"][k], small["meilisearch"][k], WORDS[name]), than(m, o, WORDS[name])])
     return "\n\n".join([
         table(["sic against", *(ENGINES[e] for e in engines)], out),
-        f"<sub>The first four rows: 1 million short titles, {versions(many, 'sic', *engines)}. The others: {small['documents']:,} papers against Meilisearch ({versions(papers, 'sic', 'meilisearch')}) "
-        f"and 10.3 million against Elasticsearch ({versions({'versions': large['versions']['loads']}, 'sic', 'elasticsearch')}). The numbers themselves: [the first four rows](bench/load.md), [Meilisearch](bench/meilisearch.md), [Elasticsearch](bench/elasticsearch.md#five-runs-in-turns)</sub>"])
+        f"<sub>[Titles](bench/load.md): {versions(many, 'sic', *engines)}. Papers: {versions(papers, 'sic', 'meilisearch')} ([numbers](bench/meilisearch.md)), "
+        f"{versions({'versions': large['versions']['loads']}, 'sic', 'elasticsearch')} ([numbers](bench/elasticsearch.md#five-runs-in-turns)).</sub>"])
+
+
+def chosen(searches, rows):
+    """Some kinds of search with files in memory, for the README: the typical times of Elasticsearch and sic, and how they compare."""
+    times = [(text, searches[name]["elasticsearch"]["warm"][0], searches[name]["sic"]["warm"][0]) for name, text in rows.items()]
+    return table(["10.3 million papers", "Elasticsearch", "sic", "sic is"], [[text, f"{number(o)} ms", f"{number(m)} ms", than(m, o)] for text, o, m in times])
+
+
+def large():
+    """Searches of 10.3 million papers against Elasticsearch, for the README. elasticsearch.md has the rest."""
+    all = json.load(open(kept("elasticsearch")))
+    of, long = ({"versions": all["versions"][k]} for k in ("searches", "long questions"))
+    return "\n\n".join([
+        chosen(all["searches"], {"BM25, a question of 40 words": "a question of 40 words ¹", "all records by author": "count all papers by author",
+                                 "how many match a new filter": "count what a new filter finds", "BM25, any word, with a filter": "any of the words, with a filter ¹",
+                                 "BM25, all words": "all words, ranked by BM25 ¹", "all words, typos allowed": "all words, typos allowed", "by default": "each engine's default search"}),
+        f"<sub>Typical times with files in memory, one search at a time. {versions(of, 'sic', 'elasticsearch')}, the question of 40 words {versions(long, 'sic')}. ¹ With `/ask`, which is experimental and off by default. "
+        "sic spreads a long question over all cores: in processor time it's 2.2 times ahead. [Every kind, the slow searches too, and with nothing in memory](bench/elasticsearch.md#five-runs-in-turns)</sub>"])
+
+
+def few_boolean():
+    """Four kinds of Boolean search against Elasticsearch, for the README. boolean.md has the rest."""
+    all = json.load(open(kept("boolean")))
+    return "\n\n".join([
+        chosen(best_of(all), {"phrases of common words": "a phrase of common words, *of the*", "search for a review, 20 to 183 terms": "a reviewer's search, 20 to 183 terms",
+                              "two words with NEAR/3": "two words with `NEAR/3`", "2 to 4 words joined by AND": "2 to 4 words with `AND`"}),
+        f"<sub>Typical times with files in memory. {versions(all, 'sic', 'elasticsearch')}.</sub>"])
 
 
 def meaning():
@@ -246,16 +276,18 @@ def elasticsearch():
         " ".join([versions(loads, "sic", "elasticsearch") + ".", *([all["loads note"]] if "loads note" in all else [])]), numbers])
 
 
+def best_of(all):
+    """The Boolean searches with Elasticsearch's better number: with some it's quicker in one segment, with others as its load leaves it, in 14."""
+    def best(row, way):
+        typical, slow = zip(*(row[s][way] for s in ("elasticsearch", "elasticsearch, 14 segments") if way in row.get(s, {})))
+        return [max(typical), None] if way == "clients" else [min(typical), min(slow)]
+    return {name: {**row, "elasticsearch": {way: best(row, way) for way in row["sic"]}} for name, row in all["searches"].items()}
+
+
 def boolean():
     all = json.load(open(kept("boolean")))
     days = [d for some in all["dates"].values() for d in some]
-    # Elasticsearch is quicker in one segment with some searches and as its load leaves it, in 14, with others. The better number counts.
-    states = ("elasticsearch", "elasticsearch, 14 segments")
-
-    def best(row, way):
-        typical, slow = zip(*(row[s][way] for s in states if way in row.get(s, {})))
-        return [max(typical), None] if way == "clients" else [min(typical), min(slow)]
-    compared, numbers = against({name: {**row, "elasticsearch": {way: best(row, way) for way in row["sic"]}} for name, row in all["searches"].items()})
+    compared, numbers = against(best_of(all))
     space = [("on disk", "GB", "on disk", all["disk_gb"]), *((f"most memory besides cached files, {who}, Elasticsearch with {heap} GB of heap", "MB", "most memory", all["memory_mb"][who]) for who, heap in (("one client", 2), ("16 clients", 4)) if who in all["memory_mb"])]
     cold = all.get("nothing in memory")
     return "\n\n".join([
@@ -357,7 +389,7 @@ def load():
 
 
 def write():
-    blocks = {"../README.md": {"short": short, "meaning": meaning},
+    blocks = {"../README.md": {"short": short, "large": large, "meaning": meaning, "few_boolean": few_boolean},
               "meilisearch.md": {"meilisearch": meilisearch, "facet_search": facet_search, "fetch": fetch},
               "elasticsearch.md": {"elasticsearch": elasticsearch},
               "boolean.md": {"boolean": boolean},
