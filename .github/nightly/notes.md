@@ -130,6 +130,7 @@ only the points that weren't there for the one before, of the others all. A poin
 - Searches of titles only for a very common or half-typed word take far less work since 0.1.0-nightly.30. The worst we knew, `in` with a score threshold of 0.6 among 10.3 million papers, took 0.36 s instead of 72.
 - A disk that's nearly full is used better since 0.1.0-nightly.30. If there's no room for the next merge sic makes a smaller one that fits, and if something else takes the room meanwhile it waits a minute instead of filling the disk again after each batch. A large upload that the disk refuses for a moment is written again: 0 of 10,503 failed on such a disk, and 2 of 10,457 with 0.1.0-nightly.28 (609a79ec).
 - Mended in 0.1.0-nightly.30: if merging another index took longer than a minute, one that had no room could wait for the next task or an hour until it was tried again.
+- A search whose files aren't in memory reads less from the disk since 0.1.0-nightly.30: a word is looked up without the first byte of each of its long lists. Among 93 million papers three of 17 searches got 5 to 7% faster, and nine stayed the same (8c504d245).
 
 ## What got slower
 
