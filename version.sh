@@ -43,15 +43,15 @@ SH
     chmod +x "$tmp/clang" &&
     SIC_CLANG="${BLOOD_CC:-clang}" BLOOD_CC="$tmp/clang" BLOOD_CPU=native blood build --release $lto sic.programs.worker.main -o "$tmp/encoder" &&
     test -f "$tmp/probed" &&
-    base64 -w0 "$tmp/encoder" > "$tmp/bytes" &&
-    bytes="$tmp/bytes" perl -pi -e 'if (/^const ENCODER: /) { open my $in, "<", $ENV{bytes} or die $!; my $data = <$in> or die; s/= ""/= "$data"/; }' "$file"
+    zstd -19 -q "$tmp/encoder" -o "$tmp/bytes" &&
+    bytes="$tmp/bytes" perl -pi -e 'if (/^const ENCODER: /) { open my $in, "<:raw", $ENV{bytes} or die $!; local $/; my $data = <$in> or die; my $n = length $data; $data =~ s/(.)/sprintf "\\x%02x", ord $1/ges; s/\[u8; 0\] = b""/[u8; $n] = b"$data"/ or die; }' "$file"
 }
 
 clean() {
   tile .None
   write
   if [ -n "$tmp" ]; then
-    perl -pi -e 's/^const ENCODER: str = ".*"/const ENCODER: str = ""/' "$file"
+    perl -pi -e 's/^const ENCODER: .*/const ENCODER: [u8; 0] = b""/' "$file"
     rm -f "$tmp/clang" "$tmp/encoder" "$tmp/probed" "$tmp/bytes"
     rmdir "$tmp"
   fi
