@@ -119,7 +119,8 @@ class Part:
 
     def renewed(self, uid, source):
         """A new Meilisearch and a new sic with the settings and documents that this index has now."""
-        state = (uid, len(self.steps), id(source))
+        written = self.count["written"]
+        state = (uid, written, id(source))
         if self.new[0] != state:
             for s in self.new[1]:
                 s.engine.stop()
@@ -128,7 +129,7 @@ class Part:
                 documents += more
             documents += more
             key = source.send("GET", f"/indexes/{uid}")[2]["primaryKey"]
-            servers = [Server(b, f"{self.folder}/new-{uid}-{len(self.steps)}-{i}", key=source.key) for i, b in enumerate(self.binaries[1:])]
+            servers = [Server(b, f"{self.folder}/new-{uid}-{written}-{i}", key=source.key) for i, b in enumerate(self.binaries[1:])]
             for s in servers:
                 for method, path, body in (("PATCH", f"/indexes/{uid}/settings", settings), ("POST", f"/indexes/{uid}/documents?primaryKey={key}", documents)):
                     task = s.wait(s.send(method, path, body)[2]["taskUid"])
@@ -812,7 +813,8 @@ def meaning(options):
                 r.random() < .7 and body.pop(k, None)
             body["hybrid"] = {"embedder": r.choice(["service", "service", "own"]), **r.choice([{}, {"semanticRatio": r.choice([0, .2, .5, .8, 1])}])}
             if body["hybrid"]["embedder"] == "own":
-                body["vector"] = vector(body["q"] or "nothing")
+                # Never quite a title, or the last bit of its score decides whether a hit is by its words or by its vector.
+                body["vector"] = vector(f"{body['q']} please")
             p.ask("POST", "/indexes/shop/search", {**body, "showRankingScore": True, **r.choice([{}, {}, {"retrieveVectors": True, "limit": 3}])})
             if r.random() < .2:
                 p.ask("POST", "/indexes/shop/similar", {"id": r.randrange(700), "embedder": r.choice(["service", "own"]), "limit": 8, **r.choice([{}, {"filter": "price < 100"}, {"showRankingScore": True}])})
