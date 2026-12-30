@@ -133,6 +133,8 @@ only the points that weren't there for the one before, of the others all. A poin
 - A search whose files aren't in memory reads less from the disk since 0.1.0-nightly.30: a word is looked up without the first byte of each of its long lists. Among 93 million papers three of 17 searches got 5 to 7% faster, and nine stayed the same (8c504d245).
 - The dearest searches in titles and with distinct values take far less work since 0.1.0-nightly.30. Measured among 10.3 million papers, in billions of processor instructions: the word `in` in titles with one paper for each year takes 5.4 instead of 16.9, and `analyzed de` in titles with a high ranking score threshold 6.6 instead of 14.9. Twelve Boolean searches with distinct values take 36% less together. The answers are the same (640a5d46b).
 - Boolean searches with `NEAR` that also count facets go through the matches once instead of twice since 0.1.0-nightly.30. The dearest one we know takes 9.4 billion processor instructions instead of 16.7 among 10.3 million papers, and 16 of them at once need 75 MiB of memory instead of 95 (246325cda).
+- When searches go round more indexes than stay open, 64 of them, the server no longer works between the searches since 0.1.0-nightly.30. Before, each opening made it look through all open indexes again (fd6895e45).
+- A backup is taken whatever the name of its file ends in since 0.1.0-nightly.30 (8d762d44f).
 
 ## What got slower
 
