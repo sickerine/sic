@@ -15,6 +15,8 @@ f.document(splitter, names, doc, { name => languages of the field }, mut out)
 - **`document`** appends `"_formatted":{..}`, `"_matchesPosition":{..}`, both or nothing, with a comma between them, and says whether it was anything.
 - The languages are the query's if it has some, else those of the field, as for indexing.
 
+A text is read as far as the crop needs: if all matches are for the same words of the query, up to the first that stands alone, for none after it can be better.
+
 Things that look odd are Meilisearch's: numbers become strings in `_formatted`, of several values of a field only the last with matches has places, and if every match is a phrase longer than the window the whole text can be shown.
 
 One of its faults isn't copied: the `length` of a match on Japanese with a long vowel after ッ, as in ラッーメン, is that of the whole word here, and three bytes less there.
