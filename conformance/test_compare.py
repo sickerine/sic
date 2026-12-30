@@ -59,3 +59,14 @@ class KnownDifferences(unittest.TestCase):
             edit = {"method": "POST", "path": "/indexes/a/documents/edit", "body": {"function": f"doc.{field} = {value}"}}
             self.assertEqual(bool(known([edit, fetch], missing)), dropped)
             self.assertIsNone(known([edit, fetch], [("body.total", 0, 1)]))
+
+    def test_scores_are_compared_even_after_enabling_attribute_proximity(self):
+        change = {"method": "PATCH", "path": "/indexes/a/settings", "body": {"proximityPrecision": "byAttribute"}}
+        for q in ("red", "red reed red"):
+            ask = {"method": "POST", "path": "/indexes/a/search", "body": {"q": q}}
+            for field in ("_rankingScore", "_rankingScoreDetails.proximity.score"):
+                self.assertIsNone(known([change, ask], [(f"body.hits[0].{field}", 1, 0.75)]))
+
+    def test_index_time_is_compared_after_an_edit(self):
+        edit = {"method": "POST", "path": "/indexes/a/documents/edit", "body": {"function": 'doc.remove("b")'}}
+        self.assertIsNone(known([edit], [("after./indexes.body.results[0].updatedAt", 2, 1)]))
