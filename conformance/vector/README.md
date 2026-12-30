@@ -54,6 +54,13 @@ lets its disk run full, and checks that every document is as it was sent last
 and has the vector that the model makes of it. Both start with the path of the
 server and can take the prepared file of the model.
 
+`large.py` does the same with segments large enough for lists of their own,
+4,096 vectors with the built-in model and 65,536 documents with vectors of
+clients. It kills the server while such segments are written, lets the disk run
+full, and restores a dump and a snapshot. Then documents, vectors and the share
+of the true 20 neighbors that searches find must be as without harm. Damage to
+a few rows of a list can be too little for it to notice.
+
 [embed/built_in.py](../embed/built_in.py) measures what the built-in models
 cost and find, over HTTP.
 

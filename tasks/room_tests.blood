@@ -1,0 +1,136 @@
+namespace sic.tasks
+
+/// Stands in for a disk that's asked for room. One kind leaves in the file that it refused all that there was, the other nothing.
+struct SmallDisk { free: u64, keeps: bool, no: u64 = 0 }
+
+fn SmallDisk.ask(mut d: SmallDisk, bytes: u64) -> Option<u64> {
+    if bytes + LEFT <= d.free { return .None }
+    d.no += 1
+    .Some(if d.keeps { d.free } else { 0 })
+}
+
+test "after one no it's known how much room there is, until that may have changed, and a yes always comes from the disk" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for keeps in [true, false] {
+        for way in 0..3 {
+            provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+                let e = Engine.open(Options { dir: "/db" })?
+                defer Engine.close(move e)
+                let d = SmallDisk { free: LEFT + 1 + r.below(1 << 36), keeps }
+                let bytes: u64 = d.free + r.below(1 << 36)
+                assert !e.finds_room(bytes) { n => d.ask(n) }
+                for turn in 0..2 {
+                    for _ in 0..20 {
+                        let less: u64 = 1 + r.below(bytes)
+                        let fits: bool = e.finds_room(less) { n => d.ask(n) }
+                        assert fits == (less + LEFT <= d.free) && (!keeps || d.no <= 1 + turn)
+                        // Nobody asks twice for what there was no room for.
+                        let no: u64 = d.no
+                        assert e.finds_room(less) { n => d.ask(n) } == fits
+                        assert d.no == no
+                    }
+                    // An upload takes some of it.
+                    d.free -= r.below(d.free)
+                }
+                // Now all of it would fit.
+                d.free = bytes + LEFT
+                assert !e.finds_room(bytes) { n => d.ask(n) }
+                match way {
+                    0 => std.sys.Clock.sleep(std.time.seconds(61)),
+                    1 => { assert !e.step()? },
+                    // As if the file that was the log before were still there.
+                    _ => {
+                        std.sys.Fs.write("/db/log.new", [])?
+                        assert e.asks(bytes) { b => e.finds_room(b) { n => d.ask(n) } }
+                    },
+                }
+                assert e.finds_room(bytes) { n => d.ask(n) }
+            }
+        }
+    }
+}
+
+/// A disk that refuses the first `left` writes, as a full one does or with another error, and counts all.
+priv layer FullDisk(left: Shared<Mutex<u64>>, tried: Shared<Mutex<u64>>, code: i32): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        Shared.with_mutex(tried) { mut n => n += 1 }
+        let refuses: bool = Shared.with_mutex(left) { mut n =>
+            let some = n > 0
+            n = n.saturating_sub(1)
+            some
+        }
+        if refuses { fail std.sys.IoError { kind: .Other { code }, path: "" } }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+test "what a full disk refuses of an upload is written once more after a moment, and nothing else is" {
+    for (refused, code) in [(0u64, std.os.ENOSPC), (1, std.os.ENOSPC), (2, std.os.ENOSPC), (1, std.os.EIO)] {
+        let (left, tried) = (Shared.new_mutex(refused), Shared.new_mutex(0u64))
+        defer { Shared.release_mutex(move left); Shared.release_mutex(move tried) }
+        provide { std.sys.MemFs, FullDisk(left, tried, code) } {
+            let fd = std.sys.Fs.open("/x", .Truncate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let began: u64 = std.perf.now_ns()
+            let result = try write_patiently(fd, 2, [1, 2, 3])
+            let full: bool = code == std.os.ENOSPC
+            assert (result is .Ok(_)) == (refused == 0 || full && refused == 1)
+            assert Shared.with_mutex(tried) { mut n => n } == if refused > 0 && full { 2 } else { 1 }
+            assert (std.perf.now_ns() - began >= A_MOMENT) == (refused > 0 && full)
+            if result is .Ok(_) { assert std.sys.Fs.read("/x")? == [0, 0, 1, 2, 3] }
+        }
+    }
+}
+
+/// A disk that writes at most half of what it's given, and refuses the write of which this many come up to it.
+priv layer Choppy(until: Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let refuses: bool = Shared.with_mutex(until) { mut n =>
+            let now = n == 1
+            n = n.saturating_sub(1)
+            now
+        }
+        if refuses { fail std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "" } }
+        std.sys.Fs.write_at(fd, at, bytes[..(bytes.len() + 1) / 2])?
+    }
+    ..
+}
+
+test "an upload of which a full disk takes only pieces and refuses one is whole and where it belongs" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let until: Shared<Mutex<u64>> = Shared.new_mutex(0)
+    defer Shared.release_mutex(move until)
+    provide { std.sys.MemFs, Choppy(until) } {
+        let fd = std.sys.Fs.open("/x", .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let want: Vec<u8> = []
+        for _ in 0..2 {
+            // That many bytes take ten writes.
+            let some: Vec<u8> = [r.below(256).to_u8() for _ in 0..1000]
+            Shared.with_mutex(until) { mut n => n = 1 + r.below(10) }
+            write_patiently(fd, want.len(), some)?
+            want.append_copy(some)
+        }
+        assert std.sys.Fs.read("/x")? == want
+    }
+}
+
+test "documents that go to a file because too many wait in the log are written once more too" {
+    let (left, tried) = (Shared.new_mutex(1u64), Shared.new_mutex(0u64))
+    defer { Shared.release_mutex(move left); Shared.release_mutex(move tried) }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        // As if so many waited there.
+        Shared.with_mutex(e.ledger.queue) { mut q => q.documents += MOST_LOGGED }
+        let file: str = e.new_file()
+        let line: Vec<u8> = std.bytes.of_str("{\"id\":1}\n")
+        let made = provide { FullDisk(left, tried, std.os.ENOSPC) } {
+            try e.enqueue(.Add { index: "films", file: file.clone(), count: 1, primary: .None, partial: false, create: true, new_index: true }, .None, line)
+        }
+        Shared.with_mutex(e.ledger.queue) { mut q => q.documents -= MOST_LOGGED }
+        assert made is .Ok(_)
+        assert Shared.with_mutex(left) { mut n => n } == 0 && std.sys.Fs.read(file)? == line
+    }
+}

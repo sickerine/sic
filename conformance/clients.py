@@ -11,7 +11,7 @@ Linux, where they share the machine's network. Sources
 come from GitHub, and what they need from the package servers of each language, into
 the folder that js.py uses and Docker volumes named sic-clients-*.
 
---table prints the README's table from what was written to FOLDER/meilisearch and FOLDER/sic, with
+--table prints the table of conformance/README.md from what was written to FOLDER/meilisearch and FOLDER/sic, with
 js.py's results in the folder javascript of each. The workflow clients.yml makes it for a nightly.
 """
 
@@ -128,7 +128,7 @@ CLIENTS = {
 }
 
 
-# In the order and with the names of the README.
+# In the order and with the names of conformance/README.md.
 TITLES = {
     "javascript": "JavaScript", "python": "Python", "php": "PHP", "ruby": "Ruby", "go": "Go", "java": "Java", "dotnet": ".NET",
     "rust": "Rust", "swift": "Swift", "dart": "Dart", "cli": "command line", "instantsearch": "InstantSearch, autocomplete",
@@ -229,7 +229,7 @@ def run(binary, client, folder):
 
 
 def table(folder):
-    """The README's table. Fails if a client wasn't tested with both servers, or with several versions of one."""
+    """The table of conformance/README.md. Fails if a client wasn't tested with both servers, or with several versions of one."""
     found, versions, missing = {}, {"meilisearch": set(), "sic": set()}, []
     for client in TITLES:
         for server, said in versions.items():
@@ -259,7 +259,7 @@ def main():
     parser.add_argument("binary", type=Path, nargs="?")
     parser.add_argument("clients", nargs="*", metavar="CLIENT", help=", ".join(CLIENTS))
     parser.add_argument("--out", type=Path, help="where to write what the suites print")
-    parser.add_argument("--table", type=Path, metavar="FOLDER", help="print the README's table instead")
+    parser.add_argument("--table", type=Path, metavar="FOLDER", help="print the table of conformance/README.md instead")
     options = parser.parse_args()
     if options.table:
         table(options.table)

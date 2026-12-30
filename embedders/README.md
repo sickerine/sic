@@ -87,3 +87,51 @@ Besides `model` only `documentTemplate` and `documentTemplateMaxBytes` can be
 set. The index keeps these vectors in [172 bytes](../vector/README.md) and
 runs the model again for `retrieveVectors`. Another `model` makes all of them
 again.
+
+On Linux x86-64 the release carries a second build of the encoder for processors
+with x86-64-v4 and AVX-512 VNNI. The server starts it on the first question
+or document of up to 2,048 bytes, including any prefix. Longer texts run in
+the server so a slow calculation does not have to start over after a timeout.
+It starts in a private directory under `/tmp` and removes the program
+and socket names once connected. No shell or second installation is needed.
+The encoder maps the same files as the server and releases them when it exits
+after a minute idle. Moving the data to a different processor needs no change.
+
+If the processor or operating system lacks the instructions, the server
+computes the vectors itself. It also does so when `/tmp` is read-only or
+mounted `noexec`, all streams are busy, or the encoder stops answering.
+A failed encoder is stopped and reaped. A new text can start it again after
+a minute.
+
+## What the built-in models cost
+
+| `model` | runs | for | licence | file |
+|---|---|---|---|---|
+| `english`, if none is given | [mdbr-leaf-ir](https://huggingface.co/MongoDB/mdbr-leaf-ir) | English | Apache 2.0 | 27 MB |
+| `multilingual` | [bekko-embedding-v1-a8m](https://huggingface.co/hotchpotch/bekko-embedding-v1-a8m) | many languages | MIT | 129 MB |
+
+The first index that names a model fetches it from the Hugging Face Hub into the folder `models` of the database. After that nothing leaves the computer. Until then, nothing is fetched, kept or shown.
+
+What to expect, with titles and abstracts of papers in English. In brackets: how many times as much as without a model.
+
+| | without | `english` | `multilingual` |
+|---|---|---|---|
+| 1,000 abstracts on one core | 0.43 s | 54 s (130×) | 42 s (99×) |
+| 1,000 abstracts on eight cores | 0.06 s | 7.6 s (130×) | 5.0 s (82×) |
+| a question | 0.7 ms | 7.5 ms (11×) | 6.0 ms (9×) |
+| a question, nothing in memory yet | 7.1 ms | 49 ms (7×) | 67 ms (9×) |
+| more on disk per document | | 200 bytes | 200 bytes |
+| nDCG@10, words alone | 17.3 | | |
+| nDCG@10, `semanticRatio` 0.5 | | 42.0 (2.4×) | 40.5 (2.3×) |
+| nDCG@10, by meaning alone | | 44.2 (2.6×) | 42.0 (2.4×) |
+
+- sic nightly.1 on 29 December 2026, the program that runs on any x86-64 processor with AVX2, on Zen 5 with other work going on. Loading on one core: medians of ten runs over 150 abstracts, from 51 to 61 s with `english` and from 36 to 56 s with `multilingual`. On eight cores: medians of five runs over 1,000 abstracts, from 7.2 to 7.9 s and from 4.8 to 5.3 s. Without a model a load is so short that the factors are rough. A question has `semanticRatio` 0.5: the median of 100, and of 15 with nothing in memory. With a model a document takes 185 to 223 bytes more, depending on the set.
+- [Built for AVX-512](../CONTRIBUTING.md), it makes the same vectors in less time: 1,000 abstracts took 19 s with `english` and 13 s with `multilingual` on one core, and 4.5 and 2.0 s on eight. That was on 27 December with 38d36f27, a trial build, as were the times in the next line.
+- The abstracts have about 310 tokens (pieces of words), and the time grows with the length: on one core a text of 32, 128 and 512 tokens took 5, 21 and 97 ms with `english`, and 4, 14 and 64 ms with `multilingual`.
+- `documentTemplateMaxBytes` is 400 unless you set it, as in Meilisearch: about 100 tokens, so a third of the time, and most of an abstract isn't read. `english` reads at most 512 tokens and `multilingual` 8,192.
+- Of the 200 bytes, 72 are read to find documents and 100 more for the best 200 of them. The rest is overhead.
+- nDCG@10 goes from 0 to 100 and is the mean over four public sets of questions with judged papers. The words are ranked by Meilisearch's rules, which want most words of a question to be there. [embed/quality.md](../embed/quality.md) has every set, other languages and larger collections.
+- In other languages than English use `multilingual`: `english` finds next to nothing in many of them.
+- A search reads the 196,608 vectors that promise most, wherever they are in the index, 20 to 30 MB. With fewer documents it reads all of them.
+
+Vectors that you send, or that any other embedder makes, are compared with every question as long as at most 65,536 documents may be found. With more, sic looks in lists for those that may be the nearest and compares only these, so the nearest are found approximately, as in Meilisearch: of the true nearest 20 among a million, sic finds 99% in 5 ms. Meilisearch finds 66% in 10 ms as it comes, and 95% in 143 ms if it's asked for 1,000 hits, the only way to make it look further (28 December 2026, sic's version not recorded; [how that was measured](../conformance/vector/clients.md)).

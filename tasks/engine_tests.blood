@@ -812,8 +812,8 @@ test "an interrupted join frees its space on the disk worker or before another j
             interrupted(e, seed)?
             if way == 0 {
                 assert !staged_join().is_empty()
-                assert e.asks(0, 1 << 20, { _ => staged_join().is_empty() }, false)
-                assert !e.lacks_room(.Some(0))
+                // What was known of the room is from before.
+                assert e.asks(1 << 20) { b => e.finds_room(b) { _ => if staged_join().is_empty() { .None } else { .Some(0) } } }
             } else if way == 1 {
                 assert !staged_join().is_empty()
                 e.hints.with { c => c.close() }
@@ -3237,20 +3237,20 @@ test "an index isn't merged without room, which is asked for again after a minut
             }
             let quiet = std.sync.WaitFlag.new()
             defer std.sync.WaitFlag.close(move quiet)
-            let asked = 0u64
-            for minute in 1..4 {
-                for _ in 0..3 {
-                    e.rest(quiet) { bytes =>
-                        let fits = !none && bytes < 50_000
-                        if !fits { asked += 1 }
-                        fits
-                    }
+            // How often the answer is no when it asks, which it does once a minute.
+            let first = 0u64
+            for minute in 0..3 {
+                for turn in 0..3 {
+                    let refused = 0u64
+                    e.rest(quiet) { bytes => !none && bytes < 50_000 || sic.index.refuse_room(mut refused) }
+                    if minute == 0 && turn == 0 { first = refused }
+                    assert refused == if turn == 0 { first } else { 0 }
                     std.sys.Clock.sleep(std.time.seconds(10))
                 }
                 assert segments(e, UIDS[0])? == 3 && segments(e, UIDS[1])? == if none { 3 } else { 1 }
-                assert asked == if none { 2 * minute } else { minute }
                 std.sys.Clock.sleep(std.time.seconds(31))
             }
+            assert first >= if none { 2 } else { 1 }
             idle(e)
             assert segments(e, UIDS[0])? == 1 && segments(e, UIDS[1])? == 1
         }
@@ -3282,16 +3282,17 @@ test "the log is told once that a merge waits for room, and again when it needs 
                 let _ = e.enqueue(.Add { index: "films", file, count: 1, primary: .None, partial: false, create: true, new_index: true }, .None)?
                 assert e.step()?
             }
-            let (fits, asked): (bool, Vec<str>) = (r.below(4) == 0, [])
+            let (fits, asked, no): (bool, Vec<str>, u64) = (r.below(4) == 0, [], 0)
             let bell = std.sync.WaitFlag.new()
             defer std.sync.WaitFlag.close(move bell)
             // If there's room, the merge is called off, so that the next one needs as much again.
             e.rest(bell) { bytes =>
                 asked.push(size_in_words(bytes + LEFT))
                 if fits { bell.notify_all() }
-                fits
+                fits || sic.index.refuse_room(mut no)
             }
-            assert asked.len() == 1
+            // After a no a smaller one is asked for, which the log needn't know.
+            assert asked.len() == 1 || !fits && !asked.is_empty()
             if fits { last = "" } else if last != asked[0] {
                 told += 1
                 last = asked[0].clone()
@@ -3301,6 +3302,179 @@ test "the log is told once that a merge waits for room, and again when it needs 
             if last != "" { for part in ["films", last.clone(), "/db"] { assert now[told - 1].contains(part) } }
             std.sys.Clock.sleep(std.time.seconds(61))
         }
+    }
+}
+
+test "a merge that has room is made once, and one that has none isn't begun, however often it's looked at" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let lines: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+    defer Shared.release_mutex(move lines)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), LogKept(lines) } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        for i in 0..8 + r.below(8) {
+            let file = write_lines(e, [object_of([("id", text("$i-$k")), ("name", text("a fox and ${r.next()}"))]) for k in 0..1 + r.below(40)])?
+            let _ = e.enqueue(.Add { index: "films", file, count: 1, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+            assert e.step()?
+        }
+        let quiet = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move quiet)
+        let (most, no, before) = (0u64, 0u64, segments(e, "films")?)
+        e.rest(quiet) { bytes => most = std.num.max(most, bytes); sic.index.refuse_room(mut no) }
+        assert most > 0 && segments(e, "films")? == before
+        // Now and then there's no room for anything.
+        let free: u64 = if r.below(3) == 0 { 0 } else { most / 3 + r.below(most / 3 * 2) }
+        let (left, files) = (0u64, whole_tree("/db")?)
+        for minute in 0..6u64 {
+            std.sys.Clock.sleep(std.time.seconds(61))
+            let (begun, refused) = (0u64, 0u64)
+            e.rest(quiet) { bytes =>
+                if bytes > free { return sic.index.refuse_room(mut refused) }
+                begun += 1
+                true
+            }
+            assert refused <= 100 && (refused > 0 || free > 0)
+            if minute == 0 {
+                left = segments(e, "films")?
+                assert (begun == 0 || free > 0) && left + begun <= before
+                if free > 0 { files = whole_tree("/db")? }
+            } else { assert begun == 0 }
+            // It's only looked at once a minute.
+            if refused > 0 { e.rest(quiet) { _ => true } }
+            assert segments(e, "films")? == left && whole_tree("/db")? == files
+        }
+        // What's told is how much the next one needs, which is less once others were made.
+        let told: u64 = Shared.with_mutex(lines) { mut l => l.len() }
+        assert told == 1 || free > 0 && told == 2
+    }
+}
+
+test "what's left to merge doesn't wait for a minute after a smaller merge that had room" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        for i in 0..30 + r.below(10) {
+            send(e, "films", i, std.text.join(["${r.next()}" for _ in 0..100], " "))?
+            while e.step()? { }
+        }
+        let quiet = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move quiet)
+        let (before, most, no, begun): (u64, u64, u64, u64) = (segments(e, "films")?, 0, 0, 0)
+        // Between batches it ends as soon as there are few enough. There's room for half of what it asks for first.
+        e.thin_out() { bytes =>
+            most = std.num.max(most, bytes)
+            bytes <= most / 2 || sic.index.refuse_room(mut no)
+        }?
+        let between: u64 = segments(e, "films")?
+        assert no > 0 && between < before
+        e.rest(quiet) { _ => begun += 1; true }
+        assert begun > 0 && segments(e, "films")? < between
+    }
+}
+
+test "a merge that somebody else takes the room of is only begun again after a minute, and other indexes don't wait for it" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let lines: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+    defer Shared.release_mutex(move lines)
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), LogKept(lines) } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        for i in 0..6u64 {
+            send(e, UIDS[i % 2], i, if i % 2 == 0 { std.text.join(["${r.next()}" for _ in 0..4000], " ") } else { "a fox" })?
+            while e.step()? { }
+        }
+        let quiet = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move quiet)
+        let films: u32 = (e.entry(UIDS[0]) ?? fail index_missing(UIDS[0])).dir
+        // So that only a merge can change its files.
+        e.settle_index(films)?
+        let folder: str = "/db/indexes/$films"
+        let files = whole_tree(folder)?
+        for minute in 0..3 {
+            for turn in 0..3 {
+                let used = 0u64
+                for bytes in whole_tree("/db")?.values() { used += bytes.len() }
+                let begun = 0u64
+                e.rest(quiet) { bytes =>
+                    let large = bytes > 100_000
+                    if large { begun += 1 }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: if large { used + 1 + r.below(bytes / 2) } else { 0 } })
+                    true
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                assert begun == if turn == 0 { 1 } else { 0 }
+                assert whole_tree(folder)? == files && segments(e, UIDS[1])? == 1
+                std.sys.Clock.sleep(std.time.seconds(10))
+            }
+            std.sys.Clock.sleep(std.time.seconds(31))
+        }
+        let told: Vec<str> = Shared.with_mutex(lines) { mut l => l.clone() }
+        assert told.len() == 1 && told[0].starts_with("Merging index \"films\" needs ")
+        idle(e)
+        assert segments(e, UIDS[0])? == 1 && all_texts(e, UIDS[0])?.len() == 3
+    }
+}
+
+test "a merge isn't begun with room that an upload has taken since, and the disk isn't asked for too much again and again" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for keeps in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db" })?
+            defer Engine.close(move e)
+            let count: u64 = 8 + r.below(8)
+            for i in 0..count {
+                send(e, "films", i, std.text.join(["${r.next()}" for _ in 0..500 + r.below(1000)], " "))?
+                while e.step()? { }
+            }
+            let quiet = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move quiet)
+            let (most, no): (u64, u64) = (0, 0)
+            e.rest(quiet) { bytes => most = std.num.max(most, bytes); sic.index.refuse_room(mut no) }
+            std.sys.Clock.sleep(std.time.seconds(61))
+            let d = SmallDisk { free: LEFT + most / 3 + r.below(most / 3 * 2), keeps }
+            let (came, begun, early): (bool, u64, u64) = (false, 0, 0)
+            e.rest(quiet) { bytes =>
+                let fits: bool = e.finds_room(bytes) { n => d.ask(n) }
+                if fits {
+                    begun += 1
+                    if bytes + LEFT > d.free { early += 1 }
+                }
+                if !came && !fits {
+                    came = true
+                    d.free -= r.below(d.free - LEFT)
+                }
+                fits || sic.index.refuse_room(mut no)
+            }
+            assert came && early == 0 && (!keeps || d.no <= 2)
+            assert (segments(e, "films")? < count) == (begun > 0) && all_texts(e, "films")?.len() == count
+        }
+    }
+}
+
+test "a task that comes while a merge asks for room doesn't wait until it has asked for all smaller ones, and the merge isn't put off" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let lines: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+    defer Shared.release_mutex(move lines)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), LogKept(lines) } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        let count: u64 = 8 + r.below(8)
+        for i in 0..count {
+            send(e, "films", i, "a fox and ${r.next()}")?
+            while e.step()? { }
+        }
+        let bell = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move bell)
+        let (asked, comes): (u64, u64) = (0, 1 + r.below(3))
+        e.rest(bell) { _ =>
+            asked += 1
+            if asked == comes { bell.notify_all() }
+            false
+        }
+        assert asked == comes && segments(e, "films")? == count && Shared.with_mutex(lines) { mut l => l.is_empty() }
+        idle(e)
+        assert segments(e, "films")? == 1
     }
 }
 
@@ -3376,12 +3550,38 @@ test "a small index is put into one segment, but only once nothing came for long
         assert e.index_stats("a", false, true)?.contains("\"segmentsToMerge\":0}")
         let now: Option<u64> = .Some(std.sys.Clock.now())
         assert e.sleep(rung, { _ => true }, now).is_some() && segments(e, "a")? == 2
-        let (began, bytes) = (std.perf.now_ns(), e.scattered_bytes())
+        let (began, bytes, no) = (std.perf.now_ns(), e.scattered_bytes(), 0u64)
         // Without room it's tried again later in the same pause.
-        assert e.sleep(quiet, { _ => false }, now).is_some() && segments(e, "a")? == 2
+        assert e.sleep(quiet, { _ => sic.index.refuse_room(mut no) }, now).is_some() && segments(e, "a")? == 2
         std.sys.Clock.sleep(std.time.seconds(61))
+        // That it's due is told first, and only the next turn joins it.
+        let _ = e.nap(.None)
         assert e.sleep(quiet, { _ => true }, .Some(std.sys.Clock.now())).is_none() && segments(e, "a")? == 1
         assert bytes > 0 && std.perf.now_ns() - began >= 2 * bytes * FOR_A_BYTE
+    }
+}
+
+test "a small index that there was no room for has another turn in the same pause, however long the next one takes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        for uid in ["a", "b"] { uneven_segments(e, uid, 0)? }
+        let bell = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move bell)
+        e.tidy_up(bell, { _ => true })
+        let since: Option<u64> = .Some(std.sys.Clock.now())
+        std.sys.Clock.sleep(std.time.seconds(100))
+        let (asked, no): (u64, u64) = (0, 0)
+        let quiet: Option<u64> = e.sleep(bell, { _ =>
+            asked += 1
+            if asked == 1 { return sic.index.refuse_room(mut no) }
+            std.sys.Clock.sleep(std.time.nanos(AGAIN))
+            true
+        }, since)
+        assert asked == 2 && segments(e, "a")? == 2 && segments(e, "b")? == 1
+        assert quiet.is_some() && e.nap(quiet).0 == 0
+        std.sys.Clock.sleep(std.time.seconds(100))
+        assert e.sleep(bell, { _ => true }, quiet).is_none() && segments(e, "a")? == 1
     }
 }
 
@@ -3432,7 +3632,8 @@ test "an index opened during or just after the last join gets its turn in the sa
             let quiet = std.sync.WaitFlag.new()
             defer std.sync.WaitFlag.close(move quiet)
             e.tidy_up(quiet, { _ => true })
-            let since = e.sleep(quiet, { _ => !during || (segments(e, "b") ?? 0) == 2 }, .Some(std.sys.Clock.now()))
+            let no: u64 = 0
+            let since = e.sleep(quiet, { _ => !during || (segments(e, "b") ?? 0) == 2 || sic.index.refuse_room(mut no) }, .Some(std.sys.Clock.now()))
             assert segments(e, "a")? == 1
             if !during { assert segments(e, "b")? == 2 }
             e.tidy_up(quiet, { _ => true })
@@ -3457,11 +3658,12 @@ test "a small index is put into one segment though there's no room to merge anot
         let r = e.read("large")?
         let least: u64 = r.snapshot.stored()
         Reader.close(move r)
-        e.tidy_up(quiet, { bytes => bytes < least })
+        let no: u64 = 0
+        e.tidy_up(quiet, { bytes => bytes < least || sic.index.refuse_room(mut no) })
         assert segments(e, "large")? == 2 && segments(e, "small")? == 2
         // It isn't waited for the other's bytes as well.
         assert e.scattered_bytes() > 0 && e.scattered_bytes() < least / 4
-        let _ = e.sleep(quiet, { bytes => bytes < least }, .Some(std.sys.Clock.now()))
+        let _ = e.sleep(quiet, { bytes => bytes < least || sic.index.refuse_room(mut no) }, .Some(std.sys.Clock.now()))
         assert segments(e, "large")? == 2 && segments(e, "small")? == 1
     }
 }
@@ -3506,10 +3708,10 @@ test "an index that there was no room for is looked at again each minute, also w
         let bell = std.sync.WaitFlag.new()
         defer std.sync.WaitFlag.close(move bell)
         let quiet: Option<u64> = .Some(std.sys.Clock.now())
-        let (needs, slept) = (0u64, 0u64)
+        let (needs, slept, no) = (0u64, 0u64, 0u64)
         loop {
             // The small one isn't to be joined yet, so nobody asks whether there's room for it.
-            e.tidy_up(bell, { _ => false })
+            e.tidy_up(bell, { _ => sic.index.refuse_room(mut no) })
             assert segments(e, "large")? == 2 && segments(e, "small")? == 2
             let (wait, enough, frees) = e.nap(quiet)
             assert !frees
@@ -3520,6 +3722,78 @@ test "an index that there was no room for is looked at again each minute, also w
             slept += wait
         }
         assert needs > 2 * AGAIN
+    }
+}
+
+test "an index that was put off is due a minute later, also if merging another one takes longer" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let bell = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move bell)
+    for took in [1 + r.below(59), 60, 61 + r.below(1000)] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db" })?
+            defer Engine.close(move e)
+            for i in 0..12u64 {
+                send(e, UIDS[i % 2], i, if i % 2 == 0 { std.text.join(["${r.next()}" for _ in 0..4000], " ") } else { "a fox" })?
+                while e.step()? { }
+            }
+            // There's no room for the large one, and then the small one takes its time.
+            let (due, slow, late, no): (u64, bool, bool, u64) = (0, true, false, 0)
+            e.tidy_up(bell) { bytes =>
+                if bytes > 100_000 {
+                    if !slow { late = true }
+                    due = std.sys.Clock.now() + AGAIN
+                    return sic.index.refuse_room(mut no)
+                }
+                if slow { std.sys.Clock.sleep(std.time.seconds(took.to_i64())) }
+                slow = false
+                true
+            }
+            assert no > 0 && !late && !slow && segments(e, UIDS[0])? > 1 && segments(e, UIDS[1])? == 1
+            let wait: u64 = e.nap(.None).0
+            assert wait == due.saturating_sub(std.sys.Clock.now())
+            std.sys.Clock.sleep(std.time.nanos(wait))
+            assert !e.step()?
+            e.tidy_up(bell) { _ => true }
+            assert segments(e, UIDS[0])? == 1
+            // After at most one more look nothing is left to wait for.
+            let _ = e.nap(.None)
+            assert e.nap(.None).0 >= LONG_REST
+        }
+    }
+}
+
+test "an index that's refused room without a question waits no longer than the one that the disk was asked for" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let bell = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move bell)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        for i in 0..18u64 {
+            send(e, UIDS[i % 3], i, if i % 3 == 1 { "a fox" } else { std.text.join(["${r.next()}" for _ in 0..4000], " ") })?
+            while e.step()? { }
+        }
+        // The disk has too little room for the first one. While the small one is merged there's plenty again, but that isn't known yet when it's the turn
+        // of the last one.
+        let (began, free, slow, no): (u64, u64, bool, u64) = (std.sys.Clock.now(), LEFT + 100_000, true, 0)
+        for pass in 0..2 {
+            e.tidy_up(bell) { bytes =>
+                let fits: bool = e.finds_room(bytes) { n => if n + LEFT <= free { .None } else { .Some(free) } }
+                if !fits { return sic.index.refuse_room(mut no) }
+                if slow { std.sys.Clock.sleep(std.time.seconds(1 + r.below(59).to_i64())) }
+                slow = false
+                free = 1 << 40
+                true
+            }
+            if pass == 0 {
+                assert segments(e, UIDS[0])? > 1 && segments(e, UIDS[1])? == 1 && segments(e, UIDS[2])? > 1
+                std.sys.Clock.sleep(std.time.nanos(e.nap(.None).0))
+                assert !e.step()?
+            }
+        }
+        assert segments(e, UIDS[0])? == 1 && segments(e, UIDS[2])? == 1
+        assert std.sys.Clock.now() - began == AGAIN
     }
 }
 

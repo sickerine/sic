@@ -1,6 +1,72 @@
 # At rest and with many clients
 
-What sic, Meilisearch and Elasticsearch take while nobody asks, how long they take to start, and how many clients at once they serve. [load.py](load.py) measures it, and [readme.py](readme.py) writes the tables into the [README](../README.md#at-rest-and-with-many-clients).
+What sic, Meilisearch and Elasticsearch take while nobody asks, how long they take to start, and how many clients at once they serve. [load.py](load.py) measures it, and [readme.py](readme.py) writes the tables.
+
+1,000,000 Hacker News records, each server on 6 cores with 8 GB of memory and the clients on 2 others, medians of 5 rounds in turns. These are short titles, so the answers a second can't be compared with those of the 10.3 million papers in [elasticsearch.md](elasticsearch.md), searched on 8 cores. *At rest* is a server that has loaded them, answered one search and waits. Its memory is what only it has, without files that the system keeps in memory. Most of Elasticsearch's is the 2 GB heap that it was given, which it takes whole when it starts.
+
+<!-- load -->
+sic c9d9038f, Meilisearch 1.60.1 and Elasticsearch 9.5.5, 2026-12-28.
+
+| sic takes | than Meilisearch | than Elasticsearch |
+|---|---:|---:|
+| memory at rest | **6.2× less** | **549× less** |
+| memory at rest right after loading 1M records | **1.6× less** | **12× less** |
+| processor time at rest, a minute | **nothing** | **nothing** |
+| size of the program | **8.6× smaller** | **36× smaller** |
+| start to first answer | **12× faster** | **1,329× faster** |
+| the same, nothing in memory | **3.8× faster** | **289× faster** |
+| 4,000 silent connections | **8.3× less** | **5.8× less** |
+
+| sic answers a second | than Meilisearch | than Elasticsearch |
+|---|---:|---:|
+| 1 client | **2.7× more** | **3.7× more** |
+| 4 clients | **2.6× more** | **3.4× more** |
+| 16 clients | **3.5× more** | **3.7× more** |
+| 64 clients | **3.8× more** | **3.0× more** |
+| 256 clients | **4.1× more** | **3.0× more** |
+| 4,000 clients | **5.4× more** | **2.8× more** |
+| 256 clients, words as spelled | **8.6× more** | **3.6× more** |
+
+<details>
+<summary>All numbers</summary>
+
+|  | Meilisearch | Elasticsearch | sic |
+|---|---:|---:|---:|
+| memory at rest | 29.5 MB | 2,606 MB | **4.75 MB** |
+| memory at rest right after loading 1M records | 360 MB | 2,780 MB | **224 MB** |
+| processor time at rest, a minute | 73.1 ms | 573 ms | **0.0 ms** |
+| size of the program | 356 MB | 1,503 MB | **41.6 MB** |
+| start to first answer | 120 ms | 13,294 ms | **10.0 ms** |
+| the same, nothing in memory | 218 ms | 16,487 ms | **57.0 ms** |
+| 4,000 silent connections | 54.7 MB | 38.6 MB | **6.62 MB** |
+
+| answers a second | Meilisearch | Elasticsearch | sic |
+|---|---:|---:|---:|
+| 1 client | 885 | 643 | **2,379** |
+| 4 clients | 3,414 | 2,644 | **9,001** |
+| 16 clients | 7,817 | 7,450 | **27,340** |
+| 64 clients | 7,281 | 9,121 | **27,575** |
+| 256 clients | 6,490 | 8,925 | **26,517** |
+| 4,000 clients | 4,713 | 9,102 | **25,364** |
+| 256 clients, words as spelled | 5,800 | 13,795 | **50,157** |
+
+| a slow answer, ms | Meilisearch | Elasticsearch | sic |
+|---|---:|---:|---:|
+| 1 client | 1.59 | 2.78 | **0.9** |
+| 4 clients | 1.64 | 2.76 | **0.94** |
+| 16 clients | 3.09 | 4.31 | **1.16** |
+| 64 clients | 10.2 | 13.1 | **2.99** |
+| 256 clients | 42.3 | 36.0 | **10.7** |
+| 4,000 clients | 863 | 467 | **163** |
+
+</details>
+<!-- end -->
+
+sic is ahead in every row, but right after loading it holds 47 times as much memory as after a fresh start. That's still too much.
+
+Starting times differ from the older ones in [engines.md](engines.md): the clock now starts with the program instead of the script's own preparations, and stops at the first search that finds something in 1,000,000 records, not at the first sign of life with 31,944.
+
+After a crash sic reads from its log which prices and other numbers changed. In a shop with 2 million products and the longest log, 279,000 changes, the first search by price then took 119 ms instead of 62 ms, once.
 
 ## Repeat it
 

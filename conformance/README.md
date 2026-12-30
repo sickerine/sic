@@ -6,7 +6,7 @@ Four ways to find out how close a program is to Meilisearch 1.60.2. All take the
 |---|---|---|
 | `./run.sh BINARY [FILTER]` | Meilisearch's integration tests, and the tests of its search library, over HTTP | 1180 of 1180, 1 minute |
 | `./js.py BINARY [FILTER]` | the tests of the JavaScript SDK | 1765 of 1765, 1 minute |
-| `./clients.py BINARY [CLIENT ...]` | the tests of the other SDKs and of integrations | [the README's table](../README.md#client-test-results), an hour |
+| `./clients.py BINARY [CLIENT ...]` | the tests of the other SDKs and of integrations | [the table below](#client-test-results), an hour |
 | `./compare.py BINARY` | the same random questions to Meilisearch and the program | no new differences |
 
 `python3 markers.py MEILISEARCH BINARY` compares the byte limits on crop markers and highlight tags, including the errors when several things are wrong at once.
@@ -19,6 +19,48 @@ They need Python 3.9, git, and `cargo` (for `run.sh`), Node and `pnpm` (for `js.
 | `MEILISEARCH_SOURCE`, `MEILISEARCH_JS_SOURCE` | a folder with a clone to fetch from, instead of GitHub |
 | `MEILISEARCH_BINARY` | the Meilisearch 1.60.2 that `compare.py` compares with |
 | `SIC_START_SECONDS`, `SIC_REQUEST_SECONDS`, `SIC_TASK_SECONDS`, `SIC_TEST_SECONDS` | how long `run.sh` waits: 20, 60, 60 and 120. Lower ones save time while much is missing. |
+
+## Results
+
+| [Tests passed](https://github.com/sickerine/sic/actions/runs/52681198354) | Meilisearch 1.60.2 | sic nightly.26 | skipped by both |
+|---|---:|---:|---:|
+| Meilisearch's own tests¹ | 1,180 | 1,174 | 22 |
+| tests of its JavaScript SDK | 1,765 | 1,763 | 11 |
+
+| Same answers as Meilisearch 1.60.1 | sic | matches | compared |
+|---|---|---:|---:|
+| [ordinary searches](#ordinary-searches) | nightly.13 | **54,000** | 54,000 |
+| random hard searches, right and in time² | c2b819ed | 1,125 | 1,128 |
+
+- ¹ Of the 22 [tests left out](not-tested.md#1-skipped-when-running), 12 need Meilisearch's own files or its search queue, one tests nothing and Meilisearch's authors switched off nine. The goal is to pass all but the [differences on purpose](not-tested.md#4-where-sic-differs-on-purpose). The [JavaScript tests left out](js-left-out.txt) need the Enterprise Edition or a paid service.
+- ² Many features at once, on a million books, with sic c2b819ed. None is wrong: in the other 3 Meilisearch is the slow one, so that there's no whole answer to compare with.
+- Meilisearch's own tests and the JavaScript SDK ran on nightly.26, ordinary searches on nightly.13, hard searches on c2b819ed.
+
+### Client test results
+
+The tests of Meilisearch's SDKs and integrations [ran against both servers](https://github.com/sickerine/sic/actions/runs/52645124572/job/162921193743), Meilisearch 1.60.1 and sic nightly.25, on GitHub's Linux machines on 30 December 2026. **Bold** means as many tests passed with sic. The [count](#other-clients) leaves out 34 skipped tests on each server, including JavaScript tests that [need the Enterprise Edition or a paid service](js-left-out.txt).
+
+| Client | tests | pass with Meilisearch | pass with sic |
+|---|---:|---:|---:|
+| JavaScript | 1,765 | 1,765 | 1,763 |
+| Python | 407 | 405 | 404 |
+| PHP | 734 | 720 | **720** |
+| Ruby | 467 | 467 | 463 |
+| Go | 955 | 951 | 946 |
+| Java | 358 | 358 | **358** |
+| .NET | 580 | 580 | **580** |
+| Rust | 406 | 406 | **406** |
+| Swift | 273 | 273 | **273** |
+| Dart | 235 | 235 | **235** |
+| command line | 103 | 103 | **103** |
+| InstantSearch, autocomplete | 282 | 282 | **282** |
+| Rails | 175 | 175 | **175** |
+| Laravel Scout | 17 | 17 | **17** |
+| Symfony | 500 | 500 | **500** |
+
+Of 7,257 tests, 20 failed with both servers. Sixteen need the Enterprise Edition and four need a template feature missing from 1.60.1.
+
+Twelve more failed with sic. Four Go tests and their parent expect [4,096 bytes on disk](not-tested.md#1-skipped-when-running) where sic used 1,281. Two JavaScript tests ask for the documents of a task [after it has finished](not-tested.md#tests-that-fail-when-the-server-is-quick). One Python test expects to wait for a second poll and four Ruby tests expect a timeout.
 
 ## The tests of others
 
@@ -45,7 +87,7 @@ Each client's tests run in a container, at the commit and with the command and s
 
     gh workflow run clients.yml -f version=0.1.0-nightly.1
 
-Its summary is the README's table with both versions. What the tests said is kept for 30 days with the run.
+Its summary is [the table above](#client-test-results) with both versions. What the tests said is kept for 30 days with the run.
 
 ## Random comparison
 

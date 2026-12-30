@@ -9,6 +9,75 @@
 - **Typesense** is faster than sic in all nine kinds it can do when nothing is in the cache, because it holds its index in memory of its own.
 - **Tantivy**, a library asked without HTTP, is faster than every server when everything is in memory, and than sic in five of ten kinds when nothing is.
 
+## How they compare
+
+<!-- engines -->
+sic 3c485caa, and the others in the versions beside their names.
+
+| to load, sic is | ready to search | processor time | on disk |
+|---|---:|---:|---:|
+| Meilisearch 1.60.1 | **9.5× faster** | **16× less** | **14× smaller** |
+| Elasticsearch 9.5.5 | **6.0× faster** | **96× less** | **1.4× smaller** |
+| Manticore 32.1.3 | **1.5× faster** | **2.5× less** | **1.8× smaller** |
+| Quickwit 0.9.3 | **11× faster** | **2.3× less** | **the same** |
+| Typesense 30.2 | **10× faster** | **5.5× less** | **11× smaller** |
+| Vespa 8.804.15 | **36× faster** | **209× less** | **4.6× smaller** |
+| Tantivy 0.27.0 | **3.1× faster** | **2.8× less** | **1.3× smaller** |
+
+| to answer, sic is | one word | all words | misspelled | one word, nothing in memory |
+|---|---:|---:|---:|---:|
+| Meilisearch 1.60.1 | **2.3× faster** | **2.5× faster** | **2.6× faster** | **3.8× faster** |
+| Elasticsearch 9.5.5 | **6.6× faster** | **2.4× faster** | **4.3× faster** | **6.7× faster** |
+| Manticore 32.1.3 | **1.5× faster** | **1.3× faster** | – | 1.3× slower |
+| Quickwit 0.9.3 | **9.3× faster** | **6.8× faster** | – | **1.5× faster** |
+| Typesense 30.2 | **1.5× faster** | **1.08× faster** | **1.8× faster** | 2.4× slower |
+| Vespa 8.804.15 | **5.7× faster** | **3.5× faster** | – | **the same** |
+| Tantivy 0.27.0 | 2.8× slower | 6.6× slower | 2.3× slower | **1.06× faster** |
+
+Loading, and searching with nothing in memory: the middle of five rounds on 28 and 29 December, the engines in another order each time and with other work going on. With files in memory: one run of each engine, sic on 28 December and the others on 26 and 27 December. With nothing in memory, a round has 15 searches of a kind. Before each one the files are dropped from memory, and the engine is warm from other searches. What an engine keeps in memory of its own stays: Typesense holds its index there and hardly reads from the disk.
+
+<details>
+<summary>All numbers</summary>
+
+| loading | ready to search | processor time | on disk |
+|---|---:|---:|---:|
+| sic | **0.27 s** | **0.68 s** | **10.8 MB** |
+| Meilisearch 1.60.1 | 2.57 s | 10.7 s | 156 MB |
+| Elasticsearch 9.5.5 | 1.62 s | 65.6 s | 14.9 MB |
+| Manticore 32.1.3 | 0.41 s | 1.71 s | 19.7 MB |
+| Quickwit 0.9.3 | 3.09 s | 1.58 s | 10.9 MB |
+| Typesense 30.2 | 2.72 s | 3.79 s | 122 MB |
+| Vespa 8.804.15 | 9.74 s | 143 s | 49.2 MB |
+| Tantivy 0.27.0 | 0.83 s | 1.89 s | 13.7 MB |
+
+| typical time, ms | one word | all words | misspelled | one word, nothing in memory |
+|---|---:|---:|---:|---:|
+| sic | 0.45 | 0.53 | 0.46 | 4.55 |
+| Meilisearch 1.60.1 | 1.04 | 1.3 | 1.18 | 17.5 |
+| Elasticsearch 9.5.5 | 2.95 | 1.25 | 1.97 | 30.4 |
+| Manticore 32.1.3 | 0.66 | 0.68 | – | 3.43 |
+| Quickwit 0.9.3 | 4.18 | 3.62 | – | 6.94 |
+| Typesense 30.2 | 0.66 | 0.57 | 0.83 | 1.91 |
+| Vespa 8.804.15 | 2.57 | 1.84 | – | 4.47 |
+| Tantivy 0.27.0 | 0.16 | 0.08 | 0.2 | 4.82 |
+
+| slow time, ms | one word | all words | misspelled |
+|---|---:|---:|---:|
+| sic | 1.03 | 1.03 | 1.12 |
+| Meilisearch 1.60.1 | 1.45 | 2.18 | 2.11 |
+| Elasticsearch 9.5.5 | 3.3 | 2.3 | 2.29 |
+| Manticore 32.1.3 | 0.7 | 0.71 | – |
+| Quickwit 0.9.3 | 4.69 | 4.71 | – |
+| Typesense 30.2 | 4.95 | 1.02 | 1.64 |
+| Vespa 8.804.15 | 4.74 | 1.97 | – |
+| Tantivy 0.27.0 | 0.2 | 0.22 | 0.29 |
+
+</details>
+<!-- end -->
+
+- Tantivy is a library and was asked without HTTP, which the others weren't.
+- sic and Meilisearch always look for misspellings, the others only under *misspelled*. A dash is what an engine can't do the way it was set up. Manticore has an option for misspelled words that wasn't.
+
 ## Loading
 
 |  | searchable, s | settled, s | processor, s | memory, MB | on disk, MB | start, s |

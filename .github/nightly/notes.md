@@ -126,6 +126,10 @@ only the points that weren't there for the one before, of the others all. A poin
 - A search for a single letter takes less work since 0.1.0-nightly.29 where uploads are small and keep coming, because small files now keep which documents have a word that begins with it. With 24 small files beside a large one it needs 96% fewer processor instructions in a shop and 28% fewer among papers. Measured during development (31d9060).
 - Searches whose last word is a short beginning, next to a very common word, take less work since 0.1.0-nightly.29. 16 chosen for this took 2.9 seconds together instead of 8.1 among 10.3 million papers and 5.5 instead of 7.7 among 50 million. With none of the files in memory at the start, one of them took 387 ms on average instead of 777. Usual searches hardly change (1142483 against 29a5908).
 - New prices for a few products write much less to the disk since 0.1.0-nightly.29. If the new values are ones that other products already have, 50 changes among 900,000 products write 15 KB instead of 170 and can be searched after 1.95 ms instead of 2.45. A single change takes 0.69 ms as before and writes 12 KB instead of 31 (4318a00 against 0.1.0-nightly.28).
+- The built-in models work about twice as fast since 0.1.0-nightly.30 on Linux with a processor that has AVX-512 VNNI. With 16 people asking at once a question becomes a vector in 4.0 ms instead of 8.1 with `english` and in 2.7 instead of 4.8 with `multilingual`. A thousand papers load in 2.0 s instead of 3.1, and in 1.7 instead of 2.3. sic starts a second program of its own for that, which ends after a minute without work. The vectors are the same to the bit (363fa24a8).
+- Searches of titles only for a very common or half-typed word take far less work since 0.1.0-nightly.30. The worst we knew, `in` with a score threshold of 0.6 among 10.3 million papers, took 0.36 s instead of 72.
+- A disk that's nearly full is used better since 0.1.0-nightly.30. If there's no room for the next merge sic makes a smaller one that fits, and if something else takes the room meanwhile it waits a minute instead of filling the disk again after each batch. A large upload that the disk refuses for a moment is written again: 0 of 10,503 failed on such a disk, and 2 of 10,457 with 0.1.0-nightly.28 (609a79ec).
+- Mended in 0.1.0-nightly.30: if merging another index took longer than a minute, one that had no room could wait for the next task or an hour until it was tried again.
 
 ## What got slower
 
@@ -148,12 +152,14 @@ only the points that weren't there for the one before, of the others all. A poin
 - Among 20,000 papers with five files of 50 more beside them, 13 of 44 common words with a space after them need 1 to 5% more processor instructions since 0.1.0-nightly.28, such as `this`. In the same place `the` needs 79% fewer (9513d5f).
 - Ten new prices sent at once take 1.59 ms to be searchable with 0.1.0-nightly.29 instead of 1.12 among 900,000 products, and write a quarter as much to the disk (4318a00).
 - Uploads of 32 to 100 documents need 0.5 to 1.9% more processor instructions since 0.1.0-nightly.29, because their files now keep more about single letters (31d9060).
+- With a built-in model the first question with nothing in memory takes 9 to 11% longer since 0.1.0-nightly.30 on processors with AVX-512 VNNI, 41 ms instead of 38 with `english`, because the second program starts then. While documents load the two hold 186 MB together instead of 119, and 383 instead of 301 with `multilingual` (363fa24a8).
 
 ## Known faults
 
+- If documents change without a pause for minutes, sic gets slower and slower. With 2,000 price changes a second among 2 million products a new price was found after 47 ms in the first minute and after 716 in the tenth, and a search took 56 ms instead of 8.
 - A search can give missing or garbled documents without an error if a file was damaged on disk and sic hasn't checked it yet.
 - A nested Boolean `NEAR` can still run out of memory if an inner expression has many matching pairs in one document.
 - If the same field appears both as a dotted name and inside an object, changing the searchable fields can still give different matches or scores from rebuilding the index.
 - Scores for `typo` and `proximity`, the order and even which hits appear on the page can still differ from Meilisearch when words can be joined or split, with synonyms of several words, or with a different order of the ranking rules.
-- On ext4, an upload that arrives while a disk is nearly full can fail with `no_space_left_on_device` although it would fit. That happens in the moment, 5 to 31 ms once a minute, in which sic asks whether there's room to join files and there isn't. Its sender gets the error, and nothing that was accepted is lost. We saw it in a trial that asked far more often than sic does.
+- On ext4, a small upload, up to 1 MB, that arrives while a disk is nearly full can fail with `no_space_left_on_device` although it would fit. That happens in the moment, up to a tenth of a second about once a minute, in which sic asks whether there's room to merge.
 - The TLS library is still at an early stage and hasn't been audited. Use a proxy for anything important.
