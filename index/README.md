@@ -283,6 +283,20 @@ spellings in one piece. `keep_whole` keeps exactly the rows with all of
 these. A different occurrence can supply each one. With `sized` the caller
 says that every row has a field of that length.
 
+At 4,096 documents a list has four bytes before the form byte. Subtract
+them before deriving skip widths from the dictionary. The first two
+give the least and greatest positions within a field, both capped at 255.
+A greatest position of 255 allows any higher one. Then come a mask of
+possible field numbers and one of field lengths in words, with bit zero
+for lengths above seven. A zero field mask means the range is unknown.
+
+The writer collects these while checking the blocks on uploads and joins.
+Each column in row order stands for every field and length seen there,
+including when another field is missing. Once fewer than one in eight
+rows so far have the word at a block boundary, tracking ends for that list.
+`include_range` widens the caller's range across lists, including removed
+rows. If it returns false, discard the result.
+
 For lists of at least 128 documents, the writer uses spare codes in each block's
 width byte. With one searchable field a block can rule out position zero.
 With more fields a block can rule out whole fields, or matches in both the
