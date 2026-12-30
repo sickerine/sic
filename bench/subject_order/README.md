@@ -34,7 +34,7 @@ python3 sort.py subjects manifest.json FILES SORTED
 python3 ../all_papers.py WORK SERVER --sorted SORTED
 ```
 
-- **Order:** 1.5 million papers from all subjects come first, so that sic learns from all kinds how to pack papers. The others follow by subject.
+- **Order:** 3 million papers from all subjects come first, in files of 125,000, so that sic learns from all kinds how to pack papers. The others follow by subject, in files of 30,000. After larger ones sic joins 1.5 million papers and more at once and learns from them, and then packs the next subjects like these few.
 - **Time:** 689,031 papers in two files, 508 MB packed, take 21 to 24 seconds of one core of a Ryzen 9 9950X3D2, reading and writing included. The same papers sorted have 388 MB.
 - **The subjects aren't quite those of `order.py`:** words are split as sic does, and the papers to learn from come from all over the files. The first papers of a file aren't like the rest.
 - **The papers are those of `../openalex.py`,** compared one by one, except where an abstract lists a word twice. Python keeps only the last entry then, and `sort.py` all. That was so in 43 of 16,061 papers.

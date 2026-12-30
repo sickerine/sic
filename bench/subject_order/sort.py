@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Puts OpenAlex's papers in the order of their subjects, for all_papers.py --sorted. Nothing is unpacked or packed twice.
 
-    sort.py PROGRAM MANIFEST FILES OUT [--every N] [--cores N] [--papers N] [--order LIST]
+    sort.py PROGRAM MANIFEST FILES OUT [--every N] [--cores N] [--order LIST]
 
 PROGRAM is main.blood, built with `blood build --release sic.subjects.main`. MANIFEST is the snapshot's list and FILES a folder with its files, as
 openalex.py --keep leaves them; with --every each Nth from the second on. OUT gets the papers as openalex.py would make them.
 
 First 4,096 subjects are learned from 200,000 papers of some 100 files, the way order.py does. Then PROGRAM reads all files once, --cores (16) at a time,
-and packs their papers by subject, 4 GB of files to a batch. 1.5 million papers, evenly drawn from all, or an eighth if that's less, come before the first subject: sic learns how to pack
-papers for good from about the first million it gets, and papers of a few subjects would teach it too little. In the end OUT/plan.json says which parts of the batches make up the files to load, of about
---papers (100,000) each. all_papers.py puts them together without unpacking them, so OUT takes about as much room as FILES.
+and packs their papers by subject, 4 GB of files to a batch. 3 million papers, evenly drawn from all, or a quarter if that's less, come before the first subject: sic learns how to pack
+papers for good from the first one or two million it gets, and papers of a few subjects would teach it too little. In the end OUT/plan.json says which parts of the batches make up the files to load,
+of 125,000 papers each and then, by subject, of 30,000. all_papers.py puts them together without unpacking them, so OUT takes about as much room as FILES.
 
 The files are numbered in this order and loaded in it, or in that of the numbers in LIST, a JSON list of all of them. The same command with another LIST only changes that. If it's stopped, the same command goes on with the batches that are missing.
 
@@ -28,7 +28,11 @@ SAMPLE, BATCH = 200_000, 4_000_000_000
 # They are drawn from all over so many files or up to twice as many: the first papers of a file aren't like the others.
 LEARNED = 100
 # So many papers come first, whatever their subject.
-MIXED = 1_500_000
+MIXED = 3_000_000
+# So many are in a file to load, of these and of those that follow by subject. The more papers an upload has, the more sic joins at once after it, and from
+# 1.5 million on it learns from what it joins. By subject that would be a few subjects, and what comes next would be packed like them. After 30,000 papers it
+# joins about a million. After as few it would learn from too few in the beginning, and once more from all in the end.
+FIRST, SORTED = 125_000, 30_000
 # So many papers are kept as they are for all_searches.py.
 SAMPLED = 20_000
 
@@ -54,8 +58,8 @@ def learn(out):
     print(f"learned from {n:,} papers and {kept.sum():,} words", flush=True)
 
 
-def plan(out, files, batches, papers, order):
-    """Cuts the batches into files to load."""
+def plan(out, files, batches, rare, order):
+    """Cuts the batches into files to load. One in `rare` papers comes first."""
     parts = []
     for batch in range(batches):
         rows = np.fromfile(out / f"{batch:04}.index", "<u4").reshape(-1, 3).astype(np.int64)
@@ -70,9 +74,16 @@ def plan(out, files, batches, papers, order):
     found, wanted = int(parts[:, 2].sum()), sum(f["meta"]["record_count"] for f in files)
     if found != wanted:
         raise SystemExit(f"{found:,} papers instead of {wanted:,}")
+    first = parts[:, 0] == 0
+    mixed = int(parts[first, 2].sum())
+    # Batches that were there already are taken as they are.
+    if mixed != -(-found // rare):
+        raise SystemExit(f"{out} was sorted with {mixed:,} papers before the first subject, not {-(-found // rare):,}: sort into a new folder")
     # What a file to load would have had among the snapshot's bytes: all_papers.py reckons with those.
     share = sum(f["meta"]["content_length"] for f in files) / int(parts[:, 4].sum())
-    file = np.minimum((parts[:, 2].cumsum() - parts[:, 2]) // papers, max(1, found // papers) - 1)
+    before = parts[:, 2].cumsum() - parts[:, 2]
+    # Those that come first have numbers of their own, below 0.
+    file = np.where(first, -1 - before // FIRST, (before - mixed) // SORTED)
     cut = []
     for some in np.split(parts, np.flatnonzero(np.diff(file)) + 1):
         pieces = []
@@ -88,14 +99,13 @@ def plan(out, files, batches, papers, order):
     (out / "plan.new").write_text(json.dumps({"files": cut, "order": order}))
     os.replace(out / "plan.new", out / "plan.json")
     subjects = len(np.unique(parts[parts[:, 0] > 0, 0]))
-    print(f"{found:,} papers of {subjects:,} subjects in {len(cut):,} files to load, {int(parts[:, 4].sum()) / 1e9:.1f} GB", flush=True)
+    print(f"{found:,} papers of {subjects:,} subjects in {len(cut):,} files to load, {int(parts[:, 4].sum()) / 1e9:.1f} GB; {mixed:,} of them come first", flush=True)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("program"), p.add_argument("manifest", type=Path), p.add_argument("files"), p.add_argument("out", type=Path)
-    p.add_argument("--every", type=int), p.add_argument("--cores", type=int, default=16), p.add_argument("--papers", type=int, default=100_000)
-    p.add_argument("--order", type=Path)
+    p.add_argument("--every", type=int), p.add_argument("--cores", type=int, default=16), p.add_argument("--order", type=Path)
     a = p.parse_args()
     files, out = chosen(json.loads(a.manifest.read_text()), a.every), a.out
     missing = [f for f in files if not os.path.exists(kept_as(a.files, f))]
@@ -117,8 +127,9 @@ def main():
         (out / "sample").write_text("".join(lines[step // 2::step]))
         run("words", out / "sample", out / "sample", max(1, sum(f["meta"]["record_count"] for f in files[step // 2::step]) // SAMPLE))
         learn(out)
-    run("sort", out / "tree", out, out / "files", max(1, total // SAMPLED), max(8, total // MIXED))
-    plan(out, files, batch + 1, a.papers, a.order)
+    rare = max(4, total // MIXED)
+    run("sort", out / "tree", out, out / "files", max(1, total // SAMPLED), rare)
+    plan(out, files, batch + 1, rare, a.order)
 
 
 if __name__ == "__main__":
