@@ -14,8 +14,11 @@ Files of the snapshot that are in the FOLDER of --files aren't downloaded; with 
 --sorted loads the papers as subject_order/sort.py left them in a FOLDER, in the order it gave them, and downloads nothing. That has to be done with the same --every.
 Each file is sent alone, for how many papers an upload has decides how much sic joins after it.
 
-After each group it notes how many papers are in segments of 1.5 million and more, and how many of them sic learned from: that should be all. It stops
-when sic broke down, since it doesn't learn again before it's started anew.
+Each time sic starts, and after each group, it notes how many papers are in segments of 1.5 million and more, how many of them sic learned from, and how many
+models the segments have. Of sorted papers sic should only learn from those that come first, and have one model from then on. `starts` is how often it was
+started so far, and `gathered_seconds` how long the papers took before that. `idle_seconds` is how long sic had nothing to do since the last note, and
+`longest_idle` the most of it at once: from the end of the last upload that was there, or from its start, until the next one was there whole. What it joined
+in that time counts too, for that's when it learns. It stops when sic broke down, since it doesn't learn again before it's started anew.
 
 sic is only started once the papers of a group and of the next one are there, and gets the first of a group while it works on the last of the one before.
 In a pause it would join all it has and learn from that, whatever subjects it is.
@@ -31,13 +34,13 @@ each group as they were sent, for all_searches.py. large.py compares versions in
 
 It needs the internet, Linux and Python 3.8. All 465 million papers are 675 GB to download.
 """
-import argparse, glob, gzip, hashlib, json, multiprocessing, os, random, shutil, signal, sys, time, urllib.request
+import argparse, calendar, glob, gzip, hashlib, json, multiprocessing, os, random, shutil, signal, sys, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 # A process that's started from here also has the folder conformance in its path, with another large.py.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from bench import disk, start, stop, to_merge
+from bench import clock, disk, start, stop, to_merge
 from grow import Run, load, numbered, taken, write
 from large import NEW, OPENALEX, configure, program, short, tied, told_load, written
 from openalex import PLACE, chosen, dealt
@@ -153,6 +156,11 @@ def learned(store):
     return {"in_large": sum(p["docs"] for p in large), "learned_from": sum(p["docs"] for p in large if p["fitted"]), "models": len({p["model"] for p in pieces})}
 
 
+def moment(text):
+    """The seconds since 1970 of a time that sic tells."""
+    return calendar.timegm(time.strptime(text[:19], "%Y-%m-%dT%H:%M:%S")) + float(f"0{text[19:-1]}")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("work", type=Path), p.add_argument("sic"), p.add_argument("--every", type=int)
@@ -239,10 +247,17 @@ def main():
                     return
                 yield from arrived(i)
 
-        left = [set(group) for group in names]
+        left, waits, free = [set(group) for group in names], [], 0.0
+
+        def note(what, **more):
+            run.note(what, starts=state["starts"], idle_seconds=round(sum(waits), 1), longest_idle=round(max(waits, default=0), 1), **learned(store), **more)
+            waits.clear()
 
         def done(name):
             """Notes each group that sic has all of. By then it works on the next one."""
+            nonlocal free
+            waits.append(max(0, moment(tasks[name]["enqueuedAt"]) - free))
+            free = max(free, moment(tasks[name]["finishedAt"]))
             left[int(name.split("-")[0])].remove(name)
             while state["loaded"] < len(whole) and not left[state["loaded"]]:
                 i = state["loaded"]
@@ -253,7 +268,7 @@ def main():
                     run.save()
                 shutil.rmtree(here)
                 so_far = [f for g in whole[:i + 1] for f in g]
-                run.note(f"{packed(so_far) / 1e9:.1f} GB of files", of_all=share(so_far), **learned(store))
+                note(f"{packed(so_far) / 1e9:.1f} GB of files", of_all=share(so_far))
                 # Then sic packs all that comes like what it knows, until it's started anew.
                 if run.crashed or "Merging segments:" in (store / "log").read_text(errors="replace"):
                     raise SystemExit("sic broke down or couldn't join, and may have stopped learning: the same command goes on. WORK/store/log says more until then")
@@ -261,10 +276,12 @@ def main():
         try:
             # Whenever sic has nothing to do it joins what it has, however much that is, and learns from it. So it only starts once nothing keeps it waiting:
             # of the first group little may be left to send.
+            began = clock()
             for i in range(state["loaded"], min(state["loaded"] + 1 + min(a.ahead, 1), len(whole))):
                 arrived(i)
+            gathered = round(clock() - began, 1)
             process, client, _ = start(server, str(store), "--max-indexing-memory", a.memory, "--max-indexing-threads", str(cores))
-            guard = tied(process.pid)
+            guard, free = tied(process.pid), time.time()
             try:
                 configure(client, OPENALEX)
                 # Opening the store reclaims an interrupted join's files before the space check.
@@ -272,11 +289,12 @@ def main():
                 run.watch(process, client.port, sys.maxsize)
                 tasks = taken(client)
                 check_uploads(tasks, names[:state["loaded"]])
+                note("started", gathered_seconds=gathered)
                 load(process, client, coming(), tasks, done)
                 if state["loaded"] < len(whole):
                     raise SystemExit(f"less than {a.room:.0f} GB left: {state['loaded']} of {len(whole)} groups are loaded")
                 check_uploads(taken(client), names)
-                run.note("all can be searched")
+                note("all can be searched")
                 count = run.rest(process, client, expected)
                 if "Merging segments:" in (store / "log").read_text(errors="replace"):
                     raise SystemExit("a join failed during the final wait")
@@ -296,6 +314,7 @@ def main():
             fetching.join()
         write(work / "load.txt", told_load(found, state, state["files"], state["packed"], cores) + f"\n\nat rest, for the whole snapshot by the bytes of its files: {found['bytes'] * of_all / 1e9:.0f} GB\n"
             f"learned from {found['learned_from'] / 1e6:.1f} of {found['in_large'] / 1e6:.1f} million papers in large segments, {found['models']} models\n"
+            f"nothing to do for {sum(m.get('idle_seconds', 0) for m in state['marks']):.1f} s while loading, at most {max(m.get('longest_idle', 0) for m in state['marks']):.1f} s at once\n"
             f"all {found['succeeded']:,} uploads succeeded, {count:,} papers as expected, no join pending\n")
         write(rested, json.dumps(found))
     print((work / "load.txt").read_text(), flush=True)
