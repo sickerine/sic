@@ -68,6 +68,11 @@ store. A snapshot and its segment views must stay together with any cursors made
   `b.settings` replaces all indexing settings if supplied. The writer reindexes as needed. If only columns are to come
   or go, it writes each segment once more with the same keys, documents, words and vectors, and reads the documents
   only for the new columns. See [recolumn.blood](recolumn.blood).
+  Reordering searchable fields changes their weights while rows keep their physical order, even after a join.
+  If a top-level name can also come from inside another field, changing the searchable fields rebuilds the index.
+  The order of the two values determines which words fit before the position limit.
+  When fields drop out, [refield.blood](refield.blood) can rebuild the word lists from existing positions and
+  copy the stored records unchanged. Embedders, shapes and ambiguous dotted names use the full rebuild.
   `filterable` has legacy field names, `patterns` has attribute patterns from rules.
   Other settings and validation of settings belong to the caller.
 
@@ -238,7 +243,8 @@ other bits unchanged. Supply one u64 for every 64 candidates, rounding up. Neith
 call reads positions, expands a stored prefix or moves the cursor.
 
 `combined` gives just the document and position with all its fields laid
-end to end. It preserves every gap within a field. Check the fields before
+end to end. It preserves every gap within a field. Use `s.first_leads()` to check whether the highest priority field still comes first in storage.
+Check the fields before
 treating any close pair as a match.
 `field_bitmap` restricts matches to one field and, with a mask, to selected rows.
 `first_bitmap` checks for position zero in
@@ -292,7 +298,7 @@ Dense maps use one bit per row. Sparse maps use 16-bit row numbers within pages 
 The writer budgets 16 bytes per row for initial letters and another two for common literals.
 The sets don't hold positions. The first read that needs them opens the extensions once, and the
 snapshot keeps them until it closes, so reading more windows or fewer rows doesn't open them again.
-Unrepresented prefixes use the ordinary lists. A change to searchable field order rebuilds the sets.
+Unrepresented prefixes use the ordinary lists. Reordering searchable fields keeps the sets in their original field order.
 
 Joins with more than 1,048,576 live rows also store some two-character prefixes
 of at most four UTF-8 bytes. The writer considers up to 128 candidates by summed

@@ -159,7 +159,8 @@ def trial(store, work, program, q, available, library):
             os.environ.pop("LD_PRELOAD", None)
         stack.callback(stop, process)
         docs = client.ask("GET", "/indexes/docs/stats")["numberOfDocuments"]
-        limit = client.ask("GET", "/indexes/docs/settings/search-cutoff-ms") or 1500
+        limit = client.ask("GET", "/indexes/docs/settings/search-cutoff-ms")
+        limit = 1500 if limit is None else limit
         pids = processes(process)
         if client.connection:
             stack.callback(client.connection.close)

@@ -1,0 +1,149 @@
+namespace sic.index
+
+// Which fields are searched is often chosen once the documents are there. If that only leaves some out, the words don't have to be
+// looked for again. Each segment is written once more, like for other columns, see recolumn.blood, and its lists of words go through
+// what a join does with rows that lie between each other. All the lists say about first places and short words is made anew from
+// what's left, as it would still tell of the fields that go.
+
+/// Where the places of a segment's rows go if some fields aren't searchable any more, or another one comes first.
+struct Moved {
+    /// By field, its place among those that stay, from 1, or 0 if it goes.
+    ranks: Vec<u64>
+    /// Where the fields of a row were.
+    from: RowFields
+    /// For each of these where it begins now, plus one, or 0 if it goes.
+    to: RowFields
+}
+
+/// The counts of a row as it's laid out with only these fields, which have a rank.
+fn keep_ranked(ranks: [u64], mut row: Vec<Count>) {
+    let (n, last, ordered) = (0u64, 0u64, true)
+    for k in 0..row.len() {
+        let c = row[k]
+        let rank = if c.field.to_u64() < ranks.len { ranks[c.field.to_u64()] } else { 0u64 }
+        if rank == 0 { continue }
+        if rank < last { ordered = false }
+        last = rank
+        row[n] = c
+        n += 1
+    }
+    row.truncate(n)
+    if !ordered { row.sort_by { a, b => ranks[a.field.to_u64()].cmp(ranks[b.field.to_u64()]) } }
+}
+
+/// For the rows of a segment, if these are the fields that stay, in the order of `row_order`. Returns nothing if stopped.
+fn Moved.new(s: Segment, fields: Vec<u16>, room: u64, pending: || -> bool) -> Option<Moved> {
+    let rows = s.docs.to_u64()
+    let order = FieldOrder.new(fields)
+    let most = 0u64
+    let (held, row, kept): (CountBlock, Vec<Count>, Vec<Count>) = (CountBlock {}, [], [])
+    // Only in a few segments a row has more fields than there are columns.
+    for i in 0..s.docs {
+        if i % 1024 == 0 && pending() { return .None }
+        if !held.get(i, mut row) { s.get_counts(i, mut held, mut row) }
+        most = std.num.max(most, row.len())
+    }
+    let m = Moved { ranks: order.ranks.clone(), from: RowFields.new(rows, most, room), to: RowFields.new(rows, most, room) }
+    let (starts, to): (Vec<u32>, Vec<u32>) = (Vec.filled<u32>(m.ranks.len(), 0), [])
+    for i in 0..s.docs {
+        if i % 1024 == 0 && pending() { return .None }
+        if !held.get(i, mut row) { s.get_counts(i, mut held, mut row) }
+        m.from.add(row, 0)
+        kept.clear()
+        kept.append_copy(row)
+        keep_ranked(m.ranks, mut kept)
+        let next = 1u32
+        for c in kept { starts[c.field.to_u64()] = next; next += c.span }
+        to.clear()
+        for c in row { to.push(if c.field.to_u64() < m.ranks.len() && m.ranks[c.field.to_u64()] != 0 { starts[c.field.to_u64()] } else { 0u32 }) }
+        m.to.put(to)
+    }
+    m.from.close()
+    m.to.close()
+    .Some(m)
+}
+
+/// Adds the places of a cursor's row that stay, in their new order. `key` has the row in its upper half.
+fn Moved.take(m: Moved, c: Cursor, b: [u8], key: u64, mut uses: Vec<u64>) {
+    let (first, row) = (uses.len(), key >> 32)
+    let (at, to, ordered) = (Found {}, 0u32, true)
+    c.combined(b) { place =>
+        if place >= at.end { at = m.from.find(row, place); to = m.to.number(row, at.index) }
+        if to != 0 {
+            let x = key | (place - at.start + to - 1).to_u64()
+            if uses.len() > first && uses[uses.len() - 1] > x { ordered = false }
+            uses.push(x)
+        }
+    }
+    if !ordered {
+        let some = uses[first..].to_vec()
+        some.sort()
+        uses.truncate(first)
+        uses.append_move(move some)
+    }
+}
+
+/// Whether the words of these settings can come from the lists of the others: the same are searched, or fewer, and nothing else
+/// that's stored differs but columns.
+fn Manifest.has_words_of(m: Manifest, now: Settings) -> bool {
+    let (a, b) = (now.clone(), m.settings.clone())
+    a.searchable = []
+    b.searchable = []
+    if !a.fits_words(b) || now.embedders != "{}" || now.geojson() || m.settings.geojson() { return false }
+    let (some, all) = (fields_in_order(now.searchable, m.names).0, fields_in_order(m.settings.searchable, m.names).0)
+    some.all({ f => all.contains(f) })
+}
+
+/// A top-level name may also come from inside another field. Loading follows input order, but rebuilding reads fields
+/// in their stored order. Which occurrence fits before the position limit can therefore change even on a reorder.
+fn Manifest.ambiguous_fields(m: Manifest) -> bool {
+    for i in 0..m.names.len() {
+        let name = m.names[i]
+        if m.counts[i] == 0 { continue }
+        for k in 0..name.len() {
+            if name.byte(k) == '.' && m.names.find_index({ n => n == name[..k] }) is .Some(j) && m.counts[j] != 0 { return true }
+        }
+    }
+    false
+}
+
+priv fn Writer.is_stopped(w: Writer, store: Store) -> bool { (try store.check(w.stops)) is .Err(_) }
+
+/// Writes the words of a segment with only the fields of the current settings, and all that follows from them. Changes what `piece`
+/// says about its removed rows. Returns where the words end.
+fn Writer.write_fewer(w: Writer, st: Generation, store: Store, i: u64, mut piece: Piece, memory: u64, path: str, mut out: Output) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let (s, words) = (st.segment(i), out.sums.size)
+    let all = body_end(s.file)
+    // The lists are compared where they're read, unless the file is small.
+    if all <= FEW_BLOCKS { st.compare(i, s.words_start(), all)? } else {
+        st.compare(i, s.words_start(), st.files[i].sections.lists)?
+        st.compare(i, st.files[i].sections.entries, all)?
+    }
+    let done = 0u64
+    let whole = false
+    if Moved.new(s, row_order(st.info.layout(), st.info.names), std.num.min(PLAIN, memory / 4), { => w.is_stopped(store) }) is .Some(m) {
+        let runs = [Stretch { piece: i, local: 0, first: 0, count: s.docs }]
+        let files = Abandoned.new()
+        defer files.clear()
+        let numbers = [NewRows {}]
+        if st.combine_words(i, runs, numbers, false, s.docs.to_u64() > store.group_after, memory, std.sync.WaitFlag.new(), mut files, { => w.is_stopped(store) }, path, mut out, .Some(m))? is .Some(n) {
+            done = words + n
+            let extra: Vec<Upload> = []
+            whole = st.join_attachments(i, i + 1, runs, numbers, [], piece, words, path, { => w.is_stopped(store) }, mut out, mut extra)?
+        }
+        piece.gone = Gone {}
+        let row: Vec<Count> = []
+        for local in 0..s.docs {
+            if s.alive(local) { continue }
+            row.clear()
+            s.each_count(local) { field, words, span => row.push(Count { field, words, span }) }
+            keep_ranked(m.ranks, mut row)
+            let n = 0u32
+            for c in row { n += c.words }
+            piece.gone.add(n)
+        }
+    }
+    if !whole { store.check(w.stops)?; fail Error { code: "internal", message: "The words of a segment weren't written." } }
+    done
+}

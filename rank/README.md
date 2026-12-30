@@ -304,7 +304,7 @@ common words, going through their lists can cost more than it saves.
 Once the last hit has perfect proximity and field rank, a later hit
 must match every term in the highest priority field if that field is
 unique. For a term with one occurrence across all spellings, its offset
-in the document then gives its position in the field. A repeated word
+in the document then gives its position in the field if that field still comes first in storage. A repeated word
 can have a better position elsewhere.
 
 When trailing words can be dropped, read the final prefix's extensions
