@@ -288,8 +288,9 @@ blocks without these facts.
 `frequent_prefix` answers the proximity rule. It counts distinct live spellings, including
 the literal, across the snapshot. A prefix qualifies at 100 spellings and at most four UTF-8 bytes.
 
-`summarized` tells the caller when a broad prefix has stored membership for the extensions. Segments with fewer than 128 documents
-for a letter store nothing about it. Their lists are read beside the sets of the others, up to half as many rows as those have.
+`summarized` tells the caller when a broad prefix has stored membership for the extensions. A segment stores a letter if the lists
+of its words have 128 rows between them, or 16 for each 64 rows of the segment if that's less, and nothing with fewer than 32 rows.
+Lists of segments without it are read beside the sets of the others, up to half as many rows as those have.
 `has_field_set` tells whether the first searchable field can be checked from the stored
 sets as well. The literal retains its own posting list. The writer samples the vocabulary
 to choose initial letters, then fills each set exactly as occurrences pass through the merge.
