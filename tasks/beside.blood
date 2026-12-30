@@ -4,13 +4,17 @@ namespace sic.tasks
 // inputs before the next batch. There's one at most, of all indexes together. What this knows of it is about the opening of the index
 // it was begun with, for an index that's opened again may give its number to another file.
 
-/// With how many segments that can be joined that's begun, and with how many a batch waits until it's over.
-const BESIDE_FROM: u64 = 16
+/// With more small segments than this a join of them is begun, and with how many a batch waits until whatever is out is over.
+const BESIDE_FROM: u64 = 8
 const BESIDE_MOST: u64 = 48
+
+/// With more large segments than this a join of them is begun, if there are no more small ones than that.
+const LARGE_FROM: u64 = 3
+const FEW_SMALL: u64 = 4
 
 /// How much room there has to be besides, for what batches write until such a join is over. The disk is only asked while none is out,
 /// for on ext4 a no takes all the room there is for a moment. With less room the worker joins by itself, between batches.
-const MEANWHILE: u64 = 64 << 20
+const MEANWHILE: u64 = 128 << 20
 
 /// A join that's out, and what became of it.
 linear struct Aside {
@@ -19,6 +23,7 @@ linear struct Aside {
     dir: Option<u32> = .None
     /// Which opening of the index it's about.
     opening: u64 = 0
+    pile: sic.index.Pile = .Small
     /// Of the one that's out.
     signs: Vec<Signs>
     /// Not begun yet, or done.
@@ -29,6 +34,8 @@ linear struct Aside {
     refused: bool = false
     /// Until when there's too little room to do anything beside the batches.
     tight: u64 = 0
+    /// Until when no large segments are joined, for there was no room for that or somebody would have had to wait.
+    rests: u64 = 0
 }
 
 /// What stops a join, and what rings once nobody works on it any more.
@@ -88,16 +95,17 @@ priv layer Single: std.tasks.Tasks needs { std.tasks.Tasks } {
 fn Engine.is_joining(e: Engine, dir: Option<u32> = .None) -> bool { Shared.with_mutex(e.aside) { mut a => a.dir.is_some() && (dir is .None || a.dir == dir) } }
 
 /// Begins one for an index with many small segments. False if there's nobody for it or nothing that it can do.
-priv fn Engine.begin_join(e: Engine, store: sic.index.Store, dir: u32, room: (u64) -> bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
+priv fn Engine.begin_join(e: Engine, store: sic.index.Store, dir: u32, pile: sic.index.Pile, room: (u64) -> bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
     let free: bool = Shared.with_mutex(e.aside) { mut a => a.hands && a.dir is .None && !a.refused }
     if !free || e.is_tight() || e.crowded() || e.lacks_room(.Some(dir)) || e.options.memory < 2 * sic.index.BESIDE { return false }
     // It stays open until the join is over.
     let .Some(opening) = Shared.with_mutex(e.shelf) { mut s => s.keep_open(dir) } else { return false }
-    let found = store.beside(sic.index.BESIDE, e.options.broke_down) { bytes =>
+    let found = provide { Single } { try store.beside(pile, sic.index.BESIDE, e.options.broke_down) { bytes =>
         let yes = e.asks(bytes + MEANWHILE, room)
-        if !yes { e.note_tight() }
+        // There may still be room for a small one.
+        if !yes { if pile == .Large { e.rest_from_large() } else { e.note_tight() } }
         yes
-    } catch { x => {
+    } }? catch { x => {
         Shared.with_mutex(e.shelf) { mut s => s.joined = .None }
         fail from_index(x)
     } }
@@ -108,6 +116,7 @@ priv fn Engine.begin_join(e: Engine, store: sic.index.Store, dir: u32, room: (u6
     Shared.with_mutex(e.aside) { mut a =>
         a.dir = .Some(dir)
         a.opening = opening
+        a.pile = pile
         a.signs.push_linear(Signs { stops: c.stopper(), over: Shared.new(std.sync.WaitFlag.new()) })
         a.waiting.push_linear(move c)
     }
@@ -197,6 +206,12 @@ priv fn Engine.is_tight(e: Engine) -> bool needs { std.sys.Clock } {
     Shared.with_mutex(e.aside) { mut a => t < a.tight }
 }
 
+/// Notes that large segments aren't joined for a while.
+priv fn Engine.rest_from_large(e: Engine) needs { std.sys.Clock } {
+    let until: u64 = std.sys.Clock.now() + AGAIN
+    Shared.with_mutex(e.aside) { mut a => a.rests = until }
+}
+
 /// Gives up the join that's out, of whichever index, for a batch that there was no room for.
 fn Engine.make_way(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
     if !e.is_joining() { return }
@@ -204,14 +219,25 @@ fn Engine.make_way(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
     e.note_tight()
 }
 
-/// Lets the join that's out end, of whichever index, before the worker asks for room and joins something itself.
-fn Engine.finish_join(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+/// Lets the join that's out end, of whichever index, before the worker asks for room and joins something itself. A large one would take
+/// too long and is given up.
+fn Engine.clear_way(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    if !(Shared.with_mutex(e.aside) { mut a => a.dir.is_some() && a.pile == .Large }) { return e.finish_join() }
+    e.give_up_join()
+    e.rest_from_large()
+}
+
+/// Waits for the join that's out, of whichever index.
+priv fn Engine.finish_join(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
     if !e.is_joining() { return }
     // If nobody has begun it yet, it's done here.
     e.join_next()
     e.await_join()
     e.end_join()
 }
+
+/// Whether an index has more than so many segments for such a join, which one thread makes.
+priv fn has_piled(snap: sic.index.Snapshot, pile: sic.index.Pile, over: u64) -> bool needs { std.tasks.Tasks } { provide { Single } { snap.has_piled(pile, sic.index.BESIDE, over) } }
 
 /// Joins small segments after a batch that mostly changed what was there. False if the worker has to do it itself. Loads leave it to the
 /// worker, which gets more memory the larger they are and copies less for it. Here a long join would make the next one longer.
@@ -220,13 +246,14 @@ fn Engine.thin_aside(e: Engine, store: sic.index.Store, dir: u32, snap: sic.inde
     if !hands || refused || (Shared.with_mutex(e.busy) { mut b => b.may_learn }) { return e.is_joining(.Some(dir)) }
     if e.is_joining() {
         // Too many come for it. The batch after this one waits.
-        if e.is_joining(.Some(dir)) && snap.needs_trim(sic.index.BESIDE, BESIDE_MOST) {
-            e.finish_join()
-        }
+        if e.is_joining(.Some(dir)) && has_piled(snap, .Small, BESIDE_MOST) { e.finish_join() }
         return e.is_joining(.Some(dir)) || !snap.needs_trim(sic.index.BESIDE, BESIDE_MOST)
     }
-    if !snap.needs_trim(sic.index.BESIDE, BESIDE_FROM) { return true }
-    e.begin_join(store, dir, room)?
+    if has_piled(snap, .Small, BESIDE_FROM) { return e.begin_join(store, dir, .Small, room)? }
+    let t: u64 = std.sys.Clock.now()
+    if (Shared.with_mutex(e.aside) { mut a => t >= a.rests }) && has_piled(snap, .Large, LARGE_FROM) && !has_piled(snap, .Small, FEW_SMALL) { return e.begin_join(store, dir, .Large, room)? }
+    // Some are in no pile, for what they hold or for who's next to them. The worker sees to it that these don't become too many.
+    false
 }
 
 /// How long nothing has to come before files that only an older manifest names are removed. That takes a few syncs, and a load that
