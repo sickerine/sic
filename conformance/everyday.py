@@ -93,6 +93,8 @@ class Part:
         self.binaries = [options.meilisearch, options.meilisearch, options.sic]
         self.servers = [Server(b, f"{self.folder}/{n}", key=key) for n, b in zip(("a", "b", "sic"), self.binaries)]
         self.count, self.found, self.steps = collections.Counter(), [], []
+        # How far scores may be apart: those of vectors are sums of 32-bit numbers, which each processor adds in an order of its own.
+        self.near = 0
 
     def ask(self, method, path, body=None, **more):
         """Compares one answer and gives Meilisearch's."""
@@ -119,6 +121,9 @@ class Part:
         differ = differences(real, ours, 1e-12)
         if not differ:
             self.count["same"] += 1
+            return
+        if self.near and all(re.search(r"(_rankingScore|\.(similarity|score|weightedRankingScore))$", at) and isinstance(x, float) and isinstance(y, float) and abs(x - y) <= self.near for at, x, y in differ):
+            self.count["the last bit of a score"] += 1
             return
         if all(digit(x, y) for _, x, y in differ):
             self.count["last digit of a number"] += 1
@@ -410,7 +415,7 @@ def together(p, products, texts, n, key=None):
     for _ in range(n):
         q = typed(r.choice(texts[r.choice(list(texts))]), r)
         queries = []
-        for uid in r.sample(list(texts), r.randint(1, 4)):
+        for uid in r.sample(list(texts), r.randint(1, len(texts))):
             one = {"indexUid": uid, "q": q}
             if uid == "shop" and r.random() < .5:
                 one["filter"] = wish(r)
@@ -544,7 +549,11 @@ def hurry(options):
             status, _, answer = s.send("POST", "/indexes/rush/search", {**body, "showRankingScore": True, "limit": 1000})
             answer = clean(answer)
             if status == 200:
-                answer["hits"].sort(key=lambda h: (-round(h["_rankingScore"], 9), h["id"]))
+                hits = answer["hits"]
+                if len(hits) == 1000:
+                    # Of the last ones there may be more that are as good.
+                    hits = [h for h in hits if h["_rankingScore"] > hits[-1]["_rankingScore"] + 1e-9]
+                answer["hits"] = sorted(hits, key=lambda h: (-round(h["_rankingScore"], 9), h["id"]))
             return [status, {}, answer]
         return get
     for turn in range(6):
@@ -766,6 +775,7 @@ def meaning(options):
     service = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Embedder)
     threading.Thread(target=service.serve_forever, daemon=True).start()
     p = Part(options, "meaning")
+    p.near = 2.5e-7
     r = p.r
     products = [{k: v for k, v in product(i, r).items() if k != "group"} for i in range(700)]
     names = ("a", "b", "sic")
