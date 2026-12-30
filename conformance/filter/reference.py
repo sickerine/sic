@@ -1,4 +1,4 @@
-"""Starts a throwaway Meilisearch 1.60.1 and talks to it."""
+"""Starts a throwaway Meilisearch 1.60.2 and talks to it."""
 import http.client
 import json
 import shutil
@@ -30,7 +30,7 @@ class Reference:
             except OSError:
                 self.http.close()
                 time.sleep(.05)
-        assert self.call("GET", "/version")[1]["pkgVersion"] == "1.60.1"
+        assert self.call("GET", "/version")[1]["pkgVersion"] == "1.60.2"
 
     def __enter__(self):
         return self

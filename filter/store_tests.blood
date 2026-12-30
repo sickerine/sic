@@ -1094,6 +1094,24 @@ test "a window is passed over only if a filter's parts together can't find anyth
         let s = store.snapshot()?
         defer sic.index.Snapshot.close(move s)
         assert s.windows() == 2 && s.segments() == 1
+        // The list can grow too long to sort directly long before it needs a bit per row.
+        // Straddle both cutoffs, choosing documents across the window boundary.
+        for count in [few_of(s), few_of(s) + 1, s.len() / 32 - 1, s.len() / 32] {
+            let windows = [Vec.filled<u64>(1024, 0), Vec.filled<u64>(1024, 0)]
+            let ids: Vec<u32> = []
+            for i in 0..count {
+                let d = 63_000 + 3 * i
+                windows[d >> 16][(d >> 6) & 1023] |= 1u64 << (d & 63)
+                ids.push(d.to_u32())
+            }
+            let found = Finder.among(s, windows)
+            let got: Vec<u32> = []
+            found.each(s) { _, docs => for d in docs { got.push(d) } }
+            assert got == ids && found.estimate(s) == count
+            assert found.few.is_some() == (count <= few_of(s))
+            let .Rows(rows) = found.nodes[0] else { assert false; return }
+            assert (rows is .Few(_)) == (count < s.len() / 32)
+        }
         let rules = Rules.read("[\"a\",\"b\"]")?
         for (text, where) in [
             ("a = 3", [true, false]),
@@ -1282,5 +1300,83 @@ test "a mixed facet keeps the tree for its small half and skips removed keys" {
         let plain = rules.count_in(s, faceting, ["v"], Finder.all(s), kept, "", Bounds { numbered: 26 })?
         assert got[0].values == plain[0].values && got[0].values.len() == 30
         assert got[0].range == .Some((0.0, 24.0))
+    }
+}
+
+test "deep pages skip only live matches and break ties by document number" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let keys: Vec<Option<u64>> = []
+        for part in 0..3 {
+            let batch = sic.index.Batch.new()
+            if part == 0 { batch.settings = .Some(sic.index.Settings { filterable: ["keep"], sortable: ["n"], searchable: ["none"] }) }
+            let text = ""
+            for _ in 0..[33000u64, 33000, 400][part] {
+                let i = keys.len()
+                let number = r.below(5)
+                text.push("{\"id\":$i,\"keep\":${i % 3}")
+                if number < 4 && part != 2 { text.push(",\"n\":$number"); keys.push(.Some(number)) } else { keys.push(.None) }
+                text.push("}\n")
+            }
+            std.sys.write_text("part$part", text)?
+            batch.load("part$part", false)
+            for x in store.write(batch, 1 << 28)?.outcomes { assert x.error == .None }
+        }
+        let batch = sic.index.Batch.new()
+        for i in 0..100 { batch.delete("$i") }
+        let _ = store.write(batch, 1 << 28)?
+        let s = store.snapshot()?
+        defer sic.index.Snapshot.close(move s)
+        let ids = [s.number("$i") ?? std.u32.MAX for i in 0..keys.len()]
+        let .Some(f) = Filter.read("\"keep > 0\"", Features {})? else { assert false; return }
+        let selected = f.prepare(s, Rules.read("[\"keep\"]")?)?
+        for filtered in [false, true] {
+            let found = if filtered { selected.clone() } else { Finder.all(s) }
+            for down in [false, true] {
+                let rules: Vec<str> = [if down { "n:desc" } else { "n:asc" }]
+                let order = [i for i in 100..keys.len() if !filtered || i % 3 != 0]
+                order.sort_unstable_by { a, b =>
+                    let how = compare_few(keys[a], keys[b], down)
+                    if how == .Equal { ids[a].cmp(ids[b]) } else { how }
+                }
+                let last = 0u64
+                while last < order.len() && keys[order[last]].is_some() { last += 1 }
+                for offset in [4096u64 + r.below(500), last - 7, order.len() - 15, order.len()] {
+                    let want = [ids[i] for i in order[offset..std.num.min(offset + 20, order.len())]]
+                    let page = found.list(s, Page { rules: rules.clone(), offset, limit: 20, most: 50000 })
+                    assert page.docs == want && page.total == std.num.min(50000, order.len())
+                    assert Sort.prepare(s, rules).list(s, found, offset, 20) == want
+                }
+            }
+        }
+    }
+}
+
+test "a deep page ends at the second number or crosses into a third" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { sortable: ["n"], searchable: ["none"] })
+        let text = ""
+        for i in 0..4099 {
+            let n = if i <= 4096 { 2u64 } else { 4098 - i }
+            text.push("{\"id\":$i,\"n\":$n}\n")
+        }
+        std.sys.write_text("rows", text)?
+        batch.load("rows", false)
+        for x in store.write(batch, 1 << 26)?.outcomes { assert x.error == .None }
+        let s = store.snapshot()?
+        defer sic.index.Snapshot.close(move s)
+        let found = Finder.all(s)
+        let sort = Sort.prepare(s, ["n:desc"])
+        for limit in [2u64, 3] {
+            let want = [i.to_u32() for i in 4096..4096 + limit]
+            let page = found.list(s, Page { rules: ["n:desc"], offset: 4096, limit })
+            assert page.total == 4099 && page.docs == want
+            assert sort.list(s, found, 4096, limit) == want
+        }
     }
 }

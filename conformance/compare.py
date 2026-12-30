@@ -4,7 +4,7 @@
     compare.py PATH_TO_BINARY [--seconds 60 | --cases N] [--seed TEXT] [--documents FILE [--whole]]
     compare.py PATH_TO_BINARY --replay FAILURE.json
 
-$MEILISEARCH_BINARY (or --real) is the Meilisearch 1.60.1 to compare with. Each case makes an index
+$MEILISEARCH_BINARY (or --real) is the Meilisearch 1.60.2 to compare with. Each case makes an index
 or two with random settings and documents, asks random questions, changes something and asks again.
 A case that differs is made as small as it gets and written to a file that --replay runs again.
 With --documents, a JSON or NDJSON file such as movies.json, cases use a few hundred of its
@@ -283,7 +283,7 @@ class Pair:
 
     def __init__(self, options, folder):
         self.changed_features = False
-        self.order, self.panics, self.made, self.ties, self.large, self.any_time = options.order, 0, [], False, options.large, options.any_time
+        self.order, self.panics, self.missed, self.made, self.ties, self.large, self.any_time = options.order, 0, 0, [], False, options.large, options.any_time
         # The steps before the one that's asked, and what ended a server: these steps, how, and what it wrote.
         self.before, self.endings = [], []
         # Meilisearch reads the last digit of some scores wrong when they come from another server.
@@ -334,6 +334,9 @@ class Pair:
             return real, other, []
         view = with_order if self.order else lambda value: value
         found = differences(view(real), view(untie(real, other) if self.ties else other), self.tolerance)
+        if found and (more := self.ask_for_more(step, real)) and not differences(view(more), view(untie(more, other) if self.ties else other), self.tolerance):
+            self.missed += 1
+            return real, other, []
         fast, slow = (side.took for side in self.sides)
         if self.large and is_question(step) and fast > ALMOST_CUT_OFF:
             found = []
@@ -343,6 +346,17 @@ class Pair:
             # Both may have ended, and then nothing differs.
             raise Ended(differences(real, other) or [("ended", real["status"], other["status"])], real, other)
         return real, other, found
+
+    def ask_for_more(self, step, real):
+        """Meilisearch's search for the nearest vectors may miss one that it finds with a larger `limit`: its answer
+        with the hits it has then."""
+        body = step.get("body")
+        if not step["path"].endswith("/search") or not isinstance(body, dict) or not body.get("hybrid") or not isinstance(limit := body.get("limit", 20), int):
+            return None
+        more = self.sides[0].ask({**step, "body": {**body, "limit": limit + 100}})
+        if real["status"] != 200 or more["status"] != 200 or "hits" not in real["body"]:
+            return None
+        return {**real, "body": {**real["body"], "hits": more["body"]["hits"][:limit]}}
 
     def empty(self, steps):
         """Deletes what the last case made, and notes what this one will."""
@@ -685,7 +699,7 @@ class Search:
         self.until = time.monotonic() + options.seconds
         self.next = self.asked = self.differing = self.taken = 0
         # How many differences of each kind are new, and how many of each entry of known.txt there were.
-        self.seen, self.known, self.failures, self.panics = {}, {}, 0, 0
+        self.seen, self.known, self.failures, self.panics, self.missed = {}, {}, 0, 0, 0
         self.ended = Endings(options.out)
         # Too many documents to load them again and again.
         self.big = options.large > 20000
@@ -707,6 +721,7 @@ class Search:
             pair.stop()
             with self.lock:
                 self.panics += pair.panics
+                self.missed += pair.missed
 
     def one(self, pair, case):
         skip = set(filter(None, self.options.skip.split(",")))
@@ -848,7 +863,7 @@ def main():
     parser.add_argument("--out", type=Path, help="where to write failures")
     options = parser.parse_args()
     if not options.real:
-        sys.exit("say where Meilisearch 1.60.1 is with --real or $MEILISEARCH_BINARY")
+        sys.exit("say where Meilisearch 1.60.2 is with --real or $MEILISEARCH_BINARY")
     options.binary, options.real = program(options.binary), program(options.real)
     options.shrink = options.shrink or (300 if options.large else 30)
     if options.case is not None:
@@ -883,6 +898,8 @@ def main():
     print(f"\nseed {options.seed}: {search.next} cases with {search.asked} requests in {seconds:.0f} seconds, {search.differing} differ")
     if search.panics:
         print(f"{search.panics} requests made Meilisearch panic, and don't count")
+    if search.missed:
+        print(f"{search.missed} searches for the nearest vectors had the same hits only once Meilisearch was asked for more, and don't count")
     search.ended.sum_up()
     for name, times in sorted(search.known.items(), key=lambda item: -item[1]):
         print(f"{times:6}  known: {name}")

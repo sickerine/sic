@@ -85,6 +85,7 @@ only the points that weren't there for the one before, of the others all. A poin
 - Mended in 0.1.0-nightly.25: in a document like `{"":{"x":1},"x":1}`, editing the outer number could make filters, sorting and facets forget the inner one. sic now checks both values.
 - Mended in 0.1.0-nightly.25: with `legacySearch` enabled, a local search whose `offset` skips past every match now counts all matching documents in the estimated total and facets, even with `distinct`.
 - Mended in 0.1.0-nightly.25: if two files being joined claim the same live document, sic now reports `invalid_store_file` instead of trying forever to join them.
+- Mended in 0.1.0-nightly.26: If a separator you added is also a stop word, it now counts as a word between its neighbours, as in Meilisearch. Before, a search for the phrase "red blue" also found `red1blue`. Texts loaded before keep their old positions until they are loaded again.
 
 ## What got slower
 

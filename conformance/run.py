@@ -26,6 +26,7 @@ from score import WORK, arguments, program, report
 
 HERE = Path(__file__).resolve().parent
 OFFICIAL = HERE / "official"
+RELEASE = "v1.60.2"
 SOURCE = os.environ.get("MEILISEARCH_SOURCE", "https://github.com/meilisearch/meilisearch")
 
 
@@ -38,7 +39,7 @@ def version():
     return seen.hexdigest()[:12]
 
 
-CHECKOUT = WORK / f"meilisearch-{version()}"
+CHECKOUT = WORK / f"meilisearch-{RELEASE}-{version()}"
 BIN = CHECKOUT / "built"
 
 # Test programs: package, name of the target, and what goes before the names of its tests.
@@ -67,11 +68,11 @@ def set_up():
 def build():
     git = ["git", "-C", str(CHECKOUT)]
     if not (CHECKOUT / ".git").exists():
-        print("fetching Meilisearch v1.60.1", file=sys.stderr)
+        print(f"fetching Meilisearch {RELEASE}", file=sys.stderr)
         source = Path(SOURCE).expanduser()
         source = f"file://{source.resolve()}" if source.exists() else SOURCE
         clone = ["git", "clone", "-q", "-c", "advice.detachedHead=false", "--depth", "1"]
-        subprocess.run([*clone, "--branch", "v1.60.1", source, str(CHECKOUT)], check=True)
+        subprocess.run([*clone, "--branch", RELEASE, source, str(CHECKOUT)], check=True)
     subprocess.run([*git, "checkout", "-q", "--", "."], check=True)
     subprocess.run([*git, "clean", "-fdq", "crates"], check=True)
     subprocess.run([sys.executable, str(OFFICIAL / "prepare.py"), str(CHECKOUT)], check=True)

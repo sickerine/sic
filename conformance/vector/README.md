@@ -25,7 +25,7 @@ the two server binaries to check exact and binary retrieval, updates and all
 four source and destination pairs for dumps. The comparison includes the
 sign of zero and the full JSON precision of the returned numbers.
 
-`cases.py` compares the package's answers with Meilisearch 1.60.1 over HTTP.
+`cases.py` compares the package's answers with Meilisearch 1.60.2 over HTTP.
 All 68 cases passed. It checks exact settings or failure code and message,
 document order, returned vector components and regeneration flags, and scores
 within 1e-7. Cases include the similar-document and semantic-only test vectors,
