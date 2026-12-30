@@ -702,6 +702,95 @@ test "a search cut short says so, and what it has ranked is right" (seed: u64) {
     }
 }
 
+test "with a threshold a pass over the windows that's cut short shows the same hits as without one, up to the first that can fall short" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"], sortable: ["n"] })
+        // More than are ranked at once here, in two windows.
+        for i in 0..66_500 {
+            let some = i < 400 || i >= 66_000
+            batch.put("{\"id\":$i,\"title\":\"${if some { some_words(mut r, 1 + r.below(3)) } else { "other" }}\",\"body\":\"${if some { some_words(mut r, r.below(3)) } else { "" }}\",\"n\":${r.below(3)}}")
+        }
+        let _ = store.write(batch, 16 << 20)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        settings.cutoff_ms = .Some(100_000_000_000)
+        let reader: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns: Table { sort: sic.filter.Sort.prepare(snapshot, ["n:desc"]) } }
+        let q = Query { q: ["red map ", "red", "sky re"][seed % 3].clone(), strategy: ["last", "frequency"][seed / 3 % 2].clone(), limit: [20u64, 1000][seed / 6 % 2] }
+        // The documents of a group can also be put in line.
+        if seed / 12 % 2 == 1 { settings.rules = ["words", "sort", "typo", "proximity"]; q.sort = ["n:desc"]; q.limit = 1000 }
+        // The clock strikes at any look at it. With a threshold it's looked at while the documents are gathered too.
+        let (full, most) = struck_at(reader, settings, q, 0.0, std.u64.MAX)
+        let before = struck_at(reader, settings, q, 0.000000001, std.u64.MAX).1 - most
+        let passes = 0u64
+        for least in [0.3f64, 0.6, 0.9] {
+            let at = 0u64
+            while at <= before + most {
+                let got = struck_at(reader, settings, q, least, at).0
+                let what = "struck at $at, $before before $most"
+                if !got.degraded { let _ = as_far(q, full, got, least, what) }
+                else if at < before { if !got.hits.is_empty() || got.total != 0 { std.test.fail_msg(what.clone()) } }
+                else {
+                    let without = struck_at(reader, settings, q, 0.0, at - before).0
+                    if if q.sort.is_empty() { as_far(q, without, got, least, what) } else { as_good(full, without, got, least, what) } { passes += 1 }
+                }
+                at += 1 + most / 60
+            }
+        }
+        if q.q != "red" && passes == 0 { std.test.fail_msg("nothing shown of ${std.json.encode(q)}: $before before $most") }
+    }
+}
+
+/// The answer that passes over the windows give if the clock strikes when it's looked at for the `at`th time, and how often it was.
+fn struck_at(reader: Reader<Table>, settings: Settings, q: Query, least: f64, at: u64, capacity: u64 = 64) -> (Answer, u64) {
+    let one = q.clone()
+    if least > 0.0 { one.threshold = .Some(least) }
+    let start = std.perf.now_ns()
+    let heard = Heard.new()
+    defer Heard.close(move heard)
+    let s: Struck<Reader<Table>> = Struck { all: reader, heard, at }
+    let some = from_plan(s, settings, one, capacity, prepared(s, settings, parse(reader.tokenizer, one, settings), Plan {}), start).collect(s, settings, one, false) { _, _ => }
+    (some, s.looks())
+}
+
+/// The same after a sort, where better ones can come behind some that fall short. These are left out with a threshold, so it may get
+/// farther by the same look at the clock. It has to begin like the search that ranks `all` and has all that the one without a threshold
+/// shows, and each that wasn't ranked to the end has to reach the threshold whatever comes of it.
+fn as_good(all: Answer, without: Answer, got: Answer, least: f64, told: str) -> bool needs { std.test.Asserts } {
+    let reach: Vec<Hit> = [h.clone() for h in all.hits if h.score >= least]
+    let what = "$told, from $least: ${got.hits.len()} hits of ${got.total}, ${reach.len()} reach it"
+    let (ranked, shown) = (0u64, Set.new<u32>())
+    for h in got.hits {
+        assert shown.insert(h.doc)
+        let known = h.details.len()
+        if h.details[known - 1].rule == "skipped" { known -= 1 } else {
+            if ranked + 1 != shown.len() || ranked == reach.len() || std.json.encode(h) != std.json.encode(reach[ranked]) { std.test.fail_msg("$what: ${h.doc} isn't the next") }
+            ranked += 1
+        }
+        let found = false
+        for r in reach { if r.doc == h.doc { found = std.json.encode(r.details.slice(0, known)) == std.json.encode(h.details.slice(0, known)) } }
+        if !found || h.score < least { std.test.fail_msg("$what: ${h.doc} was ranked otherwise") }
+    }
+    for h in without.hits { if h.score >= least && !shown.contains(h.doc) { std.test.fail_msg("$what: ${h.doc} is missing") } }
+    if got.total != got.hits.len() { std.test.fail_msg("$what: the total") }
+    ranked != got.hits.len()
+}
+
+/// Whether a search with a threshold that was cut short shows something that wasn't ranked to the end. It has to show what the one without
+/// shows, up to the first that falls short.
+fn as_far(q: Query, all: Answer, got: Answer, least: f64, told: str) -> bool needs { std.test.Asserts } {
+    let want: Vec<Hit> = []
+    for h in all.hits { if h.score >= least { want.push(h.clone()) } else if q.sort.is_empty() { break } }
+    let what = "$told, from $least: ${got.hits.len()} hits of ${got.total}, not ${want.len()} of ${all.total} for ${q.q} ${q.strategy} ${q.limit} ${std.text.join(q.sort, " ")}"
+    if std.json.encode(got.hits) != std.json.encode(want) { std.test.fail_msg(what.clone()) }
+    if got.total != (if want.len() == q.limit { got.total } else { want.len() }) { std.test.fail_msg(what.clone()) }
+    got.degraded && want.any({ h => h.details.any({ d => d.rule == "skipped" }) })
+}
+
 test "documents without a typo stay on the page when they're too few for it and time runs out while others are looked for" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let store = sic.index.Store.open("db")?
