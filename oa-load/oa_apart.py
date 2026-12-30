@@ -1,13 +1,14 @@
 """What 43-oa-apart.sbatch and 44-oa-rest.sbatch need besides the loader.
     segments WORK                     what the manifest of the store says of each segment
     marks WORK SORTED                 the notes of the load, and whether the marks that were set before hold
-    kill PID WORK TO                  kills the loader as soon as another upload waits, and notes which were there
+    kill PID WORK TO                  kills the loader as soon as another upload comes and two or more wait, and notes which were there
     batches BENCH SIC WORK KILLED     whether sic took these one by one, by its own tasks
     rest BENCH SIC STORE MEMORY [M]   joins at rest with so much memory, or until a join has over M million papers, and writes at-rest.json
-    asleep BENCH SIC STORE MEMORY     whether nothing is joined with so much memory, as the searches need it"""
-import glob, json, os, re, subprocess, sys, threading, time, urllib.request
+    asleep BENCH SIC STORE MEMORY     whether sic leaves every segment as it is with so much memory, as the searches need it. If not, at-rest.json has the new state, and it ends with 4"""
+import calendar, glob, json, os, re, subprocess, sys, threading, time, urllib.request
 from pathlib import Path
 what, *given = sys.argv[1:]
+def size(n): return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.1f} MB"
 def joins(store):
     """What sic joins right now by its own notes, and how many papers the manifest gives each segment."""
     for note in glob.glob(f"{store}/data/indexes/*/joining"):
@@ -26,13 +27,15 @@ class Most(threading.Thread):
             except FileNotFoundError: pass
         return total
     def run(self):
-        while not self.over.wait(0.2):
+        ended = False
+        while not ended:  # At least once, however soon a join is stopped.
             try: self.run_.look()
             except OSError: pass
             held = self.folder(); self.disk = max(self.disk, held)
             for now, known in joins(self.store):
                 if not set(now) <= known.keys(): continue  # It may just have ended.
                 one = self.joins.setdefault(now, {"segments": len(now), "papers": sum(known[i] for i in now), "disk_bytes_before": held, "most_disk_bytes": 0}); one["most_disk_bytes"] = max(one["most_disk_bytes"], held)
+            ended = self.over.wait(0.2)
     def found(self):
         self.over.set(); self.join(); memory = self.run_.high.get("memory_bytes", 0)
         if not memory or not self.disk: sys.exit("nobody saw how much memory and disk space sic took")
@@ -66,8 +69,8 @@ elif what == "marks":
     print(f"the notes go by the store's manifest, which was at most {late:,} papers behind")
     print(f"processor time until all can be searched: {ready['cpu_seconds']:,.0f} s, {ready['cpu_seconds'] / ready['documents'] * 1e6:.0f} a million papers; the first try took 19,962 for 90.4 million, 221 a million, and about 128 is expected of 93 million in one pass. Each kill hides up to 2 s")
     most = json.loads((Path(given[0]) / "store/grow.json").read_text())["most"]
-    print(f"the most until all can be searched: {most['memory_bytes'] / 1e9:.2f} GB of memory besides files, {most['disk_bytes'] / 1e9:.1f} GB in sic's folder, {most['segments']} segments")
-    print("the most in sic's folder up to each note, papers/GB: " + " ".join(f"{m['documents'] / 1e6:.0f}M/{m['most'].get('disk_bytes', 0) / 1e9:.0f}" for m in marks))
+    print(f"the most until all can be searched: {size(most['memory_bytes'])} of memory besides files, {size(most['disk_bytes'])} in sic's folder, {most['segments']} segments")
+    print("the most in sic's folder up to each note: " + ", ".join(f"{m['documents'] / 1e6:.2f}M {size(m['most'].get('disk_bytes', 0))}" for m in marks))
     print(f"nothing to do for {idle:.0f} of {ready['seconds']:,.0f} s, at most {max(m.get('longest_idle', 0) for m in marks):.1f} s at once, without what a kill -9 cut off; the 93M before had 877 of 4,406 s and 185 a million")
     sys.exit(bool(bad))
 elif what == "kill":
@@ -80,22 +83,25 @@ elif what == "kill":
         except (OSError, StopIteration, ValueError, IndexError): continue
         # Right when another one has come, so that none is about to end.
         there = sorted((t["uid"], t["customMetadata"], t["status"]) for t in open_ones)
-        if len(there) > 1 and there[0][2] == "processing" and before is not None and len(there) > len(before):
+        if len(there) > 2 and there[0][2] == "processing" and before is not None and len(there) > len(before):
             os.kill(pid, 9); Path(to).write_text(json.dumps({"at": time.time(), "names": [t[1] for t in there]})); print("killed while sic worked on", there[0][1], "and these waited:", *[t[1] for t in there[1:]]); sys.exit()
         before = there; time.sleep(0.01)
-    sys.exit("never saw an upload wait behind another")
+    sys.exit("never saw two uploads wait behind another")
 elif what == "batches":
     bench, server, work, killed = given; sys.path.insert(0, bench); from bench import start, stop
     # With so little memory sic finds hardly anything to join. The store was copied before.
     killed = json.loads(Path(killed).read_text()); process, client, _ = start(server, f"{work}/store", "--max-indexing-memory", "256MiB")
     try: tasks = client.ask("GET", "/tasks?indexUids=docs&types=documentAdditionOrUpdate&limit=1000000")["results"]
     finally: stop(process)
-    after = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(killed["at"])) + f"{killed['at'] % 1:.6f}"[1:]; there = [t for n in killed["names"] for t in tasks if t["customMetadata"] == n]; bad = []
+    since = lambda t: calendar.timegm(time.strptime(t[:19], "%Y-%m-%dT%H:%M:%S")) + float("0" + t[19:].rstrip("Z")) - killed["at"]; there = [t for n in killed["names"] for t in tasks if t["customMetadata"] == n]; bad = []
     names, batches = [t["customMetadata"] for t in tasks], {t["batchUid"] for t in tasks}
     if len(set(names)) != len(names): bad.append(f"{len(names) - len(set(names))} uploads were sent twice")
     if len(batches) != len(tasks): bad.append(f"{len(tasks)} uploads in only {len(batches)} batches")
-    if len(there) != len(killed["names"]) or not all(t["startedAt"] > after > t["enqueuedAt"] for t in there): bad.append("they weren't all waiting when sic started again, so this kill proves nothing")
-    print("those that waited at the kill:", ", ".join(f"{t['customMetadata']} with {t['details']['indexedDocuments']:,} papers in batch {t['batchUid']}" for t in there))
+    for t in there: print(f"{t['customMetadata']} came {since(t['enqueuedAt']):.2f} s from the kill, was begun at {since(t['startedAt']):.2f} and done at {since(t['finishedAt']):.2f}")
+    # sic writes down no beginning, so one that was begun before the kill was done before sic ended too.
+    there = [t for t in there if since(t["startedAt"]) > 0 > since(t["enqueuedAt"])]
+    if len(there) < 2: bad.append("fewer than two were waiting when sic started again, so this kill proves nothing")
+    print("those that waited when sic started again:", ", ".join(f"{t['customMetadata']} with {t['details']['indexedDocuments']:,} papers in batch {t['batchUid']}" for t in there))
     print(f"THE {len(there)} THAT WAITED ARE {len(there)} BATCHES: " + (f"yes, and all {len(tasks):,} uploads have one of their own" if not bad else "NO: " + "; ".join(bad))); sys.exit(bool(bad))
 elif what in ("rest", "asleep"):
     bench, server, store, memory = given[:4]; most = float(given[4]) * 1e6 if len(given) > 4 else 0; sys.path.insert(0, bench); from all_papers import in_manifest; from bench import disk, settle, start, stop, to_merge
@@ -122,11 +128,14 @@ elif what in ("rest", "asleep"):
         count = client.ask("GET", "/indexes/docs/stats")["numberOfDocuments"]; high = high.found()
     finally: stop(process)
     if left: sys.exit(f"{left} bytes are still to be joined with {memory}")
-    known = in_manifest(Path(store)); segments = len(glob.glob(f"{store}/data/indexes/*/*.seg"))
-    print(f"{what} with {memory}: {segments} segments, {count:,} papers, {disk(store) / 1e9:.1f} GB, {known['models']} models, the last one taken at {known['trained_for'] / 1e6:.2f}M, after {time.time() - began:.0f} s {stopped}")
-    print(f"the most while sic {'joined' if what == 'rest' else 'ran'}: {high['memory_bytes'] / 1e9:.2f} GB of memory besides files, {high['disk_bytes'] / 1e9:.1f} GB in its folder")
-    for j in sorted(high["joins"], key=lambda j: -j["papers"])[:12]: print(f"  a join of {j['papers'] / 1e6:.2f}M papers from {j['segments']} segments: {j['disk_bytes_before'] / 1e9:.1f} GB in the folder when it was first seen, at most {j['most_disk_bytes'] / 1e9:.1f} GB")
+    known = in_manifest(Path(store)); files = sorted(os.path.basename(f) for f in glob.glob(f"{store}/data/indexes/*/*.seg")); segments = len(files)
+    print(f"{what} with {memory}: {segments} segments, {count:,} papers, {size(disk(store))}, {known['models']} models, the last one taken at {known['trained_for'] / 1e6:.2f}M, after {time.time() - began:.0f} s {stopped}")
+    print(f"the most while sic {'joined' if what == 'rest' else 'ran'}: {size(high['memory_bytes'])} of memory besides files, {size(high['disk_bytes'])} in its folder")
+    for j in sorted(high["joins"], key=lambda j: -j["papers"])[:12]: print(f"  a join of {j['papers'] / 1e6:.2f}M papers from {j['segments']} segments: {size(j['disk_bytes_before'])} in the folder when it was first seen, at most {size(j['most_disk_bytes'])}")
     # What sic learns at rest has all papers. A model from between is one of a few subjects, taken in the last uploads, which no note of the load has.
     if 3_100_000 < known["trained_for"] < count: print(f"NO: THE LAST MODEL WAS TAKEN AFTER THE FIRST PAPERS, at {known['trained_for'] / 1e6:.2f}M")
-    if what == "rest": Path(store, "at-rest.json").write_text(json.dumps({"documents": count, "segments": segments, "bytes": disk(store), "written by": Path(server).name, "most": high, **known}))
-    elif json.loads(Path(store, "at-rest.json").read_text())["segments"] != segments: sys.exit("the number of segments has changed")
+    now = {"documents": count, "segments": segments, "bytes": disk(store), "written by": Path(server).name, "files": files, **known}; saved = Path(store, "at-rest.json")
+    if what == "rest": saved.write_text(json.dumps({**now, "most": high})); sys.exit()
+    if not saved.exists(): print("there's no at-rest.json, so nobody knows how it was"); sys.exit(3)
+    before = json.loads(saved.read_text())
+    if before.get("files") != files: saved.write_text(json.dumps({**before, **now})); print(f"sic wrote segments anew: there were {before['segments']}, now there are {segments}"); sys.exit(4)

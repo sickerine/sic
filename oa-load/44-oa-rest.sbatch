@@ -27,7 +27,9 @@ if [ $WAY = whole ]; then # The loader itself goes on, which counts everything a
   contained $PY $bench/all_papers.py /work/trial $sic --every 5 --cores 4 --memory $MEMORY --sorted $W/oa-pass/sic-oa/sorted-5 > $LOCAL/rest.txt 2>&1 & wait $!; r=$?
 else contained $tool rest $bench $sic /work/trial/store $MEMORY $MOST > $LOCAL/rest.txt 2>&1 & wait $!; r=$?; fi
 tail -40 $LOCAL/rest.txt; [ $r = 0 ] && [ -s $LOCAL/trial/store/at-rest.json ] || { say "the joins ended with $r"; exit 5; }
-contained $tool segments /work/trial; contained $tool asleep $bench $sic /work/trial/store $ASLEEP & wait $! || { say "SIC WOULD GO ON JOINING WHILE IT'S SEARCHED"; exit 5; }
+# With other memory sic may still find something small to join. Then that's done now, and the second look has to find all as it was.
+asleep() { contained $tool asleep $bench $sic /work/trial/store $ASLEEP & wait $!; }
+asleep || asleep || { say "SIC WOULD GO ON JOINING WHILE IT'S SEARCHED"; exit 5; }; contained $tool segments /work/trial
 say "joined after $SECONDS s"
 mkdir -p $O/store.part && cp -r $LOCAL/trial/store/{data,at-rest.json,grow.json} $O/store.part/ && cp -r $LOCAL/trial/{sample,manifest.json} $LOCAL/rest.txt $O/ && cp $LOCAL/trial/load.txt $O/ 2>/dev/null; [ "$(sizes $LOCAL/trial/store)" = "$(sizes $O/store.part)" ] &&
   mv $O/store.part $O/store && ln -sfn $FROM/ready $SHARE/ready && echo $ASLEEP > $SHARE/memory || { say "THE STORE COULDN'T BE KEPT"; exit 6; }
