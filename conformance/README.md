@@ -124,6 +124,33 @@ sic 0.1.0-nightly.13 and Meilisearch 1.60.1, 29 December 2026, 5,000 of the movi
 
 An earlier run with other searches found one more, also with default settings: for `danis in`, two of 5,000 movies came too early, because `danis` can be `dan is` and more than 100 words begin with `in`. The total that differs is [described with the other differences](not-tested.md#3-not-in-the-random-comparison).
 
+## Ten everyday uses
+
+    ./everyday.py MEILISEARCH BINARY papers.ndjson --seed 1
+    ./everyday.py MEILISEARCH BINARY papers.ndjson shop keys --seed 2 --out FOLDER
+
+[everyday.py](everyday.py) does what people do who move over, with 20,000 works of [OpenAlex](https://openalex.org), as `bench/openalex.py` writes them, and a made-up shop. Two Meilisearch get the same requests, so what Meilisearch answers in two ways isn't counted. Where a search differs, a new Meilisearch and a new sic get the same documents and are asked too. All parts take about three minutes. It ends with 1 if anything differs.
+
+sic c5eeeccc4 and Meilisearch 1.60.2 on [an ARM machine at GitHub](https://github.com/sickerine/sic/actions/runs/52857094634), 30 December 2026, one to six seeds a part:
+
+| | requests compared | sic otherwise | Meilisearch right only in a new index¹ |
+|---|---:|---:|---:|
+| papers in 59 languages in one index, default settings | 11,148 | 0 | 0 |
+| a shop: filters, facets, pages, what InstantSearch sends, prices and stock that change | 2,816 | 0 | 0 |
+| whole papers, with marks and cuts in every field² | 1,264 | 0 | 0 |
+| many searches in one request, by index and as one list | 1,204 | 0 | 0 |
+| CSV | 1,110 | 0 | 0 |
+| settings that change while documents come in, and nobody waits³ | 3,024 | 0 | 18 |
+| lists of tasks and batches, page by page, canceling and deleting | 842 | 0 | 0 |
+| keys and tenant tokens, and what a browser asks before | 1,595 | 0 | 0 |
+| dumps both ways, snapshots, and going on from there | 1,497 | 0 | 0 |
+| words and meaning together⁴ | 5,097 | 0 | 0 |
+
+- ¹ It keeps what words once began with, [as described](not-tested.md#3-not-in-the-random-comparison). A new Meilisearch with the same documents answers as sic does.
+- ² But for [the last digit of long numbers](not-tested.md#4-where-sic-differs-on-purpose), which Meilisearch misreads.
+- ³ Against a Meilisearch that gets each request once it's done with the one before. One that isn't waited for had other documents in four of six runs, since [a task that fails takes others with it](not-tested.md#4-where-sic-differs-on-purpose).
+- ⁴ But for the last bits of the scores of vectors, up to 0.00000025.
+
 ## Indexes made for one fault
 
     ./aimed.py distance MEILISEARCH BINARY --seed 1 --seconds 60
