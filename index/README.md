@@ -178,6 +178,7 @@ s.prefix_use(word: str, earlier: u64, common: () -> bool) -> Extensions
 s.positions(word: str, doc: u32) -> Vec<Position>
 s.starts(word: str, finished: bool = false, visit: (Window, [u64], [u64]) -> bool) -> bool
 s.field_starts(word: str, finished: bool = false) -> Option<FieldStarts>
+s.possible_field_starts(word: str) -> Option<FieldStarts>
 FieldStarts.bitmap(s: Snapshot, w: Window, whole: bool = false) -> Vec<u64>
 s.replay(docs: [u32], word: str, prefix: bool, budget: u64, emit: (u32, u32, u16, u16, u32) -> ()) -> bool
 
@@ -359,6 +360,8 @@ if no segment has the maps, `starts` returns false without calling the visitor.
 For individual windows, `field_starts` checks coverage once and returns the
 list or none. On the same snapshot, `list.bitmap(s, w)` reads starts and
 `list.bitmap(s, w, true)` reads the possible whole-field matches.
+`possible_field_starts` also answers when some segments without the maps have too many documents with the word to read: there
+every document may start with it. Use it where places are read afterwards anyway. It returns none only if no segment has the maps.
 A join can concatenate these sets in row order, skipping deleted rows, when
 every input with the word has both maps and enough documents remain.
 
