@@ -457,8 +457,12 @@ priv fn ReadWord.first_rows(t: ReadWord, piece: u64, d: Dictionary, base: u64, m
 // Reads the first byte of each of these until one wasn't in memory, then asks for all that come after it.
 priv fn Generation.bring(st: Generation, reads: [Read], mut a: Ahead) needs { std.sys.Fs } {
     let k = 0u64
+    let last = if a.cold { 0u64 } else { std.perf.now_ns() }
     while !a.cold && k < reads.len() {
-        a.cold = late(st.files[reads[k].piece].file.view_of(), reads[k].start)
+        let _ = std.u8.black_box(st.files[reads[k].piece].file.view_of()[reads[k].start])
+        let now = std.perf.now_ns()
+        a.cold = now - last > WAIT
+        last = now
         k += 1
     }
     if k == reads.len() { return }
@@ -470,20 +474,20 @@ priv fn Generation.bring(st: Generation, reads: [Read], mut a: Ahead) needs { st
 /// their heads, and then the heads of their places and letters with the first values. They're far apart, and each would be waited for.
 fn Generation.prefetch_openings(st: Generation, fields: [u16], mut a: Ahead) needs { std.sys.Fs } {
     if !std.os.linux() || fields.is_empty() { return }
-    let lists: Vec<Read> = []
-    for i in 0..st.files.len() {
-        let (start, end) = (st.segment(i).columns_start(), st.segment(i).words_start())
-        if end > start { lists.push(Read { piece: i, start: std.num.max(start, std.u64.saturating_sub(end, 4096)), end }) }
-    }
-    st.bring(lists, mut a)
     let heads: Vec<Read> = []
     for i in 0..st.files.len() {
+        let s = st.segment(i)
+        let (start, end) = (s.columns_start(), s.words_start())
+        if end > start { heads.push(Read { piece: i, start: std.num.max(start, std.u64.saturating_sub(end, 4096)), end }) }
+    }
+    st.bring(heads, mut a)
+    heads.clear()
+    for i in 0..st.files.len() {
+        let s = st.segment(i)
+        let base = s.columns_start()
         for f in fields {
-            if st.segment(i).is_renewed() && st.segment(i).new_column(f) is .Some(_) { continue }
-            if st.segment(i).column_span(f) is .Some((from, _)) {
-                let start = st.segment(i).columns_start() + from
-                heads.push(Read { piece: i, start, end: start + HEAD * 8 })
-            }
+            if s.is_renewed() && s.new_column(f) is .Some(_) { continue }
+            if s.column_span(f) is .Some((from, _)) { heads.push(Read { piece: i, start: base + from, end: base + from + HEAD * 8 }) }
         }
     }
     st.bring(heads, mut a)
@@ -757,7 +761,7 @@ priv fn Snapshot.ask_for_spellings(s: Snapshot, words: [ReadWord], pairs: bool, 
         let base = seg.layout.words
         let (few, many) = if p.left.df < p.right.df { (p.left, p.right) } else { (p.right, p.left) }
         if many.df <= POSTING_BLOCK || few.df > s.many { continue }
-        many.near(seg.words(), few) { block =>
+        many.near(seg.words(), few, 0, std.u32.MAX) { block =>
             let (from, to) = many.block_bytes(seg.words(), block)
             reads.push(Read { piece: p.piece, start: base + from, end: base + to })
         }
@@ -768,14 +772,14 @@ priv fn Snapshot.ask_for_spellings(s: Snapshot, words: [ReadWord], pairs: bool, 
         let seg = s.segment(p.piece)
         if std.num.min(p.left.df, p.right.df) > s.many { continue }
         let seen = [std.u64.MAX, std.u64.MAX]
-        seg.common(p.left.cursor(p.piece), p.right.cursor(p.piece)) { a, b =>
+        let _ = seg.common(p.left.cursor(p.piece), p.right.cursor(p.piece), 0, std.u32.MAX, { => stop() }) { a, b =>
             for (i, block, list) in [(0u64, a.block, a.c.list), (1, b.block, b.c.list)] {
                 if block == seen[i] { continue }
                 seen[i] = block
                 let (start, end) = list.block_places(seg.words(), block - 1)
                 reads.push(Read { piece: p.piece, start: seg.layout.words + start, end: seg.layout.words + end })
             }
-            !stop()
+            true
         }
     }
     st.step(mut reads, mut a)
@@ -785,7 +789,7 @@ priv fn Snapshot.ask_for_spellings(s: Snapshot, words: [ReadWord], pairs: bool, 
         if stop() { return false }
         let seg = s.segment(p.piece)
         if std.num.min(p.left.df, p.right.df) > s.many { continue }
-        seg.common(p.left.cursor(p.piece), p.right.cursor(p.piece)) { a, b =>
+        let _ = seg.common(p.left.cursor(p.piece), p.right.cursor(p.piece), 0, std.u32.MAX, { => stop() }) { a, b =>
             a.pick(seg.words())
             b.pick(seg.words())
             steps.clear()
@@ -797,7 +801,7 @@ priv fn Snapshot.ask_for_spellings(s: Snapshot, words: [ReadWord], pairs: bool, 
                 if i < steps.len() && steps[i] + 1 == y { last = y }
             }
             if last != 0 { rows.push(RowHint { piece: p.piece, local: b.c.row, last }) }
-            !stop()
+            true
         }
     }
     st.prefetch_rows(mut rows, .Ends, mut a)
@@ -806,13 +810,14 @@ priv fn Snapshot.ask_for_spellings(s: Snapshot, words: [ReadWord], pairs: bool, 
 
 const WHOLE_LIST: u64 = 65536
 
-// The blocks that can have a row of a shorter list.
-priv fn List.near(l: List, b: [u8], few: List, emit: (u64) -> ()) {
+// The blocks that can have a row of a shorter list, of its rows from `from` to before `end`.
+fn List.near(l: List, b: [u8], few: List, from: u32, end: u32, emit: (u64) -> ()) {
     let rows = BlockRows { c: few.cursor(0) }
-    let target = 0u32
+    let target = from
     let block = 0u64
     while rows.seek(b, target) {
         let row = rows.ids[rows.index]
+        if row >= end { return }
         block = l.jump(b, block, row)
         if block == l.blocks() { return }
         emit(block)
