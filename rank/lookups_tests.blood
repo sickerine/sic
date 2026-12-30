@@ -204,3 +204,89 @@ test "a filter missed by every sample still gates the hits and all facet contrib
         assert page.total == 2 && page.hits.len() == 1 && page.hits[0].doc == 2049
     }
 }
+
+test "one rare word finds the same page across windows as reading every match" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let b = sic.index.Batch.new()
+        b.settings = .Some(sic.index.Settings { searchable: ["title"], filterable: ["g"] })
+        let step = 650 + r.below(300)
+        let rows: Vec<str> = []
+        for i in 0..66000 {
+            let title = if i == 65536 { "ox" } else if i % step == 0 { ["the ox", "ox red", "red ox ox"][r.below(3)] } else { "" }
+            b.put("{\"id\":$i,\"title\":\"$title\",\"g\":${i % 3}}")
+            rows.push(title.clone())
+        }
+        let _ = store.write(b, 64 << 20)?
+        let update = sic.index.Batch.new()
+        update.delete("0")
+        update.put("{\"id\":\"new\",\"title\":\"ox\",\"g\":1}")
+        let _ = store.write(update, 1 << 20)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        let .Some(f) = sic.filter.Filter.read("\"g >= 1\"", sic.filter.Features {})? else { assert false; return }
+        let filter = f.prepare(snapshot, sic.filter.Rules.read("[\"g\"]")?)?
+        for masked in [false, true] {
+            let columns = Table { sort: sic.filter.Sort.prepare(snapshot, []), filter: if masked { .Some(filter.clone()) } else { .None } }
+            let s: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns }
+            // Check membership from the original rows, independently of both ranking paths.
+            let ids: Vec<u32> = [snapshot.number("new") ?? std.u32.MAX]
+            for i in 1..rows.len() {
+                if rows[i].contains("ox") && (!masked || i % 3 != 0) { ids.push(snapshot.number("$i") ?? std.u32.MAX) }
+            }
+            let all = search(s, settings, Query { q: "ox ", limit: 1000 })
+            assert all.total == ids.len() && all.hits.len() == ids.len()
+            for hit in all.hits { assert ids.contains(hit.doc) }
+            for id in ids { assert all.hits.any({ hit => hit.doc == id }) }
+            for strategy in ["last", "all"] {
+                let q = Query { q: "ox ", strategy: strategy.clone(), offset: r.below(4), limit: 1 + r.below(30) }
+                let want = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
+                assert std.json.encode(search(s, settings, q)) == std.json.encode(want)
+            }
+        }
+    }
+}
+
+test "a filter missing every sample leaves the rare word to lead the search" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        // Join equal parts so the sample starts are known even when a write splits.
+        // Half the rows outside each sample pass both tests, 516,096 in all.
+        for part in 0..2u64 {
+            let b = sic.index.Batch.new()
+            if part == 0 { b.settings = .Some(sic.index.Settings { searchable: ["title"], filterable: ["a", "b"] }) }
+            let start = part * 524_288
+            for i in start..start + 524_288 {
+                let a = i % 2
+                let other = if i % 131_072 < 2048 { 1 - a } else { a }
+                let title = if i == 1_048_574 { "ox" } else { "elm" }
+                b.put("{\"id\":$i,\"title\":\"$title\",\"a\":$a,\"b\":$other}")
+            }
+            let _ = store.write(b, 1 << 30)?
+        }
+        while store.merge(1 << 30)? {}
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        assert snapshot.segments() == 1 && snapshot.number("1048574") == .Some(1_048_574)
+        let settings = Settings.of(snapshot)
+        let tokenizer = settings.splitter()
+        let .Some(f) = sic.filter.Filter.read("\"a = 0 AND b = 0\"", sic.filter.Features {})? else { assert false; return }
+        let filter = f.prepare(snapshot, sic.filter.Rules.read("[\"a\",\"b\"]")?)?
+        assert filter.estimate(snapshot) == 0
+        let columns = Table { sort: sic.filter.Sort.prepare(snapshot, []), filter: .Some(move filter) }
+        let s: Reader<Table> = Reader { snapshot, tokenizer, columns }
+        let q = Query { q: "ox ", strategy: "last", limit: 20 }
+        let p = prepared(s, settings, parse(tokenizer, q, settings), Plan {}, true)
+        let job = bucket_plan(s, snapshot, settings, q, move p, rules(settings, q, false), 4096, settings.begin())
+        let drivers = job.plan.drivers(snapshot, true)
+        assert drivers.least[0] == 1 && drivers.costs[0] == 1 && drivers.filter_cost(snapshot, Source.selection(s)) > 1
+        let answer = search(s, settings, q)
+        assert answer.total == 1 && answer.hits.len() == 1 && answer.hits[0].doc == 1_048_574
+        let want = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
+        assert std.json.encode(answer) == std.json.encode(want)
+    }
+}

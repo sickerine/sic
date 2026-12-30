@@ -250,7 +250,12 @@ def unreadable_key(binary, folder):
                 target.write(b"no key")
         assert process.wait(PATIENCE) == 1, what
         with open(f"{folder}/log") as log:
-            assert "private key file" in log.read().splitlines()[-1], what
+            message = log.read().splitlines()[-1]
+        assert "--ssl-key-path" in message, (what, message)
+        if key == pipe:
+            assert "unencrypted" in message and "private key" in message and "PEM" in message, (what, message)
+        else:
+            assert json.dumps(key, ensure_ascii=False) in message, (what, message)
     print("a key that's gone or wrong: ended with a message")
 
 

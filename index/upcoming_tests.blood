@@ -209,11 +209,17 @@ test "a rare spelling asks only for its own documents among those chosen, and a 
         s.postings("rare").expect_places(s, 0, 65536, 0, bits, .Ends)
         let h: Upcoming = hints.recv()?
         assert hints.len() == 0 && h.docs == [5007, 10007, 15007, 20007, 25007, 30007]
+        // The same half of the second window.
+        s.postings("rare").expect_places(s, 65536, 131072, 65536, bits, .Ends)
+        let next: Upcoming = hints.recv()?
+        assert hints.len() == 0 && next.docs == [70007, 75007, 80007, 85007, 90007, 95007]
         s.postings("once").expect_places(s, 0, 65536, 0, bits, .Ends)
         assert hints.len() == 0
-        s.postings("x").expect_places(s, 0, 65536, 0, bits, .Ends)
-        let all: Upcoming = hints.recv()?
-        assert hints.len() == 0 && all.docs.len() == MOST_AHEAD && all.docs[0] == 64
+        for start in [0u32, 64] {
+            s.postings("x").expect_places(s, start, 65536, 0, bits, .Ends)
+            let all: Upcoming = hints.recv()?
+            assert hints.len() == 0 && all.docs.len() == MOST_AHEAD && all.docs[0] == 64
+        }
     }
 }
 
@@ -667,5 +673,111 @@ test "what many rows need is listed together as completely as for each row alone
                 if !(part is .Data) && one_in < 10 { assert all.len() <= 8 * s.segments() }
             }
         }
+    }
+}
+
+test "one request across windows names just the records read for a prefix" (seed: u64) {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        std.sys.Fs.make_dir_all("db")?
+        let m = Manifest.new()
+        m.free = 65536 - 200
+        if m.save("db")? is .Some(e) { fail e }
+        let hints = std.sync.Channel.new<Upcoming>(32)
+        defer std.sync.Channel.release(move hints)
+        let store = Store.hinting(move Store.open("db")?, hints.sink())
+        defer Store.close(move store)
+        let b = Batch.new()
+        for i in 0..400 {
+            let word = if i % 5 == 0 { "s" } else { "sea$i sand" }
+            b.put("{\"id\":$i,\"title\":\"$word\"}")
+        }
+        let _ = store.write(b, 8 << 20)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        let p = s.prefix_postings("s")
+        p.select(1)
+        assert p.summarized()
+        let ids: Vec<u32> = []
+        let wanted: Vec<u32> = []
+        for n in 0..2 {
+            let first = m.free + n * 200
+            ids.push(first.to_u32())
+            for j in 0..2 + r.below(13) {
+                let id = (first + j * 10 + 1 + r.below(4)).to_u32()
+                ids.push(id)
+                wanted.push(id)
+            }
+        }
+        p.expect_replay(s, ids, std.u64.MAX) { _ => true }
+        assert hints.len() == 0
+        s.learn(Ahead { cold: true, empty: true })
+        p.expect_replay(s, ids, std.u64.MAX) { _ => true }
+        assert hints.len() == 1
+        let together: Upcoming = hints.recv()?
+        assert together.rows is .Records && together.docs == wanted
+        // Replay itself announces each window's reads before opening the records.
+        let apart: Vec<u32> = []
+        for n in 0..2 {
+            let w = Window.new(n)
+            let bits = Vec.filled<u64>(1024, 0)
+            for id in ids {
+                if id.to_u64() >> 16 != n { continue }
+                let at = (id - w.start).to_u64()
+                bits[at >> 6] |= 1u64 << (at & 63)
+            }
+            p.filtered(s, w, bits) { _, _, _, _ => }
+            while hints.len() != 0 {
+                let h: Upcoming = hints.recv()?
+                if h.rows is .Records { apart.append_copy(h.docs) }
+            }
+        }
+        assert together.docs == apart && together.until == std.u64.MAX
+        p.expect_replay(s, ids, 0) { _ => true }
+        assert hints.len() == 0
+        // Count ranges of the three record layers. Grouping may remove duplicate reads but cannot add
+        // a single byte outside what replaying these documents separately would touch.
+        let rows = s.state.rows_of(together.docs)
+        for part in [RecordPart.Header, RecordPart.Lengths, RecordPart.Data] {
+            let joint = s.state.row_reads(rows, part, .Records, true)
+            let separate: Vec<Read> = []
+            for row in rows {
+                for x in s.state.row_reads([row], part, .Records) {
+                    separate.push(x)
+                    assert x.end <= x.start || covered(joint, x.piece, x.start, x.end)
+                }
+            }
+            let (before, after) = (0u64, 0u64)
+            for x in separate { before += x.end - x.start }
+            for x in joint { after += x.end - x.start }
+            assert after <= before && after > 0
+        }
+        // Neither of the two singletons would leave a request by itself.
+        p.expect_replay(s, [wanted[0], wanted[wanted.len() - 1]], std.u64.MAX) { _ => true }
+        assert hints.len() == 1
+        let pair: Upcoming = hints.recv()?
+        assert pair.rows is .Records && pair.docs == [wanted[0], wanted[wanted.len() - 1]]
+        // A terminal prefix no longer applies to part of the selection.
+        let kept = [id for id in wanted if id != wanted[0]]
+        p.expect_replay(s, ids, std.u64.MAX) { id => id != wanted[0] }
+        assert hints.len() == 1
+        let terminal: Upcoming = hints.recv()?
+        assert terminal.rows is .Records && terminal.docs == kept
+        // Don't guess whether a window cut in two by the limit is sparse.
+        let cut = ids.clone()
+        while cut.len() < 1025 { cut.push(ids[ids.len() - 1]) }
+        p.expect_replay(s, cut, std.u64.MAX) { _ => true }
+        assert hints.len() == 1
+        let earlier: Upcoming = hints.recv()?
+        assert earlier.rows is .Records && earlier.docs == [id for id in wanted if id < 65536]
+        // Too many matches for replay in the first window, then a sparse one.
+        let dense: Vec<u32> = [(m.free + i).to_u32() for i in 0..30]
+        let later = [id for id in wanted if id >= 65536]
+        dense.append_copy(later)
+        p.expect_replay(s, dense, std.u64.MAX) { _ => true }
+        assert hints.len() == 1
+        let sparse: Upcoming = hints.recv()?
+        assert sparse.rows is .Records && sparse.docs == later
     }
 }
