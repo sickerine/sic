@@ -43,7 +43,8 @@ SH
     chmod +x "$tmp/clang" &&
     SIC_CLANG="${BLOOD_CC:-clang}" BLOOD_CC="$tmp/clang" BLOOD_CPU=native blood build --release $lto sic.programs.worker.main -o "$tmp/encoder" &&
     test -f "$tmp/probed" &&
-    zstd -19 -q "$tmp/encoder" -o "$tmp/bytes" &&
+    blood build sic.programs.pack.main -o "$tmp/pack" &&
+    "$tmp/pack" "$tmp/encoder" "$tmp/bytes" &&
     bytes="$tmp/bytes" perl -pi -e 'if (/^const ENCODER: /) { open my $in, "<:raw", $ENV{bytes} or die $!; local $/; my $data = <$in> or die; my $n = length $data; $data =~ s/(.)/sprintf "\\x%02x", ord $1/ges; s/\[u8; 0\] = b""/[u8; $n] = b"$data"/ or die; }' "$file"
 }
 
@@ -52,7 +53,7 @@ clean() {
   write
   if [ -n "$tmp" ]; then
     perl -pi -e 's/^const ENCODER: .*/const ENCODER: [u8; 0] = b""/' "$file"
-    rm -f "$tmp/clang" "$tmp/encoder" "$tmp/probed" "$tmp/bytes"
+    rm -f "$tmp/clang" "$tmp/encoder" "$tmp/probed" "$tmp/pack" "$tmp/bytes"
     rmdir "$tmp"
   fi
 }

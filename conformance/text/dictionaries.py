@@ -11,7 +11,8 @@ of thai, khmer, chinese, japanese and korean.
   unidic-mecab-2.1.2_src.zip           https://clrd.ninjal.ac.jp/unidic_archive/cwj/2.1.2/
   mecab-ko-dic-2.1.1-20180720.tar.gz   https://bitbucket.org/eunjeon/mecab-ko-dic/downloads/
 
-Japanese and Korean need numpy and numba. `dictionaries/README.md` says how the files are laid out.
+Japanese and Korean need numpy and numba. Their files were written with numpy 2.5.5 and numba 0.68.1, on Python 3.13.
+`dictionaries/README.md` says how the files are laid out.
 """
 
 import collections, csv, hashlib, io, math, pathlib, re, struct, sys, tarfile, unicodedata, zipfile
