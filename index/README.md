@@ -178,6 +178,7 @@ s.replay(docs: [u32], word: str, prefix: bool, budget: u64, emit: (u32, u32, u16
 
 p.is_empty() -> bool
 p.summarized() -> bool
+p.nearly_stored() -> bool                          // With at most 4,096 rows left to lists.
 p.has_field_set() -> bool
 p.df() -> u64
 p.select(tag: u32)
