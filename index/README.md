@@ -317,7 +317,9 @@ their directory together are smaller than the plain list of low row numbers.
 For some common short words, `starts` gives the documents where the literal occurs at
 position zero in any field. A second bitmap narrows these to possible whole-field matches.
 Check the field and word count before ranking. Return false from the callback to stop early.
-If a segment with the word lacks the maps, `starts` returns false without calling the visitor.
+Segments that lack the maps have few documents with the word, or had no room for them. There its list is read once
+instead, for up to 4,096 documents in all. With more, or if no segment has the maps, `starts` returns false without
+calling the visitor.
 For individual windows, `field_starts` checks coverage once and returns the
 list or none. On the same snapshot, `list.bitmap(s, w)` reads starts and
 `list.bitmap(s, w, true)` reads the possible whole-field matches.
