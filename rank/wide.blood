@@ -866,6 +866,24 @@ priv fn Pending.full(x: Pending, n: u64, end: u64, most: u64) -> bool {
     !x.rows.ids.is_empty() && (n == end || n == x.start + most || x.rows.ids.len() >= PENDING_ROWS || x.rows.positions.len() >= 65536)
 }
 
+// The last word can't improve the costs of the earlier ones. Only keep rows that could still tie the page.
+priv fn Pending.choose<S: ?Discard + Source>(mut pending: Pending, s: S, job: Search, disk: sic.index.Snapshot, settings: Settings, q: Query,
+    p: Plan, earlier: Graph, pairs: Pairs, start: u64, costs: [u32; 16], rows: Places, w: sic.index.Window, bits: [u64], near: bool,
+    n: u64, begin: u64, mut work: u64, crew: Option<view Crew>) -> bool {
+    let expired = false
+    rows.each(p, disk, w, bits, near) { mut d =>
+        if expired || work % 16 == 0 && recalled(crew) || settings.due(s, job.start, mut work) { expired = true; return }
+        d.match_terms(p, settings, q)
+        for j in start..start + 3 {
+            let cost = d.winner(earlier, p, settings, q, job.order[j], pairs).cost
+            if cost > costs[j].to_u64() { return }
+            if cost < costs[j].to_u64() { break }
+        }
+        pending.keep(d, n, begin)
+    }
+    !expired
+}
+
 priv fn Pending.keep(mut x: Pending, d: Document, n: u64, end: u64) {
     if x.rows.ids.is_empty() { x.start = n; x.rows.heads.clear() }
     let bit = d.id.to_u64() - (x.start << 16)
@@ -1396,17 +1414,7 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                     continue
                 }
                 if first && t.first == 0 && bound < base.maxima[start + 2].to_u64() - 1 {
-                    let early = Vec.filled<u64>(1024, 0)
-                    let best = Vec.filled<u64>(1024, 0)
-                    let weights = settings.by_field()
-                    for f in t.forms {
-                        p.cursors[f.words[0]].filtered(disk, w, bits) { id, _, field, at =>
-                            let row = (id - w.start).to_u64()
-                            if penalty(bucket(at.to_u64())) <= bound { early[row >> 6] |= 1u64 << (row & 63) }
-                            if field.to_u64() < weights.len() && weights[field.to_u64()] == 0 { best[row >> 6] |= 1u64 << (row & 63) }
-                        }
-                    }
-                    for j in 0..1024 { bits[j] &= early[j] & best[j] }
+                    t.early_in(p, disk, settings, w, bound, mut bits)
                     continue
                 }
                 // Both words must occur in the best field. A stored
@@ -1457,16 +1465,7 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 let near = count > 512 && top.best.len() == k && top.best[k - 1].costs[start] == 0 && (p.count > 2 || price != GAP)
                 if !rows.read(p, disk, w, bits, near, begin, { => stopped(settings, job.start, crew) }) { break }
                 if near { bits = rows.adjacent(p, bits, price, p.count - 1) }
-                rows.each(p, disk, w, bits, near) { mut d =>
-                    if expired || work % 16 == 0 && recalled(crew) || settings.due(s, job.start, mut work) { expired = true; return }
-                    d.match_terms(p, settings, q)
-                    for j in start..start + 3 {
-                        let cost = d.winner(earlier, p, settings, q, job.order[j], pairs).cost
-                        if cost > costs[j].to_u64() { return }
-                        if cost < costs[j].to_u64() { break }
-                    }
-                    pending.keep(d, n, begin)
-                }
+                if !pending.choose(s, job, disk, settings, q, p, earlier, pairs, start, costs, rows, w, bits, near, n, begin, mut work, crew) { break }
                 continue
             }
             // Documents with their words side by side come first, and the others only count if those don't fill the page. Where a few rows
@@ -1513,8 +1512,7 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 let some = Vec.filled<u64>(1024, 0)
                 for j in 0..128 { some[j] = bits[j] }
                 if !rows.read(p, disk, w, some, true, GAP, { => stopped(settings, job.start, crew) }) { break }
-                let found = 0u64
-                rows.each(p, disk, w, rows.adjacent(p, some, GAP, p.count), true) { mut d => if d.together(p) { found += 1 } }
+                let found = rows.beside(p, disk, w, some)
                 if found * 8 < need { top = Top {}; through = limit; break }
             }
             let full = alike && top.best.len() == k
@@ -1548,29 +1546,8 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
             if some_words && bits.any({ x => x != 0 }) {
                 if !rows.read_all(p, disk, w, top.price(k, start, bounded, literal_ties), settings, job.start, mut bits) { expired = true; break }
             }
-            rows.each(p, disk, w, bits, combined) { mut d =>
-                if expired || work % 16 == 0 && recalled(crew) || settings.due(s, job.start, mut work) { expired = true; return }
-                if need_whole && !sized && d.id > top.best[k - 1].doc && !literal.may_fill(s, d, shortest) { return }
-                if check_pair && top.best.len() == k && top.best[k - 1].costs[start] == 0 && !d.together(p) { return }
-                if !twin.like(s, d, literal, settings, q) {
-                    d.match_terms(p, settings, q)
-                    if (flush || split || q.fields.is_some()) && !d.supports(graph.paths[0], p) { return }
-                    twin.keep(mut d, job.judge(s, settings, q, p, graph, base, start, sort, d, literal, pairs, top.best, k))
-                }
-                let .Some(c) = twin.cost else { return }
-                c.doc = d.id
-                // A false positive belongs in the second pass in document
-                // order. Keeping it here would break ties on document id.
-                if !remaining.is_empty() {
-                    if c.costs[start] != 0 { return }
-                    let at = (c.doc - w.start).to_u64()
-                    remaining[at >> 6] &= ~(1u64 << (at & 63))
-                }
-                top.offer(s, job.order, sort, k, c)
-                if whole != MOST_RULES && top.best.len() == k {
-                    need_whole = top.best[k - 1].needs_whole(start, whole, job.order.len())
-                }
-            }
+            if !top.assess(s, job, disk, settings, q, p, graph, base, sort, start, k, literal, pairs, shortest, whole,
+                rows, w, bits, combined, check_pair, sized, flush || split || q.fields.is_some(), mut twin, mut need_whole, mut remaining, mut work, crew) { expired = true; break }
             if remaining.is_empty() || first || expired || (top.best.len() == k && top.best[k - 1].costs[start] == 0) { break }
             if wait { later.push((n, std.mem.replace(mut remaining, []))); break }
             bits = std.mem.replace(mut remaining, [])
@@ -1682,4 +1659,57 @@ fn Search.tie_block<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sna
         if many { block.ends.push(block.places.len()) }
     }
     block
+}
+
+// A row may start early and have a word in the best field at two different occurrences.
+priv fn Term.early_in(t: Term, p: Plan, disk: sic.index.Snapshot, settings: Settings, w: sic.index.Window, bound: u64, mut bits: Vec<u64>) {
+    let early = Vec.filled<u64>(1024, 0)
+    let best = Vec.filled<u64>(1024, 0)
+    let weights = settings.by_field()
+    for f in t.forms {
+        p.cursors[f.words[0]].filtered(disk, w, bits) { id, _, field, at =>
+            let row = (id - w.start).to_u64()
+            if penalty(bucket(at.to_u64())) <= bound { early[row >> 6] |= 1u64 << (row & 63) }
+            if field.to_u64() < weights.len() && weights[field.to_u64()] == 0 { best[row >> 6] |= 1u64 << (row & 63) }
+        }
+    }
+    for j in 0..1024 { bits[j] &= early[j] & best[j] }
+}
+
+priv fn Places.beside(rows: Places, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, some: [u64]) -> u64 {
+    let found = 0u64
+    rows.each(p, disk, w, rows.adjacent(p, some, GAP, p.count), true) { mut d => if d.together(p) { found += 1 } }
+    found
+}
+
+// A row left in remaining can still count in the second pass.
+priv fn Top.assess<S: ?Discard + Source>(mut top: Top, s: S, job: Search, disk: sic.index.Snapshot, settings: Settings, q: Query,
+    p: Plan, graph: Graph, base: Candidate, sort: u64, start: u64, k: u64, literal: Literal, pairs: Pairs, shortest: u64, whole: u64,
+    rows: Places, w: sic.index.Window, bits: [u64], combined: bool, check_pair: bool, sized: bool, verify: bool,
+    mut twin: Twin, mut need_whole: bool, mut remaining: Vec<u64>, mut work: u64, crew: Option<view Crew>) -> bool {
+    let expired = false
+    rows.each(p, disk, w, bits, combined) { mut d =>
+        if expired || work % 16 == 0 && recalled(crew) || settings.due(s, job.start, mut work) { expired = true; return }
+        if need_whole && !sized && d.id > top.best[k - 1].doc && !literal.may_fill(s, d, shortest) { return }
+        if check_pair && top.best.len() == k && top.best[k - 1].costs[start] == 0 && !d.together(p) { return }
+        if !twin.like(s, d, literal, settings, q) {
+            d.match_terms(p, settings, q)
+            if verify && !d.supports(graph.paths[0], p) { return }
+            twin.keep(mut d, job.judge(s, settings, q, p, graph, base, start, sort, d, literal, pairs, top.best, k))
+        }
+        let .Some(c) = twin.cost else { return }
+        c.doc = d.id
+        // A false positive belongs in the second pass in document
+        // order. Keeping it here would break ties on document id.
+        if !remaining.is_empty() {
+            if c.costs[start] != 0 { return }
+            let at = (c.doc - w.start).to_u64()
+            remaining[at >> 6] &= ~(1u64 << (at & 63))
+        }
+        top.offer(s, job.order, sort, k, c)
+        if whole != MOST_RULES && top.best.len() == k {
+            need_whole = top.best[k - 1].needs_whole(start, whole, job.order.len())
+        }
+    }
+    !expired
 }
