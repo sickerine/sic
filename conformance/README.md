@@ -145,6 +145,7 @@ sic c5eeeccc4 and Meilisearch 1.60.2 on [an ARM machine at GitHub](https://githu
 | keys and tenant tokens, and what a browser asks before | 1,595 | 0 | 0 |
 | dumps both ways, snapshots, and going on from there | 1,497 | 0 | 0 |
 | words and meaning together⁴ | 5,097 | 0 | 0 |
+
 - ¹ It keeps what words once began with, [as described](not-tested.md#3-not-in-the-random-comparison). A new Meilisearch with the same documents answers as sic does.
 - ² But for [the last digit of long numbers](not-tested.md#4-where-sic-differs-on-purpose), which Meilisearch misreads.
 - ³ Against a Meilisearch that gets each request once it's done with the one before. One that isn't waited for had other documents in four of six runs, since [a task that fails takes others with it](not-tested.md#4-where-sic-differs-on-purpose).
