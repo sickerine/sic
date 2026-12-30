@@ -10,6 +10,78 @@ Public sets of questions with documents that people judged, asked of each engine
 - **Quickwit is level with sic and Elasticsearch in words as they are spelled.** It has no word forms in this release and no vectors.
 - **Typesense is weak on whole questions**, like Meilisearch, since it too wants most words to be there. By meaning it loses 11 points in litsearch and at most about one elsewhere, and mixing makes it a little worse on the whole.
 
+## Three engines
+
+Public sets of questions with documents that people judged, asked of the real servers. nDCG@10 goes from 0 to 100 and is 100 if the best documents come first. **Bold** is where no other is more than a point better. 27 and 28 December 2026.
+
+<!-- retrieval -->
+sic 3d6367af, Meilisearch 1.60.1 and Elasticsearch 9.5.5.
+
+| nDCG@10, mean of 8 sets | sic | Meilisearch | Elasticsearch |
+|---|---:|---:|---:|
+| words, with the defaults | 17.5 | 17.5 | 41.0 |
+| words, set up for questions | **43.2** | 22.3 | 42.6 |
+| by meaning | **52.4** | 52.3 | 52.1 |
+| words and meaning | **53.2** | 52.3 | 52.9 |
+
+<details>
+<summary>Every set</summary>
+
+| words, with the defaults | sic | Meilisearch | Elasticsearch |
+|---|---:|---:|---:|
+| scifact | 37.7 | 37.7 | 66.1 |
+| nfcorpus | 25.7 | 25.7 | 30.7 |
+| scidocs | 4.7 | 4.7 | 14.9 |
+| litsearch | 1.1 | 1.1 | 39.9 |
+| trec-covid | 18.8 | 18.8 | 59.4 |
+| fiqa | 6.3 | 6.3 | 23.9 |
+| arguana | 15.1 | 15.1 | 45.8 |
+| cqadupstack-gaming | 30.3 | 30.3 | 47.1 |
+
+| words, set up for questions | sic | Meilisearch | Elasticsearch |
+|---|---:|---:|---:|
+| scifact | **68.8** | 46.7 | 68.3 |
+| nfcorpus | **32.4** | 26.9 | 32.2 |
+| scidocs | **15.5** | 8.6 | 15.5 |
+| litsearch | **42.4** | 3.7 | 41.1 |
+| trec-covid | **65.5** | 23.6 | 61.4 |
+| fiqa | **25.2** | 11.6 | 25.4 |
+| arguana | **47.8** | 19.6 | 48.3 |
+| cqadupstack-gaming | 47.7 | 37.6 | 49.1 |
+
+| by meaning | sic | Meilisearch | Elasticsearch |
+|---|---:|---:|---:|
+| scifact | **70.6** | 70.6 | 70.4 |
+| nfcorpus | **36.6** | 36.6 | 36.6 |
+| scidocs | **19.8** | 19.8 | 19.8 |
+| litsearch | **50.3** | 50.2 | 50.0 |
+| trec-covid | **82.0** | 82.0 | 82.1 |
+| fiqa | **39.2** | 38.8 | 38.0 |
+| arguana | **59.8** | 59.8 | 59.8 |
+| cqadupstack-gaming | **60.7** | 60.6 | 60.3 |
+
+| words and meaning | sic | Meilisearch | Elasticsearch |
+|---|---:|---:|---:|
+| scifact | **72.1** | 70.6 | 72.7 |
+| nfcorpus | **37.5** | 36.6 | 37.8 |
+| scidocs | **19.8** | 19.8 | 19.9 |
+| litsearch | **52.1** | 50.2 | 52.3 |
+| trec-covid | **83.9** | 82.0 | 83.8 |
+| fiqa | **39.3** | 38.8 | 39.1 |
+| arguana | **60.1** | 59.8 | 56.1 |
+| cqadupstack-gaming | **60.4** | 60.6 | 61.3 |
+
+</details>
+<!-- end -->
+
+- `/search` ranks like Meilisearch: every question got the same documents in the same order. That's made for a few words. For whole questions Elasticsearch's defaults are far better.
+- `/ask` is made for questions. It's experimental and off by default, and stands behind sic's numbers for *set up for questions* and for *words and meaning*.
+- With words set up for questions sic loses one set, cqadupstack-gaming, questions of a forum for players, by 1.4 points.
+- With its [own model](../embedders/README.md#what-the-built-in-models-cost) instead of vectors made outside, sic gets 51.3 by meaning and 52.2 mixed, about a point less.
+- All three got the same vectors, turned by chance so that Elasticsearch's one-bit codes can do their best. That changes no distance. Elasticsearch's own way of joining two rankings needs a paid licence, so its scores are added.
+
+## Every engine
+
 <!-- every -->
 sic 3d6367af, Meilisearch 1.60.1, Elasticsearch 9.5.5, Typesense 30.2 and Quickwit 0.9.3.
 

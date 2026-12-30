@@ -184,7 +184,7 @@ Lists that are sorted by time have another order then, such as rules in `dynamic
 
 ## Tests that fail when the server is quick
 
-Some client tests count on a task taking a while. These seven failed with sic nightly.1 and again with [nightly.25](../README.md#client-test-results) on GitHub's Linux machines. They passed with Meilisearch 1.60.1. The result can vary with the machine and disk.
+Some client tests count on a task taking a while. These seven failed with sic nightly.1 and again with [nightly.25](README.md#client-test-results) on GitHub's Linux machines. They passed with Meilisearch 1.60.1. The result can vary with the machine and disk.
 
 - JavaScript: two named `Get task documents` add documents and then ask for them by the number of the task, which only works until the task is done.
 - Python: `test_wait_for_task_interval_custom` looks at a task every second and expects to have waited at least one. sic is done at the first look.
