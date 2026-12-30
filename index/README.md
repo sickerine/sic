@@ -178,6 +178,7 @@ s.replay(docs: [u32], word: str, prefix: bool, budget: u64, emit: (u32, u32, u16
 
 p.is_empty() -> bool
 p.summarized() -> bool
+p.nearly_stored() -> bool                          // With at most 4,096 rows left to lists.
 p.has_field_set() -> bool
 p.df() -> u64
 p.select(tag: u32)
@@ -287,10 +288,13 @@ blocks without these facts.
 `frequent_prefix` answers the proximity rule. It counts distinct live spellings, including
 the literal, across the snapshot. A prefix qualifies at 100 spellings and at most four UTF-8 bytes.
 
-`summarized` tells the caller when a broad prefix has stored membership for the extensions.
+`summarized` tells the caller when a broad prefix has stored membership for the extensions. A segment stores a letter if the words that begin with
+it have 128 places between them, or 16 for each 64 rows of the segment if that's less, and nothing with fewer than 32 rows.
+Lists of segments without it are read beside the sets of the others, up to half as many rows as those have.
 `has_field_set` tells whether the first searchable field can be checked from the stored
 sets as well. The literal retains its own posting list. The writer samples the vocabulary
-to choose initial letters, then fills each set exactly as occurrences pass through the merge.
+to choose initial letters. An upload fills their sets from all its places before it writes the lists, and a join from the sets of its
+inputs, or exactly as occurrences pass through the merge.
 Dense maps use one bit per row. Sparse maps use 16-bit row numbers within pages of 65,536 rows.
 The writer budgets 16 bytes per row for initial letters and another two for common literals.
 The sets don't hold positions. The first read that needs them opens the extensions once, and the
