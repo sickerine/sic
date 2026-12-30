@@ -95,7 +95,9 @@ Longer questions run in the server so a slow calculation does not have to
 start over after a timeout. For longer documents during loading, the server
 sends only the pieces the model reads. A document with many pieces takes
 more of the available streams' memory allowance and has longer to finish.
-It starts in a private directory under `/tmp` and removes the program
+When a multilingual batch includes a document over 2,048 bytes, at most
+twelve documents from that batch run at once to bound peak memory.
+The encoder starts in a private directory under `/tmp` and removes the program
 and socket names once connected. No shell or second installation is needed.
 The encoder maps the same files as the server and releases them when it exits
 after a minute idle. Moving the data to a different processor needs no change.
