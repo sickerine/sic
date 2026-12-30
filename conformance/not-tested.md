@@ -183,10 +183,10 @@ Lists that are sorted by time have another order then, such as rules in `dynamic
 
 ## Tests that fail when the server is quick
 
-Some client tests count on a task taking a while. These seven failed with sic nightly.1 and again with [d95f7bb5b](../README.md#client-test-results) on GitHub's Linux machines. They passed with Meilisearch 1.60.1. The result can vary with the machine and disk.
+Some client tests count on a task taking a while. These seven failed with sic nightly.1 and again with [nightly.25](../README.md#client-test-results) on GitHub's Linux machines. They passed with Meilisearch 1.60.1. The result can vary with the machine and disk.
 
 - JavaScript: two named `Get task documents` add documents and then ask for them by the number of the task, which only works until the task is done.
 - Python: `test_wait_for_task_interval_custom` looks at a task every second and expects to have waited at least one. sic is done at the first look.
 - Ruby: four of `wait_for_task` expect to run out of time, one millisecond in two of them and a tenth of a second in the others.
 
-Java's `testGetTasksInReverse` failed with nightly.1 and passed with d95f7bb5b. It asks for the tasks since a moment, newest first and oldest first, and expects the same ones. Its client leaves out the fraction of the second, and an answer has 20 tasks. With nightly.1 sic had done more than 20 in that second, so the newest 20 aren't the oldest 20.
+Java's `testGetTasksInReverse` failed with nightly.1 and passed with nightly.25. It asks for the tasks since a moment, newest first and oldest first, and expects the same ones. Its client leaves out the fraction of the second, and an answer has 20 tasks. With nightly.1 sic had done more than 20 in that second, so the newest 20 aren't the oldest 20.

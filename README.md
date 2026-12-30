@@ -75,7 +75,7 @@ All of OpenAlex, with all fields, would take about 310 GB at rest, and up to 360
 - ³ 95 of 100 take less. These are searches asked for the first time, on one core.
 - ⁴ Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower. `/ask` is in the next row, and exact words are 17% slower in the middle but 2% on average. For both rows hundreds of questions were asked once each, of a server started anew for every hundred or so, which is the harder case: asked again, a question to `/ask` costs 1% more.
 - ⁵ On 8 cores with 16 threads, sent as 100 uploads of 103,000 papers, one after another.
-- **Which sic was measured.** Meilisearch's own tests: nightly.13. The JavaScript SDK ran against d95f7bb5b. Hard searches: c2b819ed. On disk per paper and processor time to load: 129870fd. A typical and a slow search, and after deleting: c9d9038f. A typical search with nothing in memory: 3c485caa. 16 clients at once: 23d108fb. 50 million papers: loaded with 1d515d00, searched with 51c272d6. 100 million papers: nightly.16, on an AMD EPYC 7313 shared with others.
+- **Which sic was measured.** Meilisearch's own tests: nightly.13. Its SDKs and integrations: nightly.25. Hard searches: c2b819ed. On disk per paper and processor time to load: 129870fd. A typical and a slow search, and after deleting: c9d9038f. A typical search with nothing in memory: 3c485caa. 16 clients at once: 23d108fb. 50 million papers: loaded with 1d515d00, searched with 51c272d6. 100 million papers: nightly.16, on an AMD EPYC 7313 shared with others.
 
 ## What each can do
 
@@ -149,7 +149,7 @@ To compile sic, follow [Build and run](CONTRIBUTING.md#build-and-run).
 
 ### Client test results
 
-The tests of Meilisearch's SDKs and integrations [ran against both servers](https://github.com/sickerine/sic/actions/runs/52645124572/job/162921193743), Meilisearch 1.60.1 and sic d95f7bb5b, on GitHub's Linux machines on 30 December 2026. **Bold** means as many tests passed with sic. The [count](conformance/README.md#other-clients) leaves out 34 skipped tests on each server, including JavaScript tests that [need the Enterprise Edition or a paid service](conformance/js-left-out.txt).
+The tests of Meilisearch's SDKs and integrations [ran against both servers](https://github.com/sickerine/sic/actions/runs/52645124572/job/162921193743), Meilisearch 1.60.1 and sic nightly.25, on GitHub's Linux machines on 30 December 2026. **Bold** means as many tests passed with sic. The [count](conformance/README.md#other-clients) leaves out 34 skipped tests on each server, including JavaScript tests that [need the Enterprise Edition or a paid service](conformance/js-left-out.txt).
 
 | Client | tests | pass with Meilisearch | pass with sic |
 |---|---:|---:|---:|
