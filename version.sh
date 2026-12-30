@@ -47,13 +47,45 @@ SH
     bytes="$tmp/bytes" perl -pi -e 'if (/^const ENCODER: /) { open my $in, "<", $ENV{bytes} or die $!; my $data = <$in> or die; s/= ""/= "$data"/; }' "$file"
 }
 
+# What runs once per request or seldom is built for size. Blood has one level for a whole program, but it hands clang each
+# package as LLVM's text, where every function can have its own. This writes a clang that marks these functions first.
+# Only with --lto, as the downloads are built. Without it clang then also builds less into the fast functions beside them.
+# TLS and other secrets stay out: for size a compiler may put branches where there were none.
+# Blood compiles again when what's in this file changes, so all it depends on is written into it.
+SELDOM='sic\.(tasks|server|embed|embedders|rhai|liquid|boolean|geo)|toml|http|brotli|std\.(compress|url|path)|std\.rt\.prof'
+# But these take part in every search or load, each with at least a thousandth of the instructions of some kind that count.py asks.
+# Renamed ones have to be renamed here too: `ci.sh --count` shows what got dearer.
+OFTEN='Answer\.write|App\.(begin|done|end|log_request|open|put_down|serve|turn)|Blend\.(find|look)'
+OFTEN="$OFTEN"'|Call\.(divide|goal|index|push_alone|push_names|search)|Catalog\.still_named|Chosen\.add|Early\.push'
+OFTEN="$OFTEN"'|Engine\.(authorize|features|read_before_snapshot|rules_version)|Finding\.ranked|Mark\.set'
+OFTEN="$OFTEN"'|Offers\.(choice|read)|Pick\.new|Reader\.words|Scan\.(string|value)|Scribe\.(push_line|tell)|Shelf\.take'
+OFTEN="$OFTEN"'|Steps\.end|Subject\.(by_boolean|check_sort|push_hit|search)|Wish\.check_search'
+OFTEN="$OFTEN"'|sic_filter_Documents_for_Chosen_\w+|check_object|check_range|check_style|check_value|find_place|header'
+OFTEN="$OFTEN"'|joined_filters|need_json|parse_head|push_document|push_request|push_text|push_totals|read_body|say|whole_in'
+OFTEN="$OFTEN"'|whole_number|write_change'
+
+seldom() {
+  tmp=${tmp:-$(mktemp -d)} && mkdir "$tmp/seldom" || return 1
+  real=$(command -v "${BLOOD_CC:-clang}") || { echo "version.sh: no clang here" >&2; return 1; }
+  cat > "$tmp/seldom/clang" <<SH
+#!/bin/sh
+for text in "\$@"; do :; done
+case \$text in *.ll)
+  perl -pi -e 'if (/^define .*?\@"?blood.($SELDOM)[._]/ && !/blood.\w+\.\w+_sic\.\w+\.($OFTEN)(_[0-9a-f]{10,})?\\$/ && !/ (alwaysinline|optnone|minsize) /) {
+    s/ align 64(?= )//; s/((?: #\d+)?(?: !\w+ !\d+)*) \{$/ optsize minsize\$1 {/ }' "\$text" || exit 1;;
+esac
+exec "$real" "\$@"
+SH
+  chmod +x "$tmp/seldom/clang"
+}
+
 clean() {
   tile .None
   write
   if [ -n "$tmp" ]; then
     perl -pi -e 's/^const ENCODER: str = ".*"/const ENCODER: str = ""/' "$file"
-    rm -f "$tmp/clang" "$tmp/encoder" "$tmp/probed" "$tmp/bytes"
-    rmdir "$tmp"
+    rm -f "$tmp/clang" "$tmp/encoder" "$tmp/probed" "$tmp/bytes" "$tmp/seldom/clang"
+    rmdir "$tmp/seldom" "$tmp"
   fi
 }
 
@@ -72,6 +104,7 @@ case $1 in
     "default Linux aarch64 blood build "*|"default Darwin arm64 blood build "*) tile '.Some(.Arm)';;
     *) tile .None;;
   esac || exit 1
+  case "$* " in "blood build "*"--release "*"--lto "*) seldom && BLOOD_CC="$tmp/seldom/clang" "$@"; exit;; esac
   "$@";;
 next) echo "v$next-nightly.$(($(git tag -l "v$next-nightly.*" | sed 's/.*\.//' | sort -n | tail -1) + 1))";;
 list) TZ=UTC git for-each-ref --sort=-v:refname 'refs/tags/v*-nightly.*' --format='%(refname:short)  %(if)%(*objectname)%(then)%(*objectname:short=7)%(else)%(objectname:short=7)%(end)  %(creatordate:format-local:%Y-%m-%d %H:%M)  %(contents:subject)';;
