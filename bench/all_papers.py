@@ -326,6 +326,8 @@ def main():
                 note("started", gathered_seconds=gathered)
                 try:
                     load(process, client, coming(), tasks, done)
+                    if state["loaded"] < len(whole):
+                        raise SystemExit(f"less than {a.room:.0f} GB left: {state['loaded']} of {len(whole)} groups are loaded")
                 except BaseException:
                     # No upload will end the pause that sic may be in. If its newest task is over, it has nothing to do.
                     with contextlib.suppress(OSError, http.client.HTTPException, SystemExit):
@@ -333,8 +335,6 @@ def main():
                         waits.append(max(0, time.time() - moment(last)) if last else 0)
                         note("stopped")
                     raise
-                if state["loaded"] < len(whole):
-                    raise SystemExit(f"less than {a.room:.0f} GB left: {state['loaded']} of {len(whole)} groups are loaded")
                 check_uploads(taken(client), names)
                 note("all can be searched")
                 count = run.rest(process, client, expected)
