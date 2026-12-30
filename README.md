@@ -25,7 +25,7 @@ A search engine written from scratch in [Blood](https://github.com/anomalyco/blo
 <!-- end -->
 
 - **The same answers.** sic passes 1,174 of Meilisearch's own 1,180 tests and 1,763 of the 1,765 of its JavaScript SDK. In 54,000 ordinary searches every document, order, score and total was the same. [All results](conformance/README.md#results)
-- **100 million papers on one machine.** On 18 cores they loaded in 32 minutes with 1.9 GB of memory, and took up to 4.5 GB while the files were merged afterwards. [How it does with them](bench/goals.md#100-million-papers)
+- **93 million papers on one machine.** A fifth of OpenAlex, with every field, could be searched after 53 minutes, on 16 cores and with 1.5 GB of memory. [How it loads](bench/load.md#93-million-papers) and [what 100 million smaller records take](bench/goals.md#100-million-papers)
 - **Moving is quick.** A Meilisearch dump of 1 million papers takes 25 seconds and 0.4 GB of memory to import. Meilisearch needs 187 seconds and 5.3 GB. [How to move](server/README.md#moving-from-meilisearch)
 
 <!-- large -->
