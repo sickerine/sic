@@ -22,7 +22,8 @@ since then isn't in it, nor is what sic learned and gave up when an upload came.
 started so far, and `gathered_seconds` how long the papers took before that. `idle_seconds` is how long sic had nothing to do since the last note, and
 `longest_idle` the most of it at once: from the end of the last upload that was there, or from its start, until the next one was there whole. What it joined
 in that time counts too, for that's when it learns. A stop ends a pause as well, but one by `kill -9` leaves no note, so what sic waited before that is
-missing. It stops when sic broke down, since it doesn't learn again before it's started anew.
+missing. It stops when sic broke down, since it doesn't learn again before it's started anew. For its very first model sic only estimates `trained_for`, by the
+size of that upload.
 
 sic is only started once the papers of a group and of the next one are there, and gets the first of a group while it works on the last of the one before.
 In a pause it would join all it has and learn from that, whatever subjects it is.
