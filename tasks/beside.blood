@@ -1,0 +1,209 @@
+namespace sic.tasks
+
+// Joins between batches. No batch waits for one: another thread writes the new segment, and the worker puts it in the place of its
+// inputs before the next batch. There's one at most, of all indexes together. What this knows of it is about the opening of the index
+// it was begun with, for an index that's opened again may give its number to another file.
+
+/// With how many segments that can be joined that's begun, and with how many a batch waits until it's over.
+const BESIDE_FROM: u64 = 16
+const BESIDE_MOST: u64 = 48
+
+/// A join that's out, and what became of it.
+linear struct Aside {
+    /// Whether there's a thread for it. Without one the worker joins itself.
+    hands: bool = false
+    dir: Option<u32> = .None
+    /// Which opening of the index it's about.
+    opening: u64 = 0
+    /// Of the one that's out.
+    signs: Vec<Signs>
+    /// Not begun yet, or done.
+    waiting: Vec<sic.index.Copying>
+    done: Vec<sic.index.Copying>
+    failed: Option<sic.index.Error> = .None
+    /// The last one was of no use, so the worker makes the next itself. Else none may ever be.
+    refused: bool = false
+}
+
+/// What stops a join, and what rings once nobody works on it any more.
+linear struct Signs { stops: Shared<std.sync.Atomic<bool>>, over: Shared<std.sync.WaitFlag> }
+
+priv fn Signs.close(move s: Signs) {
+    let Signs { stops, over } = move s
+    Shared.release(move stops)
+    Shared.release_with(move over) { move f => std.sync.WaitFlag.close(move f) }
+}
+
+fn Aside.new() -> Aside { Aside { signs: Vec.new_linear(), waiting: Vec.new_linear(), done: Vec.new_linear() } }
+
+fn Aside.close(move a: Aside) needs { std.sys.Fs } {
+    let Aside { signs, waiting, done, .. } = move a
+    signs.drain_with { move s => Signs.close(move s) }
+    waiting.drain_with { move c => sic.index.Copying.close(move c) }
+    done.drain_with { move c => sic.index.Copying.close(move c) }
+}
+
+/// Joins what the worker leaves here, and never returns.
+pub fn Engine.join_aside(e: Engine) needs { std.sys.Fs, std.tasks.Tasks } {
+    Shared.with_mutex(e.aside) { mut a => a.hands = true }
+    e.errands.with { bell =>
+        while true {
+            bell.recv() ?? return
+            e.join_next()
+        }
+    }
+}
+
+/// The same for one, if there's one. One thread of the pool at most works on it, for searches and batches go on meanwhile.
+fn Engine.join_next(e: Engine) needs { std.sys.Fs, std.tasks.Tasks } {
+    let next: Option<(sic.index.Copying, u32)> = Shared.with_mutex(e.aside) { mut a =>
+        let dir = a.dir ?? return .None
+        match try a.waiting.pop_linear() { .Ok(c) => .Some((move c, dir)), .Err(_) => .None }
+    }
+    let .Some((c, dir)) = move next else { return }
+    let mark = e.desk.set(dir)
+    let end = provide { Single } { try c.join() }
+    mark.clear()
+    Shared.with_mutex(e.aside) { mut a =>
+        if end is .Err(x) { a.failed = .Some(x.clone()) }
+        a.done.push_linear(move c)
+        for s in a.signs { s.over.with { f => f.notify_all() } }
+    }
+    // The worker may be asleep.
+    Shared.with_mutex(e.ledger.queue) { mut q => q.wake() }
+}
+
+priv layer Single: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { 1 }
+    ..
+}
+
+/// Whether a join is out, of this index or any.
+fn Engine.is_joining(e: Engine, dir: Option<u32> = .None) -> bool { Shared.with_mutex(e.aside) { mut a => a.dir.is_some() && (dir is .None || a.dir == dir) } }
+
+/// Begins one for an index with many small segments. False if there's nobody for it or nothing that it can do.
+priv fn Engine.begin_join(e: Engine, store: sic.index.Store, dir: u32, room: (u64) -> bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
+    let free: bool = Shared.with_mutex(e.aside) { mut a => a.hands && a.dir is .None && !a.refused }
+    if !free || e.crowded() || e.lacks_room(.Some(dir)) || e.options.memory < 2 * sic.index.BESIDE { return false }
+    // It stays open until the join is over.
+    let .Some(opening) = Shared.with_mutex(e.shelf) { mut s => s.keep_open(dir) } else { return false }
+    let found = store.beside(sic.index.BESIDE, e.options.broke_down) { bytes => e.asks(dir, bytes, room, false) } catch { x => {
+        Shared.with_mutex(e.shelf) { mut s => s.joined = .None }
+        fail from_index(x)
+    } }
+    let .Some(c) = move found else {
+        Shared.with_mutex(e.shelf) { mut s => s.joined = .None }
+        return false
+    }
+    Shared.with_mutex(e.aside) { mut a =>
+        a.dir = .Some(dir)
+        a.opening = opening
+        a.signs.push_linear(Signs { stops: c.stopper(), over: Shared.new(std.sync.WaitFlag.new()) })
+        a.waiting.push_linear(move c)
+    }
+    e.errands.with { c => { let _ = c.try_send(()) } }
+    true
+}
+
+/// Puts a segment that was joined in the place of its inputs, if that's over. Only between batches, when all that the index has counts.
+fn Engine.end_join(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    if (Shared.with_mutex(e.busy) { mut b => b.unfinished is .Some(_) }) { return }
+    let .Some((c, dir, same, failed)) = e.take_joined() else { return }
+    let held = if same { Shared.with_mutex(e.shelf) { mut s => s.store_of(dir) } } else { Option<sic.index.Store>.None }
+    let used: bool = false
+    if move held is .Some(store) {
+        defer sic.index.Store.close(move store)
+        if failed is .None {
+            match try store.swap_in(mut c) {
+                .Ok(took) => {
+                    used = took
+                    if took { if (try e.note_merge(store, dir)) is .Err(x) { std.Log.error("Merging segments: ${x.message}") } }
+                },
+                .Err(x) => failed = .Some(x.clone()),
+            }
+        }
+    }
+    sic.index.Copying.close(move c, same)
+    Shared.with_mutex(e.aside) { mut a => a.refused = !used }
+    if failed is .Some(x) {
+        e.found(dir, from_index(x))
+        std.Log.error("Merging segments: ${e.not_joined(dir, x).message}")
+    }
+}
+
+/// The join that's over, its index, whether that's still open as it was, and why it failed. Then none is out any more.
+priv fn Engine.take_joined(e: Engine) -> Option<(sic.index.Copying, u32, bool, Option<sic.index.Error>)> {
+    let found: Option<(sic.index.Copying, u32, u64, Option<sic.index.Error>)> = Shared.with_mutex(e.aside) { mut a =>
+        let dir = a.dir ?? return .None
+        match try a.done.pop_linear() {
+            .Ok(c) => {
+                a.dir = .None
+                std.mem.replace(mut a.signs, Vec.new_linear()).drain_with { move s => Signs.close(move s) }
+                .Some((move c, dir, a.opening, std.mem.take(mut a.failed)))
+            },
+            .Err(_) => .None,
+        }
+    }
+    let .Some((c, dir, opening, failed)) = move found else { return .None }
+    let same: bool = Shared.with_mutex(e.shelf) { mut s =>
+        s.joined = .None
+        s.opening(dir) == .Some(opening)
+    }
+    .Some((move c, dir, same, failed))
+}
+
+/// Waits until nobody works on the join any more.
+priv fn Engine.await_join(e: Engine) {
+    let over: Option<Shared<std.sync.WaitFlag>> = Shared.with_mutex(e.aside) { mut a => if a.done.is_empty() && !a.signs.is_empty() { .Some(a.signs[0].over.share()) } else { .None } }
+    if move over is .Some(f) {
+        f.with { f => { let _ = f.wait_timeout(3_600_000_000_000) } }
+        Shared.release_with(move f) { move f => std.sync.WaitFlag.close(move f) }
+    }
+}
+
+/// Gives up the join that's out, of this index or any, and waits until all its files are gone. Not to be called with a lock held, and only
+/// by the worker. What it was of isn't to blame.
+fn Engine.give_up_join(e: Engine, dir: Option<u32> = .None) needs { std.sys.Fs } {
+    if !e.is_joining(dir) { return }
+    let begun: bool = Shared.with_mutex(e.aside) { mut a =>
+        for s in a.signs { s.stops.with { x => x.store(true, .Release) } }
+        // Nobody has begun it.
+        match try a.waiting.pop_linear() { .Ok(c) => { a.done.push_linear(move c); false }, .Err(_) => true }
+    }
+    if begun { e.await_join() }
+    if e.take_joined() is .Some((c, _, same, _)) { sic.index.Copying.close(move c, same) }
+}
+
+/// Joins small segments after a batch that mostly changed what was there. False if the worker has to do it itself. Loads leave it to the
+/// worker, which gets more memory the larger they are and copies less for it. Here a long join would make the next one longer.
+fn Engine.thin_aside(e: Engine, store: sic.index.Store, dir: u32, snap: sic.index.Snapshot, room: (u64) -> bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
+    let (hands, refused): (bool, bool) = Shared.with_mutex(e.aside) { mut a => (a.hands, a.refused) }
+    if !hands || refused || (Shared.with_mutex(e.busy) { mut b => b.may_learn }) { return e.is_joining(.Some(dir)) }
+    if e.is_joining() {
+        // Too many come for it. The batch after this one waits.
+        if e.is_joining(.Some(dir)) && snap.needs_trim(sic.index.BESIDE, BESIDE_MOST) {
+            e.await_join()
+            e.end_join()
+        }
+        return e.is_joining(.Some(dir)) || !snap.needs_trim(sic.index.BESIDE, BESIDE_MOST)
+    }
+    if !snap.needs_trim(sic.index.BESIDE, BESIDE_FROM) { return true }
+    e.begin_join(store, dir, room)?
+}
+
+/// How long nothing has to come before files that only an older manifest names are removed. That takes a few syncs, and a load that
+/// goes on has them removed when the log has enough for that.
+priv const CALM: u64 = 2_000_000_000
+
+/// Removes the files that joins beside the batches have replaced, once it's calm.
+fn Engine.free_replaced(e: Engine, bell: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    let full: Vec<u32> = Shared.with_mutex(e.shelf) { mut s => [n for n in s.numbers() if s.has_replaced(n)] }
+    if full.is_empty() || e.crowded() || bell.wait_timeout(CALM) { return }
+    for dir in full {
+        if bell.is_set() { return }
+        if (try e.settle_index(dir)) is .Err(x) {
+            std.Log.error("Making an index safe: ${x.message}")
+            return e.leave_the_disk()
+        }
+    }
+}
