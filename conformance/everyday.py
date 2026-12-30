@@ -38,6 +38,9 @@ def clean(value):
 
 def digit(one, two):
     """Meilisearch reads some numbers with a mistake in the last digit, see not-tested.md."""
+    if isinstance(one, str) and isinstance(two, str) and re.fullmatch(r"-?\d+\.\d{10,}", one) and re.fullmatch(r"-?\d+\.\d{10,}", two):
+        # As marked and cut fields have them.
+        one, two = float(one), float(two)
     return isinstance(one, float) and isinstance(two, float) and abs(one - two) <= 1e-15 * max(abs(one), abs(two))
 
 
@@ -397,7 +400,7 @@ def fill(p, options):
     p.write("POST", "/indexes/articles/documents", some, sure=True)
     p.write("POST", "/indexes/people/documents?primaryKey=key", people, sure=True)
     p.write("PATCH", "/indexes/people/settings", {"filterableAttributes": ["country"]})
-    p.write("POST", "/indexes/help/documents", "\n".join(json.dumps(d) for d in help_), kind="application/x-ndjson", sure=True)
+    p.write("POST", "/indexes/help/documents?primaryKey=slug", "\n".join(json.dumps(d) for d in help_), kind="application/x-ndjson", sure=True)
     texts = {"shop": [x["title"] for x in products], "articles": [x["title"] for x in some], "people": [x["name"] for x in people], "help": [x["title"] for x in help_]}
     return products, texts
 
@@ -506,7 +509,8 @@ def rush(p, options, rounds):
 
 
 def hurry(options):
-    """The same requests go to one more Meilisearch, which gets each only when it's done with the one before. That's what has to come out."""
+    """The same requests go to one more Meilisearch, which gets each only when it's done with the one before. That's what has to come out.
+    It still keeps some of what words once began with, see not-tested.md, so where it differs from sic a new one with the same documents is asked."""
     p = Part(options, "hurry")
     calm = Server(options.meilisearch, f"{p.folder}/calm")
 
@@ -518,7 +522,21 @@ def hurry(options):
         p.count["asked"] += 1
         right = get(calm)
         p.count["Meilisearch in a hurry not as when it's waited for"] += bool(differences(right, get(p.servers[0]), 1e-12))
-        p.judge(right, get(p.servers[2]), lambda: (), about)
+        ours = get(p.servers[2])
+        if "body" in about and differences(right, ours, 1e-12):
+            if not differences(get(renewed()), ours, 1e-12):
+                p.count["Meilisearch right only in a new index"] += 1
+                return
+        p.judge(right, ours, lambda: (), about)
+
+    def renewed():
+        if not new:
+            new.append(Server(options.meilisearch, f"{p.folder}/new-{turn}"))
+            settings = calm.send("GET", "/indexes/rush/settings")[2]
+            for method, path, body in (("PATCH", "/indexes/rush/settings", settings), ("POST", "/indexes/rush/documents?primaryKey=id", all_(calm)[0])):
+                if new[0].wait(new[0].send(method, path, body)[2]["taskUid"])["status"] != "succeeded":
+                    raise SystemExit("a new index refuses the same documents")
+        return new[0]
 
     def loose(body):
         """A search without the order of equally good hits, which goes by how tasks fell into batches."""
@@ -530,7 +548,7 @@ def hurry(options):
             return [status, {}, answer]
         return get
     for turn in range(6):
-        p.steps = []
+        p.steps, new = [], []
         products = rush(p, options, 50)
         states = []
         for method, path, body, more in p.steps:
@@ -543,6 +561,8 @@ def hurry(options):
             body = {k: v for k, v in visit(products, p.r).items() if k in ("q", "facets", "matchingStrategy", "attributesToHighlight", "highlightPreTag", "highlightPostTag")}
             body = {**body, **({"filter": p.r.choice(["stock > 50", 'brand = "3M"', "price < 20", "stock = 7"])} if p.r.random() < .5 else {}), **({"facets": ["brand", "stock"]} if "facets" in body else {})}
             both(loose(body), {"body": body})
+        for s in new:
+            s.engine.stop()
     p.servers.append(calm)
     return p
 
