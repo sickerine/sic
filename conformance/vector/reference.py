@@ -50,7 +50,7 @@ def server(binary, work, *, allow_loopback=False):
                         break
                     except OSError:
                         time.sleep(.05)
-                assert call("/version")["pkgVersion"] == "1.60.1"
+                assert call("/version")["pkgVersion"] == "1.60.2"
                 yield call, task, Path(tmp)/"db"
             finally:
                 if proc.poll() is None:

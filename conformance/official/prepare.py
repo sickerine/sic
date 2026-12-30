@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Turns a checkout of Meilisearch v1.60.1 into tests of an external server.
+"""Turns a checkout of Meilisearch v1.60.2 into tests of an external server.
 
     prepare.py CHECKOUT
 

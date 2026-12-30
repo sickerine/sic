@@ -11,8 +11,9 @@ import argparse, hashlib, json, os, pathlib, platform, re, shutil, signal, stati
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SIC = os.path.dirname(os.path.dirname(HERE))
-MEILISEARCH = "https://github.com/meilisearch/meilisearch/releases/download/v1.60.1/meilisearch-linux-amd64"
-MEILISEARCH_IS = "26c0be1309175050ce9b4d86b0f7653575af77595c1c4504a9892c1d1ecf7a27"
+VERSION = "1.60.2"
+MEILISEARCH = f"https://github.com/meilisearch/meilisearch/releases/download/v{VERSION}/meilisearch-linux-amd64"
+MEILISEARCH_IS = "81c44a22db2181fe85df5374ebf3869dc48fc2d04783fae3d170b25d1fab9f0d"
 ELASTICSEARCH = "https://artifacts.elastic.co/downloads/elasticsearch/elasticsearch-9.5.5-linux-x86_64.tar.gz"
 # Engine, which fields are searched, how Elasticsearch refreshes, and what the summary calls it.
 # An engine's runs follow each other, so that its stores can go before the next one's come.
@@ -35,14 +36,18 @@ def versions():
     return common
 
 
+def matches(program):
+    with open(program, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest() == MEILISEARCH_IS
+
+
 def fetch(a):
     os.makedirs(f"{a.folder}/app/es", exist_ok=True), os.makedirs(f"{a.folder}/shop", exist_ok=True)
     program = f"{a.folder}/app/meilisearch"
-    if not os.path.exists(program):
+    if not os.path.exists(program) or not matches(program):
         urllib.request.urlretrieve(MEILISEARCH, program + ".part")
-        with open(program + ".part", "rb") as f:
-            if hashlib.file_digest(f, "sha256").hexdigest() != MEILISEARCH_IS:
-                raise SystemExit("this isn't the Meilisearch the numbers were measured with")
+        if not matches(program + ".part"):
+            raise SystemExit(f"expected Meilisearch {VERSION}")
         os.chmod(program + ".part", 0o755), os.rename(program + ".part", program)
     if not os.path.exists(f"{a.folder}/app/es/done"):
         packed = f"{a.folder}/app/es.tar.gz"
@@ -129,7 +134,9 @@ def race(a):
     else:
         program, about = versions().program(SIC, pathlib.Path(a.folder))
     groups = limited()
-    how = {"commit": about["commit"], "sic": hashlib.sha256(open(program, "rb").read()).hexdigest()[:16], "products": a.products, "seconds": a.seconds, "hold": a.hold, "rates": a.rates, "cores": a.cores, "only": a.only or ["sic", "elasticsearch", "meilisearch"], "limited": groups}
+    if (not a.only or "meilisearch" in a.only) and not matches(f"{a.folder}/app/meilisearch"):
+        raise SystemExit(f"fetch Meilisearch {VERSION} first")
+    how = {"meilisearch": VERSION, "commit": about["commit"], "sic": hashlib.sha256(open(program, "rb").read()).hexdigest()[:16], "products": a.products, "seconds": a.seconds, "hold": a.hold, "rates": a.rates, "cores": a.cores, "only": a.only or ["sic", "elasticsearch", "meilisearch"], "limited": groups}
     path = f"{a.folder}/results.jsonl"
     lines = [json.loads(line) for line in open(path)] if os.path.exists(path) else []
     if not lines:
@@ -244,7 +251,7 @@ def highest(result, rule):
 def summary(a, lines, last=False):
     head, runs = lines[0], lines[1:]
     out = [f"# Price and stock changes on {head['how']['products']:,} products", "",
-           f"sic {head['how']['commit'] or head['how']['sic']}, Meilisearch 1.60.1, Elasticsearch 9.5.5, in turns on one machine, {max((x['round'] for x in runs), default=0)} rounds. "
+           f"sic {head['how']['commit'] or head['how']['sic']}, Meilisearch {head['how'].get('meilisearch', '1.60.1')}, Elasticsearch 9.5.5, in turns on one machine, {max((x['round'] for x in runs), default=0)} rounds. "
            "The middle of the rounds, with the lowest and highest.", ""]
     out += [f"- {k}: {json.dumps(v) if isinstance(v, dict) else v}" for k, v in head["machine"].items()]
     by = {name: [x["result"] for x in runs if x["name"] == name and x["result"]] for *_, name in RUNS}

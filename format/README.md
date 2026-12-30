@@ -1,6 +1,6 @@
 # format
 
-Marks and crops what a search found, for `_formatted` and `_matchesPosition`, as Meilisearch 1.60.1 does.
+Marks and crops what a search found, for `_formatted` and `_matchesPosition`, as Meilisearch 1.60.2 does.
 
 ```blood
 let finder = Finder.new(terms)                                   // what the query looks for, from `rank`

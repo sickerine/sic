@@ -164,7 +164,7 @@ own, each of which sends one request at a time. One that doesn't answer keeps no
 
 ## Checks
 
-They need a Meilisearch 1.60.1. Every one takes `--seed` and prints what differs.
+They need a Meilisearch 1.60.2. Every one takes `--seed` and prints what differs.
 
 - `conformance/tasks/both.py MEILISEARCH SIC`: random tasks, with everything that comes of them. `--vectors`, `--dumps` and `--kill` add those.
 - `conformance/tasks/keys.py MEILISEARCH SIC`: what keys and tenant tokens may do.

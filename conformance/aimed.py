@@ -401,7 +401,7 @@ def main():
     kinds = {"distance": distance, "letter": letter, "uneven": uneven, "numbers": numbers, "rivals": rivals}
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("kind", choices=kinds)
-    parser.add_argument("programs", nargs="+", metavar="PROGRAM", help="Meilisearch 1.60.1, then those to compare with it")
+    parser.add_argument("programs", nargs="+", metavar="PROGRAM", help="Meilisearch 1.60.2, then those to compare with it")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--seconds", type=float, default=60, help="how long to ask once the first documents are in. New indexes in between count")
     parser.add_argument("--documents", type=int)

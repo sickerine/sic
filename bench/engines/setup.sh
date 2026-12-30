@@ -7,7 +7,7 @@ mkdir -p "$app"/{quickwit,typesense,es,qdrant,crane,vespa/root,meilisearch}; cd 
 github=https://github.com
 unpack() { curl -fsSL "$2" | tar -xz --no-same-owner -C "$1" "${@:3}"; }
 unpack es https://artifacts.elastic.co/downloads/elasticsearch/elasticsearch-9.5.5-linux-x86_64.tar.gz
-curl -fsSL -o meilisearch/meilisearch $github/meilisearch/meilisearch/releases/download/v1.60.1/meilisearch-linux-amd64
+curl -fsSL -o meilisearch/meilisearch $github/meilisearch/meilisearch/releases/download/v1.60.2/meilisearch-linux-amd64
 chmod +x meilisearch/meilisearch
 id engines >/dev/null 2>&1 || useradd --system engines # Elasticsearch refuses to run as root.
 uv venv -q -p 3.13 "$work/env"

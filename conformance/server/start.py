@@ -294,7 +294,7 @@ def starts(meilisearch):
 
     # Data that's there already.
     yield Start("data", before=data(), ask=[FOUND, ("GET", "/tasks")])
-    for v in [None, "1.59.3", "2.0.0", "1.60.1\n"]:
+    for v in [None, "1.59.3", "2.0.0", "1.60.2\n"]:
         for more in [[], ["--upgrade-db"]]:
             yield Start(f"data of version {v!r} {' '.join(more)}", more, before=version(v), ask=[FOUND])
     yield Start("--upgrade-db with data of now", ["--upgrade-db"], before=data(), ask=[FOUND])

@@ -107,6 +107,10 @@ What does nothing is named at the start if it was given, except `--no-analytics`
 `MEILI_` and isn't known. [options.blood](options.blood) has them all,
 [config.blood](config.blood) reads the file, and [greeting.blood](greeting.blood) has the text at the start.
 
+`MEILI_EXPERIMENTAL_MAX_CROP_MARKER_LEN` sets the limit in bytes for `cropMarker`.
+`MEILI_EXPERIMENTAL_MAX_HIGHLIGHT_TAG_LEN` sets it for `highlightPreTag` and `highlightPostTag` separately.
+Both limits default to 100. They apply even when no field is cropped or highlighted.
+
 On Linux, columns of numbers that changed, such as prices, stay in files without a name in `/dev/shm` for a while. They only go into
 the index's folder in a long pause or once the log has grown. They take at most 256 MB together, and no more than a sixteenth of
 `--max-indexing-memory`. Docker gives a container just 64 MB there, which is enough for two changing fields of about nine million

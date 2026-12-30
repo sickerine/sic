@@ -1,6 +1,6 @@
 # text
 
-Splits text into words exactly as Meilisearch 1.60.1 does (charabia 0.10.0 with all its languages, used the way milli uses it).
+Splits text into words exactly as Meilisearch 1.60.2 does (charabia 0.10.0 with all its languages, used the way milli uses it).
 
 ## For indexing
 
