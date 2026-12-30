@@ -18,6 +18,17 @@ all_papers.py takes them from there with --files. The same command goes on after
 import concurrent.futures, gzip, itertools, json, os, random, socket, sys, time, urllib.request
 
 PLACE = "https://openalex.s3.amazonaws.com/"
+# Of papers sorted by subject so many come first, whatever theirs is.
+MIXED = 3_000_000
+# So many are in a file to load, of these and of those that follow by subject. The more papers an upload has, the more sic joins at once after it, and from
+# 1.5 million on it learns from what it joins. By subject that would be a few subjects, and what comes next would be packed like them. After 30,000 papers it
+# joins about a million. After as few it would learn from too few in the beginning, and once more from all in the end.
+FIRST, SORTED = 125_000, 30_000
+
+
+def rules(listed):
+    """What decides how the papers of a snapshot are cut into files to load, besides which of its files are taken."""
+    return {"snapshot": listed["date"], "mixed": MIXED, "first": FIRST, "sorted": SORTED}
 
 
 def document(line):

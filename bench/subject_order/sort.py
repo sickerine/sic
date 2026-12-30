@@ -21,18 +21,12 @@ from pathlib import Path
 import numpy as np
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent)]
-from openalex import chosen, kept_as
+from openalex import FIRST, MIXED, SORTED, chosen, kept_as, rules
 from order import DEPTH, fit
 
 SAMPLE, BATCH = 200_000, 4_000_000_000
 # They are drawn from all over so many files or up to twice as many: the first papers of a file aren't like the others.
 LEARNED = 100
-# So many papers come first, whatever their subject.
-MIXED = 3_000_000
-# So many are in a file to load, of these and of those that follow by subject. The more papers an upload has, the more sic joins at once after it, and from
-# 1.5 million on it learns from what it joins. By subject that would be a few subjects, and what comes next would be packed like them. After 30,000 papers it
-# joins about a million. After as few it would learn from too few in the beginning, and once more from all in the end.
-FIRST, SORTED = 125_000, 30_000
 # So many papers are kept as they are for all_searches.py.
 SAMPLED = 20_000
 
@@ -58,8 +52,8 @@ def learn(out):
     print(f"learned from {n:,} papers and {kept.sum():,} words", flush=True)
 
 
-def plan(out, files, batches, rare, order):
-    """Cuts the batches into files to load. One in `rare` papers comes first."""
+def plan(out, listed, files, batches, rare, order):
+    """Cuts the batches of these files of a snapshot into files to load. One in `rare` papers comes first."""
     parts = []
     for batch in range(batches):
         rows = np.fromfile(out / f"{batch:04}.index", "<u4").reshape(-1, 3).astype(np.int64)
@@ -96,7 +90,7 @@ def plan(out, files, batches, rare, order):
     order = json.loads(order.read_text()) if order else list(range(len(cut)))
     if sorted(order) != list(range(len(cut))):
         raise SystemExit(f"the order has to have each number from 0 to {len(cut) - 1} once")
-    (out / "plan.new").write_text(json.dumps({"files": cut, "order": order}))
+    (out / "plan.new").write_text(json.dumps({"rules": rules(listed), "files": cut, "order": order}))
     os.replace(out / "plan.new", out / "plan.json")
     subjects = len(np.unique(parts[parts[:, 0] > 0, 0]))
     print(f"{found:,} papers of {subjects:,} subjects in {len(cut):,} files to load, {int(parts[:, 4].sum()) / 1e9:.1f} GB; {mixed:,} of them come first", flush=True)
@@ -107,7 +101,8 @@ def main():
     p.add_argument("program"), p.add_argument("manifest", type=Path), p.add_argument("files"), p.add_argument("out", type=Path)
     p.add_argument("--every", type=int), p.add_argument("--cores", type=int, default=16), p.add_argument("--order", type=Path)
     a = p.parse_args()
-    files, out = chosen(json.loads(a.manifest.read_text()), a.every), a.out
+    listed, out = json.loads(a.manifest.read_text()), a.out
+    files = chosen(listed, a.every)
     missing = [f for f in files if not os.path.exists(kept_as(a.files, f))]
     if missing:
         raise SystemExit(f"{len(missing)} of {len(files)} files aren't there yet")
@@ -129,7 +124,7 @@ def main():
         learn(out)
     rare = max(4, total // MIXED)
     run("sort", out / "tree", out, out / "files", max(1, total // SAMPLED), rare)
-    plan(out, files, batch + 1, rare, a.order)
+    plan(out, listed, files, batch + 1, rare, a.order)
 
 
 if __name__ == "__main__":

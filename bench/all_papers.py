@@ -44,7 +44,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bench import clock, disk, start, stop, to_merge
 from grow import Run, load, numbered, taken, write
 from large import NEW, OPENALEX, configure, program, short, tied, told_load, written
-from openalex import PLACE, chosen, dealt
+from openalex import PLACE, chosen, dealt, rules
 
 GROUP = 7_500_000_000
 # So much of a sorted batch is read at once.
@@ -192,6 +192,8 @@ def main():
         cut = json.loads((a.sorted / "plan.json").read_text())
         if sorted(cut["order"]) != list(range(len(cut["files"]))) or counted(cut["files"]) != counted(picked):
             raise SystemExit("other papers were sorted than these: --every has to be the same")
+        if cut.get("rules") != rules(listed):
+            raise SystemExit(f"{a.sorted} was sorted from another snapshot or by other rules ({cut.get('rules', 'it has none')}) than now ({rules(listed)}): sort into a new folder")
         picked = [cut["files"][i] for i in cut["order"]]
     whole = groups(picked)
     expected = counted(picked)
@@ -200,7 +202,7 @@ def main():
     print(f"snapshot of {listed['date']}: {sum(map(len, whole)):,} files, {sum(map(counted, whole)):,} records, "
           f"{sum(map(packed, whole)) / 1e9:.1f} GB packed, {len(whole)} groups", flush=True)
     # A store tells its uploads apart by their numbers only. Those of another plan would count as sent.
-    plan = f"{expected:,} papers in {sum(map(len, names)):,} uploads, {hashlib.sha256(json.dumps([names, whole]).encode()).hexdigest()[:16]}"
+    plan = f"{expected:,} papers in {sum(map(len, names)):,} uploads, {hashlib.sha256(json.dumps([rules(listed), names, whole]).encode()).hexdigest()[:16]}"
     run = Run(str(store))
     state = run.state
     begun = state.get("plan")
