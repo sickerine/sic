@@ -11,7 +11,7 @@ WORK has to be on the disk of the stores, as their segments are linked.
 Each core gets its share of the searches, and two servers that take turns. There are two (--rounds) rounds with new servers, and in the second the other build goes first.
 A search that finds pages missing from memory does more work, so of each round only the build that was asked second counts: the first one has just
 fetched the pages for both. So the store may be larger than the memory. Searches that seem dearer by over 5% get two more rounds, and the
-lowest count without missing pages counts. All replies are compared whole.
+lowest count without missing pages counts. All replies are compared whole. sic's own limit of 1.5 s for a search is lifted.
 
 WORK/result.txt has at most 50 lines, WORK/dearest.tsv the 100 dearest searches, WORK/dearer.tsv all that got dearer by over 5%, and WORK/counts.json
 everything. It begins no search after --minutes (60) and says what's missing. The same command goes on after a stop. It ends with 1 if a reply differs, with 2 if searches are missing.
@@ -29,8 +29,10 @@ from large import NEW, compared, program, short, small
 DEARER, DEAREST, LINES, WIDE = 5, 100, 50, 170
 # Below so many instructions a change of some percent is only chance.
 LEAST = 200_000
-# So many searches at a time: what's finished is kept when time is up.
+# At most so many searches at a time: what's finished is kept when time is up.
 PIECE = 40
+# sic stops after 1.5 s, and what a dear search had taken until then would be its count.
+CUTOFF = {"searchCutoffMs": 600_000}
 
 
 def worker(core, servers, store, folder, asked, jobs, done, until):
@@ -45,7 +47,7 @@ def worker(core, servers, store, folder, asked, jobs, done, until):
                 done.put((turn, some, None))
                 continue
             try:
-                done.put((turn, some, compared(servers, [store, store], folder, [asked[n] for n in some], None, turn, fill=False)))
+                done.put((turn, some, compared(servers, [store, store], folder, [asked[n] for n in some], CUTOFF, turn, fill=False)))
             except (RuntimeError, OSError) as error:
                 done.put((turn, some, str(error)[-600:]))
     finally:
@@ -58,8 +60,8 @@ def rounds(known, name, turns, which, servers, store, a, asked, until, save):
     jobs, done, waiting = NEW.Queue(), NEW.Queue(), 0
     for turn in turns:
         left = [n for n in which if str(turn) not in found.get(str(n), {})]
-        # Neighbours are of one kind, and a kind that costs much would be one core's.
-        pieces = max(1, -(-len(left) // PIECE))
+        # Neighbours are of one kind, and a kind that costs much would be one core's. Each core gets something of few searches too.
+        pieces = max(1, -(-len(left) // PIECE), min(len(left), a.cores * 2))
         for i in range(pieces):
             if left[i::pieces]:
                 jobs.put((turn, left[i::pieces]))

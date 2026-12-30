@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """A few searches in the store that all_papers.py loaded, each with nothing of the store in memory and then again: time, bytes, instructions and rounds.
 
-    few_searches.py WORK SIC FOLDER QUESTIONS [--rounds N] [--within GB]
+    few_searches.py WORK SIC FOLDER QUESTIONS [--rounds N] [--within GB] [--apart]
 
 QUESTIONS is a JSON list of bodies for /search. The store is copied to FOLDER, on a disk of this computer, as all_searches.py does, unless it's there
 already. In each of 5 rounds (--rounds) every search gets a server that has just started with none of the store's files in memory, which is checked. It shows
 one page of papers first, as any first search has to read what all need. Then the search is asked, and twice again. The last time counts as the
 warm one, as what was read ahead may only have come during the second.
+With --apart the store may still have segments to join, which a small MEILI_MAX_INDEXING_MEMORY keeps as they are.
 Searches may take as long as they need: sic's own limit of 1.5 s is lifted, and the result says which would have reached it.
 
 A round of the disk begins with the first read that's sent after something of the round before came back. No rights are needed for that: a process of its own
@@ -133,7 +134,7 @@ def counter():
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("work", type=Path), p.add_argument("sic"), p.add_argument("folder", type=Path), p.add_argument("questions", type=Path)
-    p.add_argument("--rounds", type=int, default=5), p.add_argument("--within", type=float)
+    p.add_argument("--rounds", type=int, default=5), p.add_argument("--within", type=float), p.add_argument("--apart", action="store_true")
     a = p.parse_args()
     work, folder, memory, bodies = a.work.resolve(), a.folder.resolve(), memory_limit(), json.loads(a.questions.read_text())
     if a.within and memory > a.within * (1 << 30) * 1.01:
@@ -151,7 +152,7 @@ def main():
     guard = tied(process.pid)
     try:
         client.wait(client.ask("PATCH", "/indexes/docs/settings", json.dumps({"searchCutoffMs": 600_000}))["taskUid"])
-        settle(process, client)
+        settle(process, None if a.apart else client)
         answers = [client.ask("POST", "/indexes/docs/search", json.dumps({**body, "attributesToRetrieve": ["id"], "showRankingScore": True})) for body in bodies]
     finally:
         guard.kill(), guard.communicate(), stop(process)
@@ -212,7 +213,7 @@ def main():
     shown = lambda row: " | ".join("-" if x is None else f"{x:.1f}" if x < 100 else f"{x:.0f}" for x in row)
     every = [s for searches in found for s in searches]
     lines = head + ["", f"The middle of {a.rounds} rounds for each search:", "warm ms | cold ms | cold MB | rounds | pages by one thread | warm million instructions | cold | hits | question"]
-    lines += [f"{shown(row)} | {answer['estimatedTotalHits']} | {body['q']}" for row, answer, body in zip(rows, answers, bodies)]
+    lines += [f"{shown(row)} | {answer['estimatedTotalHits']} | {body.get('q') or body.get('boolean')}" for row, answer, body in zip(rows, answers, bodies)]
     lines += [f"{shown([middle(column) for column in zip(*rows)])} | | typical", ""]
     problems = [(sum(not s["cold"]["clean"] for s in every), "searches with something of the files still in memory"), (sum(not s["same"] for s in every), "searches with ANOTHER ANSWER"),
                 (sum(s["warm"]["bytes"] > 0 for s in every), f"repeats that still read from the disk, {max(s['warm']['bytes'] for s in every) / 1e3:.0f} kB at most"), (sum(s["cold"]["rounds"] is None for s in every), "searches without rounds, as others used the disk"),
