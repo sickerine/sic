@@ -135,6 +135,7 @@ only the points that weren't there for the one before, of the others all. A poin
 - Boolean searches with `NEAR` that also count facets go through the matches once instead of twice since 0.1.0-nightly.30. The dearest one we know takes 9.4 billion processor instructions instead of 16.7 among 10.3 million papers, and 16 of them at once need 75 MiB of memory instead of 95 (246325cda).
 - When searches go round more indexes than stay open, 64 of them, the server no longer works between the searches since 0.1.0-nightly.30. Before, each opening made it look through all open indexes again (fd6895e45).
 - A backup is taken whatever the name of its file ends in since 0.1.0-nightly.30 (8d762d44f).
+- Long Boolean searches with many ordered neighbours (`PRE/0`) among alternatives take far less work since 0.1.0-nightly.30, as searches for systematic reviews have. Two lists of alternatives joined by `AND`, with 60, 100 and 150 terms together, need 5.6, 8.5 and 12.0 billion processor instructions instead of 25.4, 55.1 and 92.4 among 10.3 million papers. The answers are the same (5273f171c against 4f2bb6b34). suzuya1331's side found it.
 
 ## What got slower
 
