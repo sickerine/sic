@@ -379,6 +379,10 @@ fn Single.sample<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.i
     let (docs, _) = first_by_value(s, disk, rule, x.k, left)
     let some: Vec<Candidate> = []
     let i = 0u64
+    if cursors[0].short_page(disk, docs.len()) {
+        x.tied(s, disk, settings, weights, cursors[0], literal, docs, mut some)
+        i = docs.len()
+    }
     while i < docs.len() {
         let w = sic.index.Window.new(docs[i].to_u64() >> 16)
         let from = i
@@ -388,6 +392,20 @@ fn Single.sample<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.i
     top.count = count
     offer_all(s, job.order, x.sort, mut top.best, x.k, mut some)
     next
+}
+
+// Go through the lists once for the whole price tie, even when it spans
+// both windows. Only those few documents need a row.
+priv fn Single.tied<S: ?Discard + Source>(x: Single, s: S, disk: sic.index.Snapshot, settings: Settings, weights: [u32],
+    cursor: sic.index.Postings, literal: bool, docs: [u32], mut some: Vec<Candidate>) {
+    let rows = Vec.filled<Minimum>(docs.len, Minimum {})
+    let bits = Vec.filled<u64>(2048, 0)
+    for id in docs { bits[id.to_u64() >> 6] |= 1u64 << (id & 63) }
+    cursor.alone(disk, sic.index.Window { start: 0, end: 131072 }, bits) { id, tag, field, at, count =>
+        let i = docs.partition_point({ d => d < id })
+        x.observe(s, settings, weights, mut rows[i], id, literal && tag == 0, field, at, .Some(count))
+    }
+    for i in 0..docs.len { if rows[i].field != std.u32.MAX { some.push(x.candidate(rows[i], docs[i])) } }
 }
 
 // The documents of a window as bits.
@@ -860,6 +878,12 @@ fn Single.settled<S: ?Discard + Source>(x: Single, job: Search, s: S, top: Top, 
 // first few don't fill it, more are tested as long as that's cheaper.
 fn Single.head<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings,
     word: str, cursor: sic.index.Postings) -> Top {
+    let (take, most) = (std.num.min(x.k * 6, x.k * 2 + 256), std.num.min(16384, cursor.df() / 512))
+    // On a short index, if there's only room for one try and the
+    // titles would need splitting, sample the lists directly.
+    if disk.windows() <= 2 && most < take * 2 && x.field < x.sort && job.plan.terms[0].prefix && !cursor.has_field_set() {
+        return Top {}
+    }
     let w = sic.index.Window.new(0)
     let allow: Vec<u64> = []
     if !Source.allows(s, w, mut allow) { return Top {} }
@@ -873,7 +897,6 @@ fn Single.head<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.ind
     // takes much less than all of them.
     let best: Vec<u16> = [settings.fields[i] for i in 0..settings.fields.len() if settings.weight(i) == 0]
     let narrow = x.field < x.sort && !best.is_empty()
-    let (take, most) = (std.num.min(x.k * 6, x.k * 2 + 256), std.num.min(16384, cursor.df() / 512))
     let (looked, found) = (0u64, Vec.new<u32>())
     while !settings.over(job.start) {
         let page = sic.filter.Page { rules: [job.order[x.sort].clone()], offset: 0, limit: take, most: take + 1 }
@@ -884,7 +907,17 @@ fn Single.head<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.ind
         let fresh = ids[looked..].to_vec()
         looked = ids.len()
         fresh.sort_unstable()
-        if narrow {
+        if narrow && best.len() == 1 && disk.windows() <= 2 && cursor.has_field_set() {
+            // Check just the candidates in each window. The field bitmap
+            // includes the literal and any lists outside the stored set.
+            let masks = windows_with(disk.windows(), fresh)
+            for n in 0..masks.len() {
+                if masks[n].is_empty() { continue }
+                let part = sic.index.Window.new(n)
+                let titles = cursor.field_bitmap(disk, part, best[0], masks[n])
+                sic.filter.push_documents(titles, part, mut found)
+            }
+        } else if narrow {
             let ok = try disk.replay(fresh, word, job.plan.terms[0].prefix, 64 << 20, { id, _, field, _, _ =>
                 if best.contains(field) && (found.is_empty() || found[found.len() - 1] != id) { found.push(id) }
             }, best)
@@ -898,7 +931,11 @@ fn Single.head<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.ind
             let some = if narrow { [found[i] for i in 0..found.len() if ranks[i] <= sorted[x.k - 1]] } else { found.clone() }
             some.sort_unstable()
             let top = Top {}
-            if !x.replay(job, s, disk, settings, word, some, mut top) { return Top {} }
+            if narrow && cursor.short_page(disk, some.len()) {
+                let candidates: Vec<Candidate> = []
+                x.tied(s, disk, settings, settings.by_field(), cursor, true, some, mut candidates)
+                offer_all(s, job.order, x.sort, mut top.best, x.k, mut candidates)
+            } else if !x.replay(job, s, disk, settings, word, some, mut top) { return Top {} }
             if top.best.len() == x.k && x.settled(job, s, top, last) {
                 top.count = settings.maximum
                 return top
@@ -1303,9 +1340,12 @@ fn Single.fill<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.ind
     let (at, end, windows) = (0u64, disk.windows() * 65536, 1u64)
     let initial = 4096u64
     let small = end == 65536 && b.word.len() == 2 && b.word.is_char_boundary(1)
+    // In two windows combine only very sparse literals. With more,
+    // the first part can fill the page before reaching the second window.
+    let pair = end == 131072 && b.word.len() > std.text.scalar_len(b.word.byte(0))
     // Each part reopens every list. When the literal is rare, ask about all its rows
     // and the first few thousand other rows together, keeping the literal ahead.
-    let together = small && itself && b.words >= 1024 && b.literal.df() <= disk.len() / 8
+    let together = itself && b.words >= 1024 && (small && b.literal.df() <= disk.len() / 8 || pair && b.literal.df() <= 256)
     let before = best.len()
     while at < end && best.len() < x.k {
         if settings.over(job.start) { return false }
@@ -1332,7 +1372,7 @@ fn Single.fill<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.ind
         at = to
         for id in taken { if id >= part.start && id.to_u64() < part.end { bits[((id - part.start) >> 6).to_u64()] &= ~(1u64 << (id & 63)) } }
         if !bits.any({ v => v != 0 }) { continue }
-        let hits = b.openers(disk, part, bits, small && itself)
+        let hits = b.openers(disk, part, bits, (small || pair) && itself)
         // If these aren't enough the next call considers all extensions.
         for pass in 0..(if together && best.len() + hits.len() >= x.k { 2u64 } else { 1u64 }) {
             for id in hits {
