@@ -118,7 +118,8 @@ pages this thread has had to wait for. If that's two or more, all of the step's 
 A page can also take long because another program had the core, which that number doesn't count. Where it can't be read, two
 pages that took long are enough. `s.prefetch(page, maximum) { words }` does this for the lists of the words as written.
 For one word it also requests field ends, except when ranking can use the starts of a common word in several fields.
-Then only the stored sample of starts can ask for records ahead of ranking. Pass zero for the page when a filter or
+Then only the stored sample of starts can ask for records ahead of ranking, and only for an unfinished word: of a finished
+one ranking looks at the list. Pass zero for the page when a filter or
 another query decides which rows can win.
 It returns true if at least a third of what it had looked at was missing. Finding out what comes next takes as much work as the
 search itself, so these are for that case only:
