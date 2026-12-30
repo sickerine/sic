@@ -182,6 +182,10 @@ def fetch():
         pairs("milliseconds", "Meilisearch", [(text, kinds[k]["meilisearch"], kinds[k]["sic"]) for k, text in rows.items()])])
 
 
+# The nightly whose program was weighed for load.json, after its other numbers.
+SIZED = "nightly.30"
+
+
 def short():
     """The few numbers at the top of the README: many clients and rest from load.json, loads from meilisearch.json and elasticsearch.json."""
     many, papers, large = (json.load(open(kept(name))) for name in ("load", "meilisearch", "elasticsearch"))
@@ -201,7 +205,7 @@ def short():
         out.append([text, than(small["sic"][k], small["meilisearch"][k], WORDS[name]), than(m, o, WORDS[name])])
     return "\n\n".join([
         table(["sic against", *(ENGINES[e] for e in engines)], out),
-        f"<sub>[Titles](bench/load.md): {versions(many, 'sic', *engines)}. Papers: {versions(papers, 'sic', 'meilisearch')} ([numbers](bench/meilisearch.md)), "
+        f"<sub>[Titles](bench/load.md): {versions(many, 'sic', *engines)}, the size of the program from sic {SIZED}. Papers: {versions(papers, 'sic', 'meilisearch')} ([numbers](bench/meilisearch.md)), "
         f"{versions({'versions': large['versions']['loads']}, 'sic', 'elasticsearch')} ([numbers](bench/elasticsearch.md#five-runs-in-turns)).</sub>"])
 
 
@@ -492,7 +496,7 @@ def load():
     def numbers(first, rows):
         return table([first, *(ENGINES[e] for e in names)],
                      [[name, *(shown(get(e), unit) for e in names[:-1]), ours(get("sic"), [get(e) for e in names[:-1]], more, unit)] for name, get, unit, _, more in rows])
-    return "\n\n".join([versions(all, "sic", "meilisearch", "elasticsearch") + f", {all['date']}.", compared("sic takes", rows), compared("sic answers a second", asked),
+    return "\n\n".join([versions(all, "sic", "meilisearch", "elasticsearch") + f", {all['date']}. The size of the program is that of sic {SIZED}.", compared("sic takes", rows), compared("sic answers a second", asked),
                         folded("All numbers", numbers("", rows), numbers("answers a second", asked), numbers("a slow answer, ms", waits))])
 
 

@@ -15,13 +15,13 @@ A search engine written from scratch in [Blood](https://github.com/anomalyco/blo
 | answers a second, 4,000 clients | **5.4× more** | **2.8× more** |
 | start to first answer | **12× faster** | **1,329× faster** |
 | memory at rest | **6.2× less** | **549× less** |
-| size of the program | **8.6× smaller** | **36× smaller** |
+| size of the program | **7.3× smaller** | **31× smaller** |
 | *papers with abstracts* | *100,000* | *10.3 million* |
 | loading, until all can be searched | **6.0× faster** | **1.4× faster** |
 | most memory while loading | **14× less** | **2.1× less** |
 | on disk | **27× smaller** | **2.7× smaller** |
 
-<sub>[Titles](bench/load.md): sic c9d9038f, Meilisearch 1.60.1 and Elasticsearch 9.5.5. Papers: sic nightly.19 and Meilisearch 1.60.1 ([numbers](bench/meilisearch.md)), sic 129870fd and Elasticsearch 9.5.5 ([numbers](bench/elasticsearch.md#five-runs-in-turns)).</sub>
+<sub>[Titles](bench/load.md): sic c9d9038f, Meilisearch 1.60.1 and Elasticsearch 9.5.5, the size of the program from sic nightly.30. Papers: sic nightly.19 and Meilisearch 1.60.1 ([numbers](bench/meilisearch.md)), sic 129870fd and Elasticsearch 9.5.5 ([numbers](bench/elasticsearch.md#five-runs-in-turns)).</sub>
 <!-- end -->
 
 - **The same answers.** sic passes 1,174 of Meilisearch's own 1,180 tests and 1,763 of the 1,765 of its JavaScript SDK. In 54,000 ordinary searches every document, order, score and total was the same. [All results](conformance/README.md#results)
