@@ -82,7 +82,7 @@ def others(name, files, asked, chance):
     }
 
 
-def run(server, plan, files, asked, whole, late):
+def run(server, plan, files, asked, whole, late, turned=False):
     """Instructions and cycles of each part, and the bytes on disk and in memory."""
     counters = [(opened(e, True), opened(e, False)) for e in EVENTS]
     found = {}
@@ -114,7 +114,8 @@ def run(server, plan, files, asked, whole, late):
         os.sched_setaffinity(0, {max(ours)})
         process, client, _ = start(server, folder)
         os.sched_setaffinity(0, ours - {max(ours)} or ours)
-        create(client, plan["settings"])
+        fields = plan["settings"]["searchableAttributes"]
+        create(client, {**plan["settings"], "searchableAttributes": fields[1:] + fields[:1]} if turned else plan["settings"])
         before = settled()
         for file in files:
             with open(file, "rb") as body:
@@ -123,6 +124,11 @@ def run(server, plan, files, asked, whole, late):
         client.wait(task["taskUid"])
         time.sleep(QUIET)
         note("load", before, settled())
+        before = settled()
+        if turned:
+            client.wait(client.ask("PATCH", "/indexes/docs/settings", json.dumps({"searchableAttributes": fields}))["taskUid"])
+        time.sleep(QUIET)
+        note("the change", before, settled())
         client.send("POST", "/indexes/docs/search", '{"q": "a"}')
         before = logged()
         for kind, bodies in asked.items():
@@ -180,18 +186,18 @@ def compared(servers, name, data, processors):
     sides = ([], [])
     for i in range(ROUNDS):
         for side in (0, 1) if i % 2 == 0 else (1, 0):
-            sides[side].append(run(servers[side], plan, files, asked, whole, late))
+            sides[side].append(run(servers[side], plan, files, asked, whole, late, side == 1))
     rows, worse, spread = {}, [], (0, "")
     for kind, values in sides[0][0].items():
         was, now = ([min(r[kind][i] for r in side) for i in range(len(values))] for side in sides)
-        change, *cycles = ((b / a - 1) * 100 for a, b in zip(was, now))
+        change, *cycles = ((b / max(a, 1) - 1) * 100 for a, b in zip(was, now))
         # Memory depends on when joins happen to run.
         mark = abs(change) > MARKS.get(kind, MARK) and kind != "bytes in memory"
         rows[kind] = f"{was[0] / 1000:11,.0f}{now[0] / 1000:11,.0f}{change:+7.1f}%{'!' if mark else ' '}" + (f"{cycles[0]:+6.1f}%" if cycles else " " * 7)
         if mark and change > 0:
             worse.append(f"{kind} {change:+.1f}%")
         if not kind.startswith("bytes"):
-            spread = max(spread, *((max(r[kind][0] for r in side) / least * 100 - 100, kind) for side, least in zip(sides, (was[0], now[0]))))
+            spread = max(spread, *((max(r[kind][0] for r in side) / max(least, 1) * 100 - 100, kind) for side, least in zip(sides, (was[0], now[0]))))
     return rows, worse, spread
 
 
@@ -200,7 +206,7 @@ def main():
     p.add_argument("before"), p.add_argument("after"), p.add_argument("data")
     a = p.parse_args()
     os.environ["MEILI_EXPERIMENTAL_ASK"] = "true"
-    servers, processors = [os.path.abspath(a.before), os.path.abspath(a.after)], sorted(os.sched_getaffinity(0))
+    servers, processors = [os.path.abspath(a.after), os.path.abspath(a.after)], sorted(os.sched_getaffinity(0))
     places = [processors[:2], processors[2:4]] if len(processors) > 3 else [processors] * 2
     with concurrent.futures.ProcessPoolExecutor(len(set(map(tuple, places)))) as both:
         papers, made = both.map(compared, [servers] * 2, YEARS, [a.data] * 2, places)

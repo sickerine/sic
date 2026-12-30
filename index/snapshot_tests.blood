@@ -216,3 +216,107 @@ test "readers keep the removed rows of their generation across writes, joins and
         }
     }
 }
+
+test "pressure releases spare mappings while each active reader keeps its view" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let dir = "/sys/fs/cgroup/group"
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.Fs.make_dir_all("$dir/child")?
+        std.sys.Fs.write("/proc/self/cgroup", b"0::/group/child\n")?
+        let name = if r.below(2) == 0 { "high" } else { "max" }
+        let folder = if r.below(2) == 0 { dir } else { "$dir/child" }
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let b = Batch.new()
+        b.put(r#"{"id":1,"title":"held"}"#)
+        let _ = store.write(b, 1_000_000)?
+        let still = store.snapshot()?
+        defer Snapshot.close(move still)
+        let more = 2 + r.below(6)
+        {
+            let spare: Vec<Snapshot> = []
+            defer spare.drain_with { move s => Snapshot.close(move s) }
+            for _ in 0..more { spare.push_linear(store.snapshot()?) }
+        }
+        for (events, left) in [(3u64, more), (3, more), (4, 1)] {
+            std.sys.Fs.write("$folder/memory.events.local", std.bytes.of_str("$name $events\n"))?
+            Shared.with_mutex(store.pool) { mut p => p.check_after = 0 }
+            let s = store.snapshot()?
+            s.learn(Ahead { cold: true })
+            Snapshot.close(move s)
+            assert store.waiting().0 == left
+            assert still.df("held") == 1
+        }
+    }
+}
+
+// Leaves so many spare mappings behind.
+priv fn leave_spare(store: Store, n: u64) needs { std.sys.Fs } fails { Error } {
+    let all: Vec<Snapshot> = []
+    defer all.drain_with { move s => Snapshot.put_back(move s) }
+    for _ in 0..n { all.push_linear(store.snapshot()?) }
+}
+
+// A search that had to wait for the disk ends, more than five seconds after the last one.
+priv fn cold_search(store: Store) -> u64 needs { std.sys.Fs } fails { Error } {
+    Shared.with_mutex(store.pool) { mut p => p.check_after = 0 }
+    let s = store.snapshot()?
+    s.learn(Ahead { cold: true })
+    Snapshot.close(move s)
+    store.waiting().0
+}
+
+priv fn put_one(store: Store, id: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let b = Batch.new()
+    b.put("{\"id\":$id,\"title\":\"held\"}")
+    let _ = store.write(b, 1_000_000)?
+}
+
+test "pressure is found wherever the group is, and odd files are none" {
+    // What the process belongs to, where the events are, and whether that's pressure on it.
+    let cases: [(str, str, bool); 7] = [
+        ("0::/\n", "", true), ("0::/a/b/c\n", "/a", true), ("0::/a/b/c\n", "/a/b/c", true), ("12:memory:/a\n1:name=systemd:/a\n0::/a\n", "/a", true)
+        ("12:memory:/a\n", "/a", false), ("0::/a\n", "/a/b", false), ("", "/a", false)
+    ]
+    for (own, folder, finds) in cases {
+        provide { std.sys.MemFs, std.tasks.PoolTasks } {
+            std.sys.Fs.make_dir_all("/proc/self")?
+            std.sys.Fs.make_dir_all("/sys/fs/cgroup$folder")?
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            put_one(store, 1)?
+            leave_spare(store, 4)?
+            // Neither file is there.
+            assert cold_search(store)? == 4
+            std.sys.Fs.write("/proc/self/cgroup", std.bytes.of_str(own))?
+            assert cold_search(store)? == 4
+            for (text, left) in [("low 0\nhigh 5\nmax 1\noom 0\n", 4u64), ("high\nmax x\n high 9\nhighest 9\n", 4), ("low 7\nhigh 0\nmax 1\noom 9", 4), ("low 7\nhigh 1\nmax 1\noom 9", if finds { 1 } else { 4 })] {
+                std.sys.Fs.write("/sys/fs/cgroup$folder/memory.events.local", std.bytes.of_str(text))?
+                let n = cold_search(store)?
+                // The first numbers after none may count as new.
+                if text.starts_with("low 0") && n == 1 { leave_spare(store, 4)?; continue }
+                if text.starts_with("low 7\nhigh 0") && n == 1 { leave_spare(store, 4)?; continue }
+                if n != left { std.test.fail_msg("$n left and not $left for $own $folder $text") }
+            }
+        }
+    }
+}
+
+test "pressure between two writes is noticed too" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.Fs.make_dir_all("/sys/fs/cgroup/a")?
+        std.sys.Fs.write("/proc/self/cgroup", b"0::/a\n")?
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let seen: Vec<u64> = []
+        for i in 0..8 {
+            std.sys.Fs.write("/sys/fs/cgroup/a/memory.events.local", std.bytes.of_str("high $i\n"))?
+            put_one(store, i)?
+            leave_spare(store, 4)?
+            seen.push(cold_search(store)?)
+        }
+        if seen[7] != 1 { std.test.fail_msg("spare mappings after each write, with more pressure each time: $seen") }
+    }
+}
