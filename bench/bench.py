@@ -98,12 +98,14 @@ def create(client, settings, name="docs"):
     client.wait(client.ask("PATCH", f"/indexes/{name}/settings", json.dumps(settings))["taskUid"])
 
 
-def start(server, folder, *options):
+def start(server, folder, *options, born=lambda pid: None):
+    """Starts a server and waits until it answers. `born` hears its number as soon as it has one."""
     port = free_port()
     began = clock()
     process = subprocess.Popen([server, "--db-path", folder + "/data", "--http-addr", f"127.0.0.1:{port}", "--no-analytics",
                                 "--http-payload-size-limit", "100GiB", *options], cwd=folder, stdout=subprocess.DEVNULL,
                                stderr=open(folder + "/log", "w"))
+    born(process.pid)
     client = Client(port)
     while True:
         try:

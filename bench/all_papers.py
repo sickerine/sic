@@ -223,7 +223,7 @@ def main():
         todo = [(i, group) for i, group in enumerate(whole) if i >= state["loaded"] and not (papers / f"{i:04}").exists()]
         fetching = NEW.Process(target=fetch, args=(todo, papers, a.fetchers, a.ahead, a.files and str(a.files.resolve()), a.keep, sample, a.sorted and str(a.sorted.resolve())))
         fetching.start()
-        fetched = tied(-fetching.pid)
+        guards = [tied(-fetching.pid)]
 
         def arrived(i):
             """The files of a group, once it's here."""
@@ -280,8 +280,9 @@ def main():
             for i in range(state["loaded"], min(state["loaded"] + 1 + min(a.ahead, 1), len(whole))):
                 arrived(i)
             gathered = round(clock() - began, 1)
-            process, client, _ = start(server, str(store), "--max-indexing-memory", a.memory, "--max-indexing-threads", str(cores))
-            guard, free = tied(process.pid), time.time()
+            process, client, _ = start(server, str(store), "--max-indexing-memory", a.memory, "--max-indexing-threads", str(cores),
+                                       born=lambda pid: guards.append(tied(pid)))
+            free = time.time()
             try:
                 configure(client, OPENALEX)
                 # Opening the store reclaims an interrupted join's files before the space check.
@@ -306,10 +307,12 @@ def main():
                 for name, n in written(process).items():
                     state[name] = state.get(name, 0) + n
                 run.save()
+                guard = guards.pop()
                 guard.kill(), guard.communicate()
                 stop(process)
         finally:
-            fetched.communicate()
+            for guard in guards:
+                guard.communicate()
             fetching.kill()
             fetching.join()
         write(work / "load.txt", told_load(found, state, state["files"], state["packed"], cores) + f"\n\nat rest, for the whole snapshot by the bytes of its files: {found['bytes'] * of_all / 1e9:.0f} GB\n"
