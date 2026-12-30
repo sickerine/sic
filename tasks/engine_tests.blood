@@ -612,9 +612,15 @@ test "commits that the log keeps for new columns in memory aren't taken for spar
         }
         let held: u64 = Shared.with_mutex(e.shelf) { mut s => s.held_bytes(films) }
         assert held > logged_of(e, films)
+        let others: u64 = 0
+        while !e.has_spare_log() {
+            assert others < 200
+            send(e, "books", others, note_of(100_000 + others, 5000))?
+            while e.step()? { }
+            others += 1
+        }
         // The log has the documents that were sent as well, which nobody needs any more. Once it's rid of those it's mostly the commits,
         // and every pause would write it anew for nothing if they weren't counted.
-        assert e.has_spare_log()
         e.shorten_log(bell)
         assert logged_of(e, films) > TRIFLE && !e.with_columns().is_empty()
         assert !e.has_spare_log()
@@ -694,6 +700,66 @@ priv layer Searching(catalog: Shared<Mutex<Catalog>>, times: Shared<Mutex<[u64; 
         std.sys.Fs.sync(fd, how)?
     }
     ..
+}
+
+test "under a load the log takes turns with the file before, and only then" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/data" }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        let (count, size): (u64, u64) = (0, 0)
+        let marks: Vec<u64> = []
+        while marks.len() < 4 {
+            assert count < 200
+            send(e, "films", count % 7, "$count ${"x".repeat(600_000 + rng.below(300_000))}")?
+            while e.step()? { }
+            count += 1
+            let now: u64 = e.ledger.size().0
+            if now < size { marks.push(Shared.with_mutex(e.ledger.queue) { mut q => q.log.mark }) }
+            assert e.ledger.has_old() == (marks.len() > 0)
+            size = now
+        }
+        // The first new one has a file of its own, as there was none before. Then each of the two is used again.
+        for i in 1..4 { assert !marks[..i].any({ m => m == marks[i] }) }
+        // In a pause the file only keeps room for what comes next.
+        let end: u64 = e.ledger.size().0
+        assert std.sys.Fs.stat("/data/log")?.len > end + (4 << 20)
+        e.ledger.trim()
+        assert std.sys.Fs.stat("/data/log")?.len == end + (1 << 20)
+        send(e, "films", 7, long_text(7))?
+        while e.step()? { }
+        let films: Vec<str> = all_texts(e, "films")?
+        let next = Engine.open(options)?
+        defer Engine.close(move next)
+        assert all_texts(next, "films")? == films
+        // Whoever has it written anew for the room gets that back.
+        e.rewrite_log()?
+        assert !e.ledger.has_old() && all_texts(e, "films")? == films
+    }
+}
+
+test "a batch that has no room on a full disk takes that of the file that was the log before, and is done" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        let count: u64 = 0
+        while !e.ledger.has_old() {
+            assert count < 100
+            send(e, "films", count % 7, "$count ${"x".repeat(700_000)}")?
+            while e.step()? { }
+            count += 1
+        }
+        // The log has room for the task, but not for what it makes.
+        for i in 0..3 { send(e, "films", 100 + i, "last $i ${long_text(i)}")? }
+        let used: u64 = 0
+        for bytes in whole_tree("/data")?.values() { used += bytes.len() }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + 1 })
+        while e.step()? { }
+        let films: Vec<str> = all_texts(e, "films")?
+        for i in 0..3 { assert films.any({ x => x.contains("last $i ") }) }
+        assert !e.ledger.has_old()
+    }
 }
 
 test "a pause leaves searches alone while it writes the log anew" {
@@ -1767,6 +1833,13 @@ fn Engine.next_uid(e: Engine) -> u32 { Shared.with_mutex(e.ledger.queue) { mut q
 /// Sends one document.
 fn send(e: Engine, uid: str, id: u64, word: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } { send_line(e, uid, "{\"id\":$id,\"text\":\"$word\"}", false)? }
 
+/// One upload that sets the text of a document so many times.
+fn send_often(e: Engine, uid: str, id: u64, word: str, times: u64, partial: bool = true) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let file: str = e.new_file()
+    std.sys.Fs.write(file, std.bytes.of_str("{\"id\":$id,\"text\":\"$word\"}\n".repeat(times))) catch { x => fail from_io(x) }
+    let _ = e.enqueue(.Add { index: uid.clone(), file, count: times, primary: .None, partial, create: true, new_index: true }, .None)?
+}
+
 fn send_line(e: Engine, uid: str, line: str, partial: bool) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     // The payload comes as it does from a request: nobody has made it safe yet.
     let file: str = e.new_file()
@@ -1785,7 +1858,7 @@ test "a start after a kill that came between moving a log into place and syncing
             make_dir("/new")?
             for name in ["db", "db/indexes", "db/files"] { make_dir("/new/$name")? }
             std.sys.Fs.write("/new/db/log.new", std.sys.Fs.read("/data/db/log")?)?
-            put_log("/new/db/log.new", "/new/db/log")?
+            let _ = put_log("/new/db/log.new", "/new/db/log")?
             make_index("/new/db", "second")?
             std.sim.Disk.crash(seed)
             let e = Engine.open(Options { dir: "/new/db" })?
@@ -2166,6 +2239,8 @@ test "a start refuses a log that lacks something it had, and changes nothing" (s
                 while e.step()? { }
             }
             if rng.below(2) == 0 { e.rewrite_log()? }
+            // The server may have ended before that.
+            if rng.below(4) > 0 { let _ = e.note_length() }
             (e.tasks(Query {}, Access {})?, Shared.with_mutex(e.ledger.catalog) { mut c => c.indexes.values().map({ x => "/data/indexes/${x.dir}" }) })
         }
         let log: Vec<u8> = std.sys.Fs.read("/data/log")?
@@ -2247,6 +2322,7 @@ test "what a power cut has garbled of an attempt tells nothing" (seed: u64) {
             send(e, "books", i, "word")?
             while e.step()? { }
         }
+        let _ = e.note_length()
         let whole: Vec<u8> = std.sys.Fs.read("/data/attempt")?
         assert options.last_attempt()?.safe > 0
         // The end of a longer one is still there, or a byte is another one.
@@ -2273,7 +2349,13 @@ test "documents that the log has need no file, also when their batch is given up
             assert names_of("/data/files")?.is_empty()
             for _ in 0..rng.below(4) {
                 let id: u64 = sent.len()
-                send(e, "books", id, "word$id")?
+                // Many small changes are packed there. Long documents aren't, nor are whole ones, however short.
+                let times: u64 = 1 + rng.below(3) * 100
+                let small: bool = rng.below(2) == 0
+                let partial: bool = rng.below(2) == 0
+                if small { send_often(e, "books", id, "word$id", times, partial)? } else { send(e, "books", id, "word$id${" red".repeat(times)}")? }
+                let (logged, plain) = (e.logged_size(id.to_u32()), e.task_documents(id.to_u32(), Access {})?.len())
+                assert if small && partial && times > 1 { logged * 2 < plain } else { logged == plain }
                 sent.push(std.text.from_utf8_lossy(e.task_documents(id.to_u32(), Access {})?))
                 assert sent[id].contains("word$id") && names_of("/data/files")?.is_empty()
             }
@@ -2296,35 +2378,49 @@ test "documents that the log has need no file, also when their batch is given up
     }
 }
 
+/// One word that packing doesn't make much shorter.
+priv fn noise(mut rng: std.rand.Rng, size: u64) -> str {
+    let signs: [u8] = std.bytes.of_str("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+    let out = std.bytes.Bytes.with_capacity(size)
+    for _ in 0..size { out.push_byte(signs[rng.below(signs.len())]) }
+    out.to_str() ?? ""
+}
+
 test "the log stays small however many documents wait, and those it doesn't take are done as well" (seed: u64) {
     let rng = std.rand.seeded(seed)
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
         let options = Options { dir: "/data" }
         let sent: Vec<str> = []
+        let long: str = noise(mut rng, IN_LOG - 100)
+        // As if so much waited there already.
+        let others: u64 = 40 << 20
         for round in 0..3 {
             let e = Engine.open(options)?
             defer Engine.close(move e)
-            let (waiting, files) = (0u64, 0u64)
+            Shared.with_mutex(e.ledger.queue) { mut q => q.documents += others }
+            let (waiting, files) = (others, 0u64)
             while files < 3 {
                 let id: u64 = sent.len()
-                let line: str = "{\"id\":$id,\"text\":\"${std.text.repeat("${id % 10}", (IN_LOG - 100) / (1 + rng.below(2)))}\"}\n"
+                let line: str = "{\"id\":$id,\"text\":\"${long[..long.len() / (1 + rng.below(2))]}\"}\n"
+                let size: u64 = line.len()
                 let file: str = e.new_file()
                 // They come in memory, or in a file if they were slow.
                 let slow: bool = rng.below(3) == 0
                 if slow { std.sys.Fs.write(file, std.bytes.of_str(line))? }
                 let _ = e.enqueue(.Add { index: "books", file, count: 1, primary: .None, partial: false, create: true, new_index: true }, .None, std.bytes.of_str(if slow { "" } else { line }))?
-                let fits: bool = waiting + line.len() <= MOST_LOGGED
-                if fits { waiting += line.len() } else { files += 1 }
-                assert e.logged_size(id.to_u32()) == if fits { line.len() } else { 0 }
+                let fits: bool = waiting + size <= MOST_LOGGED
+                if fits { waiting += size } else { files += 1 }
+                assert e.logged_size(id.to_u32()) == if fits { size } else { 0 }
                 sent.push(line)
                 assert names_of("/data/files")?.len() == files
-                assert e.ledger.size().0 <= 3 * MOST_LOGGED
+                assert e.ledger.size().0 <= 3 * (MOST_LOGGED - others)
             }
             assert waiting > MOST_LOGGED - IN_LOG
+            Shared.with_mutex(e.ledger.queue) { mut q => q.documents -= others }
             for id in sent.len() - 5..sent.len() { assert std.text.from_utf8_lossy(e.task_documents(id.to_u32(), Access {})?) == sent[id] }
             if round == 1 { e.rewrite_log()? }
             if round == 2 { continue }
-            while e.step()? { assert e.ledger.size().0 <= 3 * MOST_LOGGED }
+            while e.step()? { assert e.ledger.size().0 <= 3 * (MOST_LOGGED - others) }
             assert names_of("/data/files")?.is_empty()
         }
         let e = Engine.open(options)?
@@ -2403,6 +2499,7 @@ test "a log that's missing is missed when no index is left too" {
             while e.step()? { }
             let _ = e.enqueue(.DropIndex { index: "films" }, .None)?
             while e.step()? { }
+            let _ = e.note_length()
         }
         assert options.last_attempt()?.safe > 0 && names_of("/data/indexes")?.is_empty() && names_of("/data/files")?.is_empty()
         std.sys.Fs.remove("/data/log")?
@@ -2417,7 +2514,7 @@ test "a log that's missing is missed when no index is left too" {
     }
 }
 
-test "tasks of an import aren't blamed for what a log that's gone broke down with" {
+test "the indexes of an import aren't in doubt for damage beside a log that's gone" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
         {
             let e = Engine.open(Options { dir: "/from", dumps: "/files" })?
@@ -2429,13 +2526,13 @@ test "tasks of an import aren't blamed for what a log that's gone broke down wit
         let options = Options { dir: "/data", dump: .Some("/files/${std.sys.Fs.list("/files")?[0].name}"), broke_down: true }
         std.sys.Fs.make_dir_all("/data")?
         let left = std.bytes.Bytes.new()
-        push_frame(mut left, std.bytes.of_str(std.json.encode(Attempt { doing: runs_of([0, 1, 2, 3]), deaths: 1 })))
+        push_frame(mut left, std.bytes.of_str(std.json.encode(Attempt { doubts: [Doubt { dir: n, damage: .Some("gone") } for n in 0u32..8] })))
         std.sys.Fs.write_atomic("/data/attempt", left)?
-        assert options.last_attempt()?.deaths == 1
+        assert options.last_attempt()?.doubts.len() == 8
         let e = Engine.open(options)?
         defer Engine.close(move e)
         assert Shared.with_mutex(e.ledger.queue) { mut q => q.open.len() } == 3
-        assert Shared.with_mutex(e.busy) { mut b => b.attempt.deaths == 0 && b.attempt.begun.is_empty() }
+        assert Shared.with_mutex(e.busy) { mut b => b.attempt.doubts.is_empty() }
     }
 }
 
@@ -2614,35 +2711,42 @@ test "a snapshot isn't made of a log that's damaged where nothing says yet that 
     }
 }
 
-/// While the log is copied for the first time, another file has its place, as if a request had it written anew. By the next time
-/// the right one is back.
-priv layer Moving(copies: Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+/// While the log is copied for the first time, requests have it written anew twice. Then the file that it was at first is the log
+/// again, but has something else in it.
+priv layer Turning(ledger: Shared<Mutex<Ledger>>, copies: Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
     fn copy_file_with(from: str, to: str, how: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
         let n: u64 = Shared.with_mutex(copies) { mut n =>
             n += 1
             n
         }
-        let (log, aside) = (std.path.OsPath.from_str("/data/log"), std.path.OsPath.from_str("/data/aside"))
-        if n == 1 {
-            std.sys.Fs.rename_os(log, aside)?
-            std.sys.Fs.write("/data/log", [])?
-        }
-        if n == 2 { std.sys.Fs.rename_os(aside, log)? }
-        std.sys.Fs.copy_file_with(from, to, how)?
+        if n > 1 { return std.sys.Fs.copy_file_with(from, to, how)? }
+        let file: u64 = std.sys.Fs.stat(from)?.inode
+        let before: Vec<u8> = std.sys.Fs.read(from)?
+        Shared.with_mutex(ledger) { mut l => for mark in [5u64, 9] { assert (try l.rewrite(0, .Some(mark))) is .Ok(_) } }
+        assert std.sys.Fs.stat(from)?.inode == file
+        let after: Vec<u8> = std.sys.Fs.read(from)?
+        let half: u64 = before.len() / 2
+        let mixture: Vec<u8> = before[0..half].to_vec()
+        mixture.append_copy(after[half..after.len()].to_vec())
+        std.sys.Fs.write(to, mixture)?
+        after.len()
     }
     ..
 }
 
-test "a snapshot is made of the right log if it's written anew meanwhile" {
+test "a snapshot is made of the right log if it's written anew twice meanwhile" {
     let copies: Shared<Mutex<u64>> = Shared.new_mutex(0)
     defer Shared.release_mutex(move copies)
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, Moving(copies) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
         let e = Engine.open(Options { dir: "/data", snapshots: "/kept" })?
         defer Engine.close(move e)
         let _ = e.enqueue(.Snapshot, .None)?
-        while e.step()? { }
+        let ledger: Shared<Mutex<Ledger>> = Shared.new_mutex(e.ledger.share())
+        defer Shared.release_mutex_with(move ledger) { move l => Ledger.close(move l) }
+        provide { Turning(ledger, copies) } { while e.step()? { } }
         assert e.task(0, Access {})?.contains("\"status\":\"succeeded\"")
-        assert is_there("/kept/data.snapshot")? && Shared.with_mutex(copies) { mut n => n } == 3
+        // The first copy was thrown away.
+        assert is_there("/kept/data.snapshot")? && Shared.with_mutex(copies) { mut n => n } == 2
     }
 }
 
@@ -2660,7 +2764,7 @@ test "a damaged log is tried again after a minute, not after each batch" {
         assert at < file.len()
         Shared.with_mutex(e.ledger.queue) { mut q => let _ = std.sys.Fs.write_at(q.log.fd, at, [0])? }
         // Documents of tasks that are over are what makes a log long.
-        let long: str = std.text.repeat("1", IN_LOG - 100)
+        let long: str = noise(mut std.rand.seeded(1), IN_LOG - 100)
         let batches = 0u64
         while tries_noted(e).is_empty() {
             assert batches < 60
@@ -3978,14 +4082,17 @@ test "a batch takes tasks until their documents have too many bytes" (seed: u64)
         let (tasks, bytes): (u64, u64) = (0, 0)
         for i in 0..5 + rng.below(20) {
             // Some are in the log and others in files, and some are too large by themselves.
-            let word: str = std.text.repeat("a", 1 + rng.below([1_000u64, 130_000, 600_000, 2_500_000][rng.below(4)]))
-            let line: str = "{\"id\":$i,\"text\":\"$word\"}"
-            send(e, "books", i, word)?
-            bytes += line.len()
+            let size: u64 = 1 + rng.below([1_000u64, 130_000, 600_000, 2_500_000][rng.below(4)])
+            let one: u64 = "{\"id\":$i,\"text\":\"a\"}".len()
+            // Small changes are packed in the log, and count as if they weren't.
+            let small: bool = size < 600_000 && rng.below(2) == 0
+            if small { send_often(e, "books", i, "a", 1 + size / one)? } else { send(e, "books", i, std.text.repeat("a", size))? }
+            let sent: u64 = if small { (1 + size / one) * one } else { one - 1 + size }
+            bytes += sent
             if tasks > 0 && bytes > limit {
                 want.push((tasks, "batched up to configured batch size limit of ${limit}B with a total of ${bytes}B"))
                 tasks = 0
-                bytes = line.len()
+                bytes = sent
             }
             tasks += 1
         }
