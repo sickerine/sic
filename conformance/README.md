@@ -2,9 +2,9 @@
 
 Four ways to find out how close a program is to Meilisearch 1.60.2. All take the path of a server program that understands Meilisearch's command line, and start it themselves, with folders and ports of their own. [not-tested.md](not-tested.md) says what they don't check.
 
-| Command | What it does | Meilisearch 1.60.1 in the last published run |
+| Command | What it does | Meilisearch 1.60.2 itself |
 |---|---|---|
-| `./run.sh BINARY [FILTER]` | Meilisearch's integration tests, and the tests of its search library, over HTTP | 1179 of 1179, 2 minutes |
+| `./run.sh BINARY [FILTER]` | Meilisearch's integration tests, and the tests of its search library, over HTTP | 1180 of 1180, 1 minute |
 | `./js.py BINARY [FILTER]` | the tests of the JavaScript SDK | 1765 of 1765, 1 minute |
 | `./clients.py BINARY [CLIENT ...]` | the tests of the other SDKs and of integrations | [the README's table](../README.md#client-test-results), an hour |
 | `./compare.py BINARY` | the same random questions to Meilisearch and the program | no new differences |
