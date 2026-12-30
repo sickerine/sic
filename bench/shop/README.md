@@ -14,7 +14,7 @@ Products and questions are from Amazon's [Shopping Queries Dataset](https://gith
 
 ## Questions
 
-All words have to occur, each in any of the four texts and with typos, the last one also as the beginning of a word. 20 products are shown.
+All words have to occur, each in any of the four texts, or in an offer where a product has one, and with typos, the last one also as the beginning of a word. 20 products are shown.
 
 | Kind | Share | Besides the words |
 |---|---:|---|
@@ -28,9 +28,20 @@ They're asked at fixed times, and an answer's time counts from when the question
 
 ## Changes
 
-Seven in ten are a new price, the others a new stock, which can sell out or come back. They're partial updates: `PUT /indexes/docs/documents`, and `update` in a `_bulk` request. Each sender has products of its own, so the last value sent is the one that has to be there. In the end 300 products and four counts by price and stock are compared with the script's own books.
+Seven in ten are a new price, the others a new stock, which can sell out or come back. They're partial updates: `PUT /indexes/docs/documents`, and `update` in a `_bulk` request. With `--kinds` there's one kind after the other instead:
 
-- **Visible:** 18 times a second the change of a single product is due, at times fixed before. It counts from then until a search shows the new price, for all engines alike. An answer to the change itself doesn't count. One search asks for all products that weren't seen yet, and is repeated without a pause.
+| Kind | What changes | Seen when |
+|---|---|---|
+| price | the price | a search shows it |
+| label | the colour | a search shows it, and one for a word that only it has finds the product |
+| text | one word of the bullet points | the same |
+| field | an offer that comes, or goes again | the same, or the word finds nothing any more |
+| whole | the price, sent with all of the product, which replaces it | a search shows it |
+| delete | the product is deleted | no search shows it |
+
+Each sender has products of its own, so the last value sent is the one that has to be there. In the end 300 products, 300 of those deleted and four counts by price and stock are compared with the script's own books.
+
+- **Visible:** 18 times a second the change of a single product is due, at times fixed before. It counts from then until a search shows what's new, for all engines alike. An answer to the change itself doesn't count. One search asks for all products that weren't seen yet, and is repeated without a pause. After a minute it gives up on one, which counts as a minute; `never seen` tells how many.
 - **Held:** the rate at which the engine is never more than five seconds behind. Some gather changes for seconds and do them together, so give `--hold` a minute: in less, one that slowly falls behind isn't noticed. This rule was chosen after first results had been seen. The one before was at most one second behind at the end; by it Meilisearch held none of the rates tried on it, since it does many changes together. The result by that rule is given too, as `one second at the end`.
 - **Fell behind:** while people search, a run ends early once the changes that wait have grown for five minutes in a row, each minute's average above the one before, and are more than five seconds' worth. It also ends if the last changes aren't done five minutes after they were due. Then nothing more is sent, and what waits has fifteen minutes to be done. The result is the rate reached until the last changes that were done. If some still wait, it says "or more", as a batch in the works doesn't count, and nothing is compared. This was set before any engine had run with it. A run has to be longer than six minutes for the first part.
 - **Processor time and bytes** are those of the whole server until it's at rest, joins included.
@@ -69,6 +80,13 @@ The big shop has two million products and 10,000 changes a second, for ten minut
 - **A round counts** if every engine came to the end of its run or fell behind by the rule, everything that was read back is right, the clients used under 80% of their cores, and others took under 5% of the time of its cores in each run. The summary says so for each round. `race` ends with 0 only if all of them count.
 - **After a stop** the same command goes on after the last finished run.
 
+Each kind of change by itself, at 2,000 a second:
+
+    whole.py race FOLDER --products 2000000 --kinds price label text field whole delete --rates 2000 --no-most --hold 0 --rounds 5 --limit 2400
+
+- **Piles up:** at some time more than five seconds' worth of changes wait, and in the last third of the time more than 1.25 times as many as in the middle third. If they pile up from the start, it's 1.5 times as many; if an engine does many together but keeps up, about as many. This was set before any engine had run with it. With several `--rates`, from the lowest up, a kind stops at the first rate at which its changes pile up.
+- **Little room:** where a loaded store doesn't fit on the disk twice, all rounds go on with the same one, and with what the round before left in it. Then deleted products stay deleted, so its later rounds have fewer.
+
 One engine at a time:
 
     prepare.py FOLDER 100000
@@ -77,7 +95,7 @@ One engine at a time:
 
 The server gets three quarters of the cores given with `taskset` and the clients the rest, or as many as `SERVER` and `CLIENTS` say. With control groups the server gets 8 GB of memory with cached files included.
 
-`load --searched all` leaves `searchableAttributes` at `["*"]`, as sic and Meilisearch have it by themselves. Then prices and stock are words that can be searched too, and each change of them changes the lists of words. Without it only the four texts are searched. Elasticsearch has one way: its numbers aren't searched as words.
+`load --searched all` leaves `searchableAttributes` at `["*"]`, as sic and Meilisearch have it by themselves. Then prices and stock are words that can be searched too, and each change of them changes the lists of words. Without it only the texts are searched. Elasticsearch has one way: its numbers aren't searched as words.
 
 `--connections` is how many each sender has, and `--window` how many requests may wait while the most changes a second are looked for. Meilisearch does more at once if more wait.
 
