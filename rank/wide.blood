@@ -161,6 +161,25 @@ priv fn Plan.overlap(p: Plan, rows: u64) -> (u64, u64) {
     (std.num.min(left, right), std.num.min(rows, right).saturating_mul(left) / rows)
 }
 
+// Some parts of an index have many more starts than others. Sample
+// each quarter for early matches of the first word with both terms in
+// the best field. They must also be neighbours to win, so allow eight
+// of these matches per hit. The wider pass still considers every row.
+priv fn Plan.try_pair_starts(p: Plan, disk: sic.index.Snapshot, field: u16, k: u64) -> bool {
+    if disk.len() < 256 || disk.windows() > 2 || p.terms[0].forms.len() != 1 { return true }
+    let left: view sic.index.Postings = p.cursors[p.terms[0].forms[0].words[0]]
+    let size = (disk.len() + 16383) / 16384 * 64
+    let starts = 0u64
+    for i in 0..4 {
+        let from = i * (disk.len() / 256) * 64
+        let w = sic.index.Window { start: from.to_u32(), end: from + size }
+        let right = p.terms[1].candidates(p, disk, w, .Some(field))
+        starts += row_count(left.starts_in(disk, w, field, 1, right))
+        if starts * disk.len() / (4 * size) / 8 >= k { return true }
+    }
+    false
+}
+
 // What the winning paths have no say in.
 fn only_sorts(rules: [str]) -> bool { rules.all({ r => r.contains(":") }) }
 
@@ -277,15 +296,26 @@ fn Search.wide<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot
                 else if summary { 1 }
                 else { base.maxima[typo + 3].to_u64() - 1 }
             tried = true
-            // Few papers aren't worth trying twice.
-            while known.is_empty() && !settings.over(job.start) {
+            let narrow = known.is_empty() && !settings.over(job.start) &&
+                (!summary || single || bound == 0 || p.try_pair_starts(disk, settings.fields[0], k))
+            while narrow && !settings.over(job.start) {
                 let (first, through) = job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, bound, straight, help)
                 if first.best.len() == k && first.best[k - 1].costs[typo + 1] == 0 && first.best[k - 1].costs[typo + 2] == 0 {
                     let limit = first.best[k - 1].costs[typo + 3].to_u64()
                     if limit <= through { return first }
                     // The last hit gives an upper bound even when the first
                     // pass missed the page. Include all ties at that cost.
-                    return job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, limit, straight, help).0
+                    if sort != MOST_RULES || k >= LARGE_PAGE {
+                        return job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, limit, straight, help).0
+                    }
+                    // Those that cost no more than what was covered are done with, and the best of them are on the page.
+                    let shown = selected.to_vec()
+                    for c in first.best { shown.push(c.doc) }
+                    let past = if single { 0 } else { through + 1 }
+                    let more = job.contenders(s, disk, settings, q, p, graph, base, sort, begin, shown, k, limit, straight, help, [], 0, false, false, first.best, past).0
+                    // The mark of a hit further on can cost it its place to one that's only worse by the last rule.
+                    more.best = merged(as_reached(more.best, job.order.len() - 1, GAP), first.best, k)
+                    return more
                 }
                 // Only the first two bounds can be tested in the posting
                 // scan. Higher costs require reading every position.
@@ -757,12 +787,22 @@ priv fn Top.neighbours(top: Top, start: u64) -> u64 {
     n
 }
 
-// Whether a later document can only come before the last hit if it has the last word itself. With any other word that begins with it,
-// a document costs 2 for exactness and 1 for the exact words even if all else is perfect.
+// Whether a document that costs as much as this one by the rules up to the place of the first word can only come before it if it has the last
+// word itself. With any other word that begins with it, it costs 2 for exactness and 1 for the exact words, and ties go to earlier documents.
+// A hit that's marked as further on costs more than that by the last rule, so it loses the tie.
+priv fn Candidate.ties_need_literal(c: Candidate, start: u64) -> bool { c.needs_literal(start + 3, start + 3, start + 4, start + 5, [0; 16]) != .Nothing }
+
+// Whether that's so for every document that comes next, as the last hit is perfect by the rules before.
 priv fn Top.needs_last(top: Top, k: u64, start: u64, literal_ties: bool) -> bool {
     if !literal_ties || k == 0 || top.best.len() != k { return false }
-    let last = top.best[k - 1].costs
-    last[start] == 0 && last[start + 1] == 0 && last[start + 2] == 0 && (last[start + 3] < 2 || last[start + 4] <= 1)
+    let last = top.best[k - 1]
+    last.costs[start] == 0 && last.costs[start + 1] == 0 && last.costs[start + 2] == 0 && last.ties_need_literal(start)
+}
+
+// The same for documents that cost as much as `costs` by the rules up to the place of the first word.
+priv fn Top.ties_need_last(top: Top, k: u64, start: u64, costs: [u32; 16]) -> bool {
+    let last = top.best[k - 1]
+    costs[start + 2] == last.costs[start + 2] && last.ties_need_literal(start)
 }
 
 // Only a whole field can beat a literal prefix with every other
@@ -882,6 +922,39 @@ priv fn Pending.keep(mut x: Pending, d: Document, n: u64, end: u64) {
     x.rows.heads.push(0)
     d.each { i, pos => if i < end { x.rows.add(x.rows.ids.len(), i, (pos.field.to_u32() << 16) | pos.at.to_u32()) } }
     x.rows.ids.push(d.id)
+}
+
+// Adds the rows that can still get onto the page. False if time is up.
+priv fn Pending.add<S: ?Discard + Source>(mut x: Pending, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, p: Plan,
+    w: sic.index.Window, n: u64, begin: u64, rows: Places, bits: [u64], near: bool, earlier: Graph, pairs: Pairs, costs: [u32; 16], start: u64,
+    end: u64, past: u64, own: [u64], word: u64, mut work: u64) -> bool {
+    let over = false
+    rows.each(p, disk, w, bits, near) { mut d =>
+        if over || settings.due(s, job.start, mut work) { over = true; return }
+        d.match_terms(p, settings, q)
+        if job.may_show(d, p, settings, q, earlier, pairs, costs, start, end, past, w, own, disk, word) { x.keep(d, n, begin) }
+    }
+    !over
+}
+
+// Whether a document can still get onto the page by what its words before the last one cost: at most as much as `costs`, and not less than
+// `past` by the place of the first. If it costs just as much it has to have `word`, or be among `own` if there's none, unless that's empty.
+priv fn Search.may_show(job: Search, d: Document, p: Plan, settings: Settings, q: Query, earlier: Graph, pairs: Pairs, costs: [u32; 16],
+    start: u64, end: u64, past: u64, w: sic.index.Window, own: [u64], disk: sic.index.Snapshot, word: u64) -> bool {
+    for j in start..end {
+        // That needs the whole question, with the word that was put off.
+        if job.order[j] == "exactness" { return true }
+        let cost = d.winner(earlier, p, settings, q, job.order[j], pairs).cost
+        if cost > costs[j].to_u64() || j == start + 2 && cost < past { return false }
+        if cost < costs[j].to_u64() { return true }
+    }
+    if word != GAP {
+        let one = Vec.filled<u64>(1, 0)
+        p.cursors[word].mark_ids(disk, [d.id], mut one)
+        return one[0] != 0
+    }
+    let at = (d.id - w.start).to_u64()
+    own.is_empty() || own[at >> 6] & (1u64 << (at & 63)) != 0
 }
 
 // Adds rows to others, if there are any.
@@ -1019,6 +1092,13 @@ fn open_rows<S: ?Discard + Source>(s: S, w: sic.index.Window, selected: [u32], k
     bits
 }
 
+// To read all words of a document that was put off takes about as long as going to a window in so many lists of the last word.
+priv const PUT_OFF: u64 = 200
+
+// How many lists the last word needs before it's quicker to compare the values of all documents that have the other words, if those are
+// common, than to look for them in its lists.
+priv const DEAR_LISTS: u64 = 50_000
+
 // So many documents with their words side by side have to be found before they say how many others there are.
 const SOME_BESIDE: u64 = 16
 
@@ -1039,9 +1119,12 @@ priv fn Top.fills(top: Top, start: u64, k: u64, more: u64, beside: [u64], gone: 
 // Before each window `turn` gets the page, the window after the last one and where to stop. It gives the window to go on with and where to
 // stop then, which is the same if that's all. It can add hits to the page, but only of documents before that window if there's one.
 // If nothing but the words decides, `help` is asked for the page and that cost of the windows left.
+// With `kept` the page starts with these hits, which `selected` leaves out. Documents that cost less than `past` by the place of their first
+// word aren't on it because they come after all of those.
 fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query,
     p: Plan, graph: Graph, base: Candidate, sort: u64, start: u64, selected: [u32], k: u64, requested: u64,
-    turn: (mut Vec<Candidate>, u64, u64) -> (u64, u64), help: (LongSearch) -> Option<(Vec<Candidate>, u64)>, known: [u32] = [], among: u64 = 0, parts: bool = false, all_or_none: bool = false) -> (Top, u64) {
+    turn: (mut Vec<Candidate>, u64, u64) -> (u64, u64), help: (LongSearch) -> Option<(Vec<Candidate>, u64)>, known: [u32] = [], among: u64 = 0, parts: bool = false, all_or_none: bool = false,
+    kept: [Candidate] = [], past: u64 = 0) -> (Top, u64) {
     let first = requested != GAP
     let within = among != 0
     let literal = graph.literal(p)
@@ -1119,8 +1202,12 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
     // Whether the last word is a letter with what's stored about it. Reading its positions costs a record for each row.
     let extension = p.extension()
     let lettered = extension != GAP && p.cursors[extension].has_field_set()
-    let defer_end = both || bound_position && (!first || (limit == 1 || lettered) && settings.fields.len() > 1) &&
+    // Once a page has the least cost of every rule before the sort, only a value the sort doesn't put behind it still counts.
+    // That's known before the lists of a broad last word are read.
+    let sorts = sort != MOST_RULES && consecutive && q.fields.is_none() && known.is_empty() && !p.cursors[p.cursors.len() - 1].summarized() && p.broad(disk, rarest)
+    let usual = both || bound_position && (!first || (limit == 1 || lettered) && settings.fields.len() > 1) &&
         p.broad(disk, if selective { rarest } else { GAP })
+    let defer_end = usual || sorts
     let begin = p.terms[p.terms.len() - 1].forms[0].words[0]
     let stored = defer_end && lettered
     let filled = false
@@ -1144,7 +1231,8 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
     let through = if steps { GAP } else { limit }
     let work = 0u64
     let expired = false
-    let top = Top {}
+    let rule = job.order.len() - 1
+    let top = Top { best: as_reached(kept, rule, 0) }
     let next = 0u64
     // No later document can beat these component costs. Even when
     // no field starts with the first term, a later spelling can
@@ -1218,6 +1306,9 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
             n = from
             scanned = from
             end = to
+            if !kept.is_empty() && top.best.any({ c => c.is_further(rule) }) {
+                top.best = as_reached(top.best, rule, (if pending.rows.ids.is_empty() { n } else { pending.start }) << 16)
+            }
             if top.best.len() != length || last_doc(top.best) != last {
                 need_whole = whole != MOST_RULES && top.best.len() == k && top.best[k - 1].needs_whole(start, whole, job.order.len())
                 if sort == MOST_RULES && top.best.len() == k && top.best[k - 1].costs == floor { break }
@@ -1227,7 +1318,8 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
             if all_or_none && n >= settings.sample && pending.rows.ids.is_empty() && top.neighbours(start) * end < k * n { break }
             if open && n == TIMED { began = std.perf.now_ns() }
             if open && n != 0 && (!all_or_none || n >= settings.sample) && pending.rows.ids.is_empty() {
-                let left = LongSearch { job, disk, splitter: Source.splitter(s), settings, q, plan: p, graph, base, start, selected, k, requested, parts, best: top.best, from: n,
+                let best = as_reached(top.best, rule, GAP)
+                let left = LongSearch { job, disk, splitter: Source.splitter(s), settings, q, plan: p, graph, base, start, selected, k, requested, past, parts, best, from: n,
                     waits: defer_end, took: if n > TIMED { std.perf.now_ns() - began } else { 0 } }
                 if help(left) is .Some((best, covered)) {
                     top.best = best
@@ -1324,10 +1416,11 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 let last = top.best[k - 1].costs
                 if last[start] == 0 && last[start + 1] == 0 {
                     bound = std.num.min(limit, top.price(k, start, true, literal_ties))
-                    need_last = exact_last && (limit == 0 || last[start + 2] == 0)
+                    need_last = exact_last && last[start + 2] == 0 && top.best[k - 1].ties_need_literal(start)
                     // With every word exact, a later row must improve
                     // exactness too. Even a start needs both positions.
-                    need_position = need_last && last[start + 2] == 0 && (last[start + 3] <= 1 || last[start + 4] == 0)
+                    // A hit that's further on only rules out what costs more.
+                    need_position = need_last && !top.best[k - 1].is_further(rule) && (last[start + 3] <= 1 || last[start + 4] == 0)
                 }
             }
             let repeated = test_start && twice && need_position
@@ -1372,10 +1465,14 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 through = std.num.min(through, checked)
             }
             // What is stored about a letter already narrows a window. Its rows only wait if the windows before filled the page.
-            let partial = defer_end && if stored { filled } else { first || top.best.len() == k }
+            let settled = sorts && top.sorts(start, sort, k)
+            // Where only the best field counts the last word has to be looked up there too, until nothing with a word elsewhere gets on the page.
+            let puts_off = settled || sorts && !within && !ranked && !again && (first || top.best.len() == k)
+            let partial = puts_off || usual && if stored { filled } else { first || top.best.len() == k }
             let price = top.price(k, start, bound_position && partial, literal_ties)
             let earlier_only = one_short && target != 0 && price != GAP
             if earlier_only { p.within(disk, w, price, mut bits, order, mut rows.reach, .Some(settings.fields[0])) }
+            let valued = false
             for t in p.terms {
                 if earlier_only { break }
                 if tested && t.first == 0 { continue }
@@ -1386,6 +1483,18 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 if need_position && !repeated && t.first == 1 && (tested || !wait) {
                     literal.second(p, disk, w, mut bits)
                     if !bits.any({ x => x != 0 }) { break }
+                }
+                // To put off the last word of a sorted search only pays where few documents are left for how many lists it has.
+                if wait && puts_off && !usual {
+                    let left = row_count(bits)
+                    let pays = !settled || !often || p.cursors[extension].many(DEAR_LISTS)
+                    if settled && pays {
+                        top.cut_all(s, disk, job.order, sort, k, w, !top.ends_ties(job.order, sort, k, w.start), mut bits)
+                        valued = true
+                        left = row_count(bits)
+                    }
+                    if left == 0 { break }
+                    if !pays || !p.cursors[extension].many(left * PUT_OFF) { partial = false; wait = false }
                 }
                 // Test the literal on the few rows left before putting
                 // off the search for all the words that begin with it.
@@ -1422,8 +1531,12 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 for j in 0..1024 { bits[j] &= union[j] }
                 if !bits.any({ x => x != 0 }) { break }
             }
+            if settled && !valued && !often {
+                top.cut_all(s, disk, job.order, sort, k, w, !top.ends_ties(job.order, sort, k, w.start), mut bits)
+                valued = true
+            }
             if !bits.any({ x => x != 0 }) { continue }
-            if !often && top.sorts(start, sort, k) {
+            if !often && !settled && top.sorts(start, sort, k) {
                 top.leave_later(s, disk, job.order, sort, k, w, mut bits)
                 if !bits.any({ x => x != 0 }) { continue }
             }
@@ -1439,7 +1552,7 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
             }
             // With perfect proximity and field rank, even the best possible
             // position and exactness cannot overcome a worse column value.
-            if ranked {
+            if ranked && !valued {
                 keep_before(s, job.order, sort, base, top.best[k - 1], w, mut bits)
                 if !bits.any({ x => x != 0 }) { continue }
             }
@@ -1461,18 +1574,12 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 let count = row_count(bits)
                 if earlier_only && count > target { target = 0 }
                 let near = count > 512 && top.best.len() == k && top.best[k - 1].costs[start] == 0 && (p.count > 2 || price != GAP)
+                let tied = literal_ties && price != GAP && top.ties_need_last(k, start, costs)
+                // Going through the list of a common word costs more than looking up the few rows of a window that tie.
+                let own = if tied && p.cursors[literal.words[p.count - 1]].df() / disk.windows() <= settings.room.tied * count { p.cursors[literal.words[p.count - 1]].bitmap(disk, w) } else { [] }
                 if !rows.read(p, disk, w, bits, near, begin, { => settings.over(job.start) }) { break }
                 if near { bits = rows.adjacent(p, bits, price, p.count - 1) }
-                rows.each(p, disk, w, bits, near) { mut d =>
-                    if expired || settings.due(s, job.start, mut work) { expired = true; return }
-                    d.match_terms(p, settings, q)
-                    for j in start..start + 3 {
-                        let cost = d.winner(earlier, p, settings, q, job.order[j], pairs).cost
-                        if cost > costs[j].to_u64() { return }
-                        if cost < costs[j].to_u64() { break }
-                    }
-                    pending.keep(d, n, begin)
-                }
+                if !pending.add(job, s, disk, settings, q, p, w, n, begin, rows, bits, near, earlier, pairs, costs, start, std.num.min(start + 3, sort), past, own, if tied && own.is_empty() { literal.words[p.count - 1] } else { GAP }, mut work) { expired = true }
                 continue
             }
             // Documents with their words side by side come first, and the others only count if those don't fill the page. Where a few rows

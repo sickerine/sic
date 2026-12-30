@@ -38,6 +38,12 @@ fn words_first(settings: Settings, q: Query, order: [str], words: u64) -> bool {
     words == 1 || !settings.limits(q) || at + 1 == order.len || order[at + 1] == "proximity" || !order.any({ rule => rule == "proximity" })
 }
 
+// A two-letter prefix without edits can finish both the count and the page in one window.
+fn Query.short_prefix<S: ?Discard + Source>(q: Query, s: S, disk: sic.index.Snapshot, settings: Settings, word: str, prefix: bool, edits: u8) -> bool {
+    prefix && word.len() == 2 && word.is_char_boundary(1) && edits == 0 && !settings.by_attribute && !settings.limits(q) &&
+    disk.windows() == 1 && Source.selection(s) is .All && q.sort.is_empty() && !settings.rules.any({ rule => rule.contains(":") })
+}
+
 /// How many hits it's enough to look for if `maxTotalHits` is far more than a page. The ways that read few of the documents with a
 /// word are those that stop at the limit, so with a high one all would be read. The rest only have to be counted.
 fn Query.enough<S: ?Discard + Source>(q: Query, s: S, disk: sic.index.Snapshot, settings: Settings, parsed: Parsed) -> Option<u64> {
@@ -52,6 +58,8 @@ fn Query.enough<S: ?Discard + Source>(q: Query, s: S, disk: sic.index.Snapshot, 
         if q.strategy != "last" || !disk.reaches(word, std.num.max(few, disk.len() / 100)) { return .None }
         return .Some(few)
     }
+    if word.len() == 2 && q.short_prefix(s, disk, settings, word, parsed.parts[0].prefix, allowance(settings, word, 0)) &&
+        !parsed.uses_synonyms(settings) { return .None }
     // Too few with the word as it was typed means finding all of its other spellings, and then nothing is left to count.
     if (if parsed.parts[0].prefix { disk.prefix_postings(word).df() } else { disk.at_most(word) }) < few { return .None }
     .Some(few)
@@ -216,7 +224,36 @@ fn bucketed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pa
         if top.best.len() == k { return .Some(top.answer(job, settings, page)) }
         before.push(move top)
     }
-    if !rare && !settings.over(start) && (capped || only || !counted && leaves(s, disk, upper, settings.maximum)) {
+    // In one window the same walk can rank the prefix and count every document that has it.
+    // Only a split can add to that count, and it costs an edit, so it can't displace a full page.
+    if q.short_prefix(s, disk, settings, word, parsed.parts[0].prefix, allowed) && !settings.over(start) {
+        let w = sic.index.Window.new(0)
+        let direct: Vec<u64> = []
+        let top = if !enough && (upper >= settings.maximum || upper >= 2048) {
+            x.opening(job, s, disk, settings, word, 0, .Some(cursor.clone()))
+        } else { Top {} }
+        if top.best.len() == k {
+            direct = cursor.bitmap(disk, w)
+            top.count = row_count(direct)
+        } else if !settings.over(start) {
+            top = x.range(job, s, settings, 0, 1, 0, [cursor.clone()])
+        }
+        if settings.over(start) { return job.cut_word(s, disk, settings, q, parsed, move top, before) }
+        let counts = Counts {}
+        if top.count >= settings.maximum || counts.cuts(s, word, 0, .None).is_empty() { return .Some(top.answer(job, settings, page)) }
+        if top.best.len() == k {
+            // Only one cut is possible. Check adjacency only outside the prefix set.
+            if direct.is_empty() { direct = cursor.bitmap(disk, w) }
+            for i in 0..direct.len() { direct[i] = ~direct[i] }
+            let split = Plan {}
+            let pair = split.phrase([word[0..1].clone(), word[1..2].clone()], 1, false)
+            split.complete(disk)
+            let slots = Slots.new(split, w)
+            top.count += row_count(slots.form(split, disk, settings, q, pair, true, direct))
+            return .Some(top.answer(job, settings, page))
+        }
+        before.push(move top)
+    } else if !rare && !settings.over(start) && (capped || only || !counted && leaves(s, disk, upper, settings.maximum)) {
         if q.fields.is_none() && !enough {
             let first = x.opening(job, s, disk, settings, word, if capped { 0 } else { settings.maximum })
             if capped { first.count = settings.maximum }
@@ -469,6 +506,7 @@ fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
         endings = .Some(move all)
     }
     if fields.is_some() && !again { for c in mut p.cursors { c.forget() } }
+    let capped = false
     if k != 0 && p.count > 1 && fields.is_none() {
         let drivers = p.drivers(disk, true)
         let pick = drivers.least[p.count - 1]
@@ -476,9 +514,13 @@ fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
         if pick == 0 && all && Source.selection(s) is .Filter(_) {
             for i in 0..p.count { if drivers.costs[i] <= most_asked(disk, p.count) && (pick == 0 || drivers.costs[i] < drivers.costs[pick - 1]) { pick = i + 1 } }
         }
+        if pick == 0 && Source.selection(s) is .All { pick = p.rarest_first(drivers, settings.a_block) }
         if pick != 0 { return p.sparse_tie(s, disk, settings, k, start, mut seen, capacity, all, drivers, pick - 1) }
+        // reaches already proved the total. Only a timeout still needs the first word on its own.
+        capped = !all && words.len() >= 3 && Source.selection(s) is .All
+        if capped { words.sort_by { a, b => drivers.costs[p.terms[a].first].cmp(drivers.costs[p.terms[b].first]) } }
     }
-    let total: u64 = 0
+    let total: u64 = if capped { settings.maximum } else { 0 }
     let suffix = p.ahead()
     // Windows looked at before their turn, in ascending order, and what the first one had.
     let ahead: Vec<Looked> = []
@@ -490,14 +532,15 @@ fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
         let keeps = settings.cutoff_ms.is_some() && !all && seen.unranked.len() < k
         let whole = required != 0 && (seen.full.count < required || seen.full.count <= capacity)
         let early = next < ahead.len() && ahead[next].window == n
-        let part = if early { std.mem.replace(mut ahead[next], Looked { window: n }) } else { p.look(s, disk, n, words, endings, mut suffix, fields, fields.is_none() || (!all && total < settings.maximum), whole, all, keeps) { => settings.over(start) } }
+        let part = if early { std.mem.replace(mut ahead[next], Looked { window: n }) } else { p.look(s, disk, n, words, endings, mut suffix, fields, fields.is_none() || (!all && total < settings.maximum), whole, all, keeps, capped) { => settings.over(start) } }
         if early { next += 1 }
         if !part.allowed { continue }
         total += part.total
         if keeps { seen.remember(part.first, w, k) }
         if whole {
-            for j in 0..1024 {
-                if part.full[j] != 0 { seen.full.add(part.full[j], w.start + (j * 64).to_u32(), capacity) }
+            let base = if part.ids.is_empty() { w.start } else { 0u32 }
+            for j in 0..part.full.len() {
+                if part.full[j] != 0 { seen.full.add(part.full[j], base + (j * 64).to_u32(), capacity, part.ids) }
             }
             if all && settings.cutoff_ms.is_some() { seen.remember(part.full, w, k) }
         }
@@ -510,8 +553,9 @@ fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
         // With few documents allowed there won't be enough.
         if fields.is_none() {
             if n >= 3 && total * disk.windows() / (n + 1) < settings.maximum / 4 { return false }
-            // Nor if hardly any of the first windows' documents have all words. Where the rest is counted apart, enough for the page will do.
-            let few = if count_rest { k } else { required }
+            // Nor if hardly any of the first windows' documents have all words. Where the rest is counted apart, enough for the page will do,
+            // and half of that has to be in sight: whoever starts over pays for the windows so far as well.
+            let few = if count_rest { 2 * k } else { required }
             if n >= 3 && 8 * (n + 1) >= disk.windows() && 4 * seen.full.count * disk.windows() < few * (n + 1) { return false }
             continue
         }
@@ -524,7 +568,7 @@ fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
             for i in 1..count + 1 {
                 let at = i * disk.windows() / (count + 1)
                 if at == 0 || settings.over(start) { break }
-                ahead.push(p.look(s, disk, at, words, endings, mut Suffix {}, fields, !all && total < settings.maximum, required != 0, all, settings.cutoff_ms.is_some() && !all) { => settings.over(start) })
+                ahead.push(p.look(s, disk, at, words, endings, mut Suffix {}, fields, !all && total < settings.maximum, required != 0, all, settings.cutoff_ms.is_some() && !all, false) { => settings.over(start) })
             }
         }
         let known = n + ahead.len() - next
@@ -555,18 +599,50 @@ struct Looked {
     /// The documents that have the first word, if they're asked for, and those that have all words.
     first: Vec<u64> = []
     full: Vec<u64> = []
+    // When few remain, full addresses these documents instead of the whole window.
+    ids: Vec<u32> = []
     /// How many count for the total.
     total: u64 = 0
 }
 
 // `proven` says whether the first word has to be in the fields to count, `whole` whether the other words are looked for.
-priv fn Plan.look<S: ?Discard + Source>(p: Plan, s: S, disk: sic.index.Snapshot, n: u64, words: [u64], endings: Option<sic.index.Postings>, mut suffix: Suffix, fields: Option<Vec<u16>>, proven: bool, whole: bool, all: bool, keeps: bool, stop: () -> bool) -> Looked {
+priv fn Plan.look<S: ?Discard + Source>(p: Plan, s: S, disk: sic.index.Snapshot, n: u64, words: [u64], endings: Option<sic.index.Postings>, mut suffix: Suffix, fields: Option<Vec<u16>>, proven: bool, whole: bool, all: bool, keeps: bool, capped: bool, stop: () -> bool) -> Looked {
     let w = sic.index.Window.new(n)
     let allow: Vec<u64> = []
     let x = Looked { window: n }
     if !Source.allows(s, w, mut allow) { return x }
     x.allowed = true
     let word: view sic.index.Postings = p.cursors[p.terms[0].forms[0].words[0]]
+    if capped {
+        if keeps { x.first = word.bitmap(disk, w) }
+        for i in 0..words.len {
+            let term = words[i]
+            if i == 1 && !x.full.any({ b => b != 0 }) { break }
+            if keeps && term == 0 {
+                if i == 0 { x.full = x.first.clone() } else { cut(mut x.full, x.first) }
+                continue
+            }
+            if i >= 2 {
+                let left = row_count(x.full)
+                if left == 0 { break }
+                // Don't reopen a broad prefix for each handful of documents.
+                if left <= 64 && words[i..].all({ t => (!keeps || t != 0) && p.terms[t].forms.len() == 1 }) {
+                    sic.filter.push_documents(x.full, w, mut x.ids)
+                    for j in i..words.len {
+                        let slot = p.terms[words[j]].forms[0].words[0]
+                        x.full = Vec.filled<u64>(1, 0)
+                        if disk.missed() { let _ = disk.expect_lists(p.cursors, [slot], x.ids, false, false, true) }
+                        p.cursors[slot].mark_ids(disk, x.ids, mut x.full)
+                        if j + 1 == words.len || x.full[0] == 0 { break }
+                        keep_marked(mut x.ids, x.full)
+                    }
+                    break
+                }
+            }
+            x.full = p.typed_rows(term, endings, mut suffix, disk, w, x.full, .None, stop)
+        }
+        return x
+    }
     let bits = word.bitmap(disk, w)
     cut(mut bits, allow)
     // Until there are enough documents, the first word has to be looked for in the fields. With every word required the count of all tells.
@@ -592,7 +668,7 @@ priv fn Plan.typed_rows(p: Plan, term: u64, endings: Option<sic.index.Postings>,
     let forms = p.terms[term].forms.view_of()
     let word: view sic.index.Postings = p.cursors[forms[0].words[0]]
     let hits = if fields is .Some(some) { word.fields_bitmap(disk, w, some, bits) } else { word.bitmap(disk, w) }
-    if forms.len > 1 && needs_more(bits, hits) {
+    if forms.len > 1 && (bits.is_empty() || needs_more(bits, hits)) {
         let slot = forms[1].words[0]
         let more = if fields is .Some(some) {
             let left = [bits[j] & ~hits[j] for j in 0..1024]

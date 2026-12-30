@@ -467,8 +467,9 @@ A segment has a checksum of each 16 KB of it. A join compares all it copies and 
 the segment's number and the damaged place, so damage never gets into a new segment. The
 damaged one is left out of joins until the index is opened anew, and the others are joined. Opening
 one compares its end, the checksums themselves and the starts of its directories, not the rest:
-that would mean reading the whole index. Searches don't compare anything, so a damaged segment
-can still give wrong answers or end the server. Shared files and the manifest have one checksum each.
+that would mean reading the whole index. Searches compare only the documents they show: each has a
+checksum, and of a long one with the wanted fields near its start only the blocks with these are read and compared. So a damaged
+segment can still give wrong answers or end the server. Shared files and the manifest have one checksum each.
 The lists beside exact vectors (near.blood) end with one too, but it only shows that the file belongs
 to the segment: nothing compares it with the rest. A changed byte there can hide a vector. It can't
 change a score, because those come from the vectors in the segment, and a join makes the lists anew.
