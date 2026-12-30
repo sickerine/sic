@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Sends heads of requests to Meilisearch and to our server that are unusual or wrong, and compares what comes back: the
-status of each answer, and whether the connection ends.
+status of each answer, whether the connection ends, and the content type and body of a 431.
 
 These differ and may: sic answers 400 instead of 405 to a method it has never heard of, waits for a body
 that isn't needed, doesn't ask for one that's there already, and knows no `connection: upgrade`.
@@ -36,6 +36,7 @@ LINES = [
         ["transfer-encoding: gzip, chunked"], ["transfer-encoding: chunked, identity"], ["transfer-encoding: "], ["transfer-encoding: chunked", "content-length: 2"], ["content-length: 2", "transfer-encoding: chunked"], ["content-length: 2", "transfer-encoding: identity"],
         ["connection: close"], ["connection: keep-alive"], ["connection: close, keep-alive"], ["connection: keep-alive, close"], ["connection: close", "connection: keep-alive"], ["connection: keep-alive", "connection: close"], ["connection: x"], ["connection: upgrade", "upgrade: websocket"],
         ["expect: 100-continue", "content-length: 2"], ["expect: x, 100-Continue", "content-length: 2"], ["expect: 200", "content-length: 2"], [f"x{n}: y" for n in range(95)], [f"x{n}: y" for n in range(96)], [f"x{n}: y" for n in range(200)],
+        ["x: y"] * 95, ["x: y"] * 96,
     ]),
 ]
 
@@ -52,6 +53,10 @@ def answers(port, request):
             end = "open"
         except ConnectionError:
             pass
+    if got.startswith((b"HTTP/1.1 431 ", b"HTTP/1.0 431 ")):
+        head, _, body = got.partition(b"\r\n\r\n")
+        types = re.findall(rb"(?im)^content-type: *([^\r\n]*)", head)
+        return f"431 {end} {types!r} {body!r}"
     return " ".join([*(x.decode() for x in re.findall(rb"HTTP/1\.[01] (\d\d\d)", got)), end])
 
 
@@ -86,4 +91,5 @@ def main():
     sys.exit(wrong > 0)
 
 
-main()
+if __name__ == "__main__":
+    main()
