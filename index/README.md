@@ -140,6 +140,7 @@ and, if one of them took long, leave a note for another thread:
 ```blood
 s.expect_lists(words: [Postings], some: [u64], docs: [u32], positions: bool, counts: bool) -> bool
 s.expect_records(docs: [u32]) -> bool
+p.waits(s, docs: [u32]) -> bool                      // Only looks, at where these documents have the word.
 p.expect(s, n: u64, bits: [u64]) -> u64           // The word counts of rows with this word, and from which window on to call it again.
 ahead.reach(s, piece: u64, from: u32, rows: u64)     // A `LengthsAhead`: ranking goes on from this row of a segment.
 Store.hinting(store, sink: Sink<Upcoming>) -> Store  // Where the notes go. Without it nothing is said.
