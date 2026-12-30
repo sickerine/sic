@@ -13,7 +13,7 @@ Where 1 and 2 pull apart, results win: anything a client can see stays the same,
 The third goal rules out a lot:
 
 - **Memory is a budget, not a function of the data.** Indexing works in runs of a fixed size and merges them as streams. Nothing holds a number per document in memory unless it's a bit or a byte.
-- **No query works on a bitmap of the whole collection.** Queries go through documents a window at a time (65,536 documents), segment by segment, and keep only the best so far. Small sets are lists.
+- **Queries go through documents a window at a time** (65,536 documents), segment by segment, and keep only the best so far. Small sets are lists. Only where groups of documents are ranked one after the other, or a sort or a count needs all that's found, does a search hold bits for every window that has some of them.
 - **A cold query should need a handful of reads.** What's needed first is together and small, and says what can be skipped.
 - **Nothing is stored twice.** Meilisearch keeps every fact in the form each ranking rule wants: word to documents, word to fields, word to positions, pairs of words by distance. All of those follow from one list of where each word is.
 
@@ -95,7 +95,8 @@ therefore keeps a pool of open sets behind a mutex. Taking or returning one need
 Reading a word or a document needs none. A writer prepares the next set independently and
 exchanges the pool at publication. A reader still using the previous set can finish on it.
 A returned set gives up the files that are gone and waits for the next reader, which only maps
-what's new. A shared file is read through once, when it's first opened.
+what's new. A shared file is read through once, when it's first opened. Two kinds aren't: a model of documents is read through
+when the first of them is asked for, and the details of vectors have a checksum for each block, compared when a join or an edit copies from it.
 
 A word's alternatives are chosen from the live dictionary of the **whole snapshot**. Taking
 the first 150 or 50 in each segment, or counting a word whose last document was removed, would

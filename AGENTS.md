@@ -49,6 +49,8 @@ Test behaviour at the edge of a part, on random input, against the plainest impl
 - `f32.max` is slow in hot loops; write the comparison. There's no prefetch.
 - `linear` structs must be used up on every path: `defer X.close(move x)`. Failure paths can't close something that's moved later; split the function.
 - `Shared<T>` refuses any type with a mapping (`std.ReadMap`) in it.
+- Only the build refuses a test in an ordinary file that uses a helper from a `_tests` file: `blood check` accepts it.
+- Only the build refuses an `@inline` function that calls its closure in two places: `blood check` accepts it.
 - `fork` can't capture a `linear` struct, but it can capture a field you borrowed into a local first.
 - `std.sys.MemFs` runs all file code in tests, mappings included. `std.sys.Clock.Live` and `std.tasks.PoolTasks` go with it.
 - Large structs are passed by reference; `mut` on the parameter and at the call is what lets a function change them.

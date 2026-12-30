@@ -124,10 +124,10 @@ It returns true if at least a third of what it had looked at was missing. Findin
 search itself, so these are for that case only:
 
 ```blood
-s.prefetch_spellings(words: [ReadWord], pairs: bool)  // What looking up edits and splits reads.
-s.prefetch_counts(docs: [u32])                        // The word counts of a few documents.
-s.prefetch_all_counts()                               // Those of all documents, in fewer, longer reads.
-s.prefetch_documents(docs: [u32])                     // The stored records of a page.
+s.prefetch_spellings(words: [ReadWord], pairs: bool, stop: () -> bool)  // What looking up edits and splits reads.
+s.prefetch_counts(docs: [u32])      // The word counts of a few documents.
+s.prefetch_all_counts()             // Those of all documents, in fewer, longer reads.
+s.prefetch_documents(docs: [u32])   // The stored records of a page.
 ```
 
 `prefetch_documents` requests the records once their numbers are known. These only ask the kernel and never change what a search finds. Opening an index does the same for what it checks. Where one read tells the place of the next,
@@ -138,9 +138,9 @@ Ranking can't reach the disk, but only it knows which rows are read last. It say
 and, if one of them took long, leave a note for another thread:
 
 ```blood
-s.expect_lists(words: [Postings], some: [u64], docs: [u32], positions: bool, counts: bool) -> bool
+s.expect_lists(words: [Postings], some: [u64], docs: [u32] = [], positions: bool = false, ends: bool = false) -> bool
 s.expect_records(docs: [u32]) -> bool
-p.expect(s, n: u64, bits: [u64]) -> u64           // The word counts of rows with this word, and from which window on to call it again.
+p.expect(s, n: u64, bits: [u64], alone: bool) -> u64  // The word counts of rows with this word, and from which window on to call it again.
 ahead.reach(s, piece: u64, from: u32, rows: u64)     // A `LengthsAhead`: ranking goes on from this row of a segment.
 Store.hinting(store, sink: Sink<Upcoming>) -> Store  // Where the notes go. Without it nothing is said.
 store.follow(note, useless: mut u64)              // Requests it all. After eight in a row about nothing that was missing,
@@ -159,7 +159,7 @@ sixteenth of `--max-indexing-memory` for all indexes together, and no more than 
 
 ```blood
 s.df(word: str) -> u64
-s.adjacent(left: str, right: str, together: Option<Vec<u16>>, limit: u64 = std.u64.MAX) -> u64
+s.adjacent(left: str, right: str, together: Option<Vec<u16>>, limit: u64, stop: () -> bool) -> u64
 s.prefix(word: str, numbers: bool = true, limited: bool = false) -> Vec<str>
 s.frequent_prefix(word: str, exact: [u16] = [], numbers: bool = true) -> bool
 s.typos(word: str, prefix: bool, max: u8, numbers: bool = true) -> Typos
@@ -180,7 +180,7 @@ p.summarized() -> bool
 p.has_field_set() -> bool
 p.df() -> u64
 p.select(tag: u32)
-p.many() -> bool
+p.many(minimum: u64 = 1024) -> bool
 p.bitmap(s: Snapshot, w: Window) -> Vec<u64>
 p.bitmap_until(s: Snapshot, w: Window, stop: () -> bool) -> Vec<u64>
 p.may_start(s: Snapshot, w: Window, field: u16) -> bool
@@ -195,7 +195,7 @@ p.first_bitmap(s: Snapshot, w: Window, field: Option<u16>, single: bool, bits: [
 p.first_in(s: Snapshot, w: Window, field: u16, bits: [u64] = [], emit: (u32, u32, u16) -> ())
 p.filtered(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16) -> ())
 p.filtered_until(s: Snapshot, w: Window, bits: [u64], stop: () -> bool, emit: (u32, u32, u16, u16) -> ()) -> bool
-p.combined(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32) -> ())
+p.combined(s: Snapshot, w: Window, bits: [u64], stop: () -> bool, emit: (u32, u32) -> ()) -> bool
 p.counted(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16, u32) -> ())
 p.ids(s: Snapshot, w: Window, mut out: Vec<u32>)
 p.mark_ids(s: Snapshot, ids: [u32], mut keep: Vec<u64>)
@@ -213,7 +213,7 @@ applies even to short prefixes. Use it when the query rules exclude enough spell
 to rule out the indexed prefix. `prefix_postings` includes the exact word and avoids allocating the list of
 spellings. With `tagged`, the literal gets 0 and every extension gets 1. `adjacent` counts
 live documents containing the two words in order one position apart. In attribute mode
-it only requires both words to occur in one field. Counting stops at `limit`.
+it only requires both words to occur in one field. Counting stops at `limit`, or once `stop` says so.
 
 Typo expansion excludes zero edits. Its maximum is 0, 1 or 2 as decided by the caller.
 A change to the first character costs an additional edit. At most 150 one-edit and 50 two-edit
@@ -254,9 +254,9 @@ These calls ignore the cursor position and leave it unchanged.
 
 `many` signals a large number of lists. For those, ranking can read up
 to 16 consecutive windows at once, spending at most 128 KiB per bitmap
-to avoid reopening every list in every window. `bitmap_until` and
-`filtered_until` poll the caller between groups of lists. If interrupted,
-the former returns an empty vector and the latter returns false, in which
+to avoid reopening every list in every window. `bitmap_until`,
+`filtered_until` and `combined` poll the caller between groups of lists. If interrupted,
+the first returns an empty vector and the others return false, in which
 case the caller discards the occurrences already received.
 
 `possible_starts` keeps candidates for a match in the requested field and
@@ -478,8 +478,7 @@ change to a file that the version before can't read, and is in the file `VERSION
 manifest. A folder, a snapshot or an index with another number isn't opened, and the documents have to be loaded again. The
 titles within the files only tell what kind they are: a segment ends in `SIC.S9.6`, or in `SIC.N9.6` if its keys are numbers.
 
-Use `b.attach(name, bytes)` to supply a shared table before writing lists.
-The built-in embedder trains one automatically when none has been supplied.
+The built-in embedder trains a shared table before its first lists.
 A table cannot change while any lists depend on it. Each detail file belongs
 to one segment and is published in the same manifest with its checksum, which
 covers those of its blocks. Opening it doesn't read the rest.
