@@ -293,6 +293,47 @@ pub fn ReadWord.extensions(t: ReadWord, s: Snapshot) -> Extensions {
     }
 }
 
+// The same bounds in three parts of the file. No list header has to be read to get them.
+struct SpellingRun { start: [u64; 3], end: [u64; 3] }
+
+priv fn Dictionary.request_blocks(d: Dictionary, piece: u64, base: u64, first: u64, end: u64, together: bool,
+    mut runs: Vec<SpellingRun>, mut reads: Vec<Read>) {
+    let lo = d.offsets(first)
+    let hi = d.offsets(end)
+    let until = std.num.min(lo[0].saturating_add(MOST_SPELLINGS), hi[0])
+    reads.push(Read { piece, start: base + lo[0], end: base + until })
+    if together && until == hi[0] && hi[1] <= d.positions && hi[2] <= d.entries && lo[1] >= d.docs && lo[2] >= d.positions { runs.push(SpellingRun { start: lo, end: hi }) }
+}
+
+// Apply the limit to a whole run of neighbouring spelling blocks. A misspelling can ask for thousands of them.
+fn request_short_lists(piece: u64, base: u64, mut runs: Vec<SpellingRun>, mut reads: Vec<Read>, gap: u64, positions: bool) {
+    if runs.is_empty() { return }
+    runs.sort_unstable_by { x, y => x.start[0].cmp(y.start[0]) }
+    let i = 0u64
+    while i < runs.len() {
+        let (lo, hi) = (runs[i].start, runs[i].end)
+        i += 1
+        while i < runs.len() && runs[i].start[0] <= hi[0].saturating_add(gap) {
+            if runs[i].end[0] > hi[0] { hi = runs[i].end }
+            i += 1
+        }
+        if hi[1] < lo[1] || hi[2] < lo[2] || (hi[1] - lo[1]).saturating_add(hi[2] - lo[2]) > 128 << 10 { continue }
+        for k in 1..3 {
+            if k == 2 && !positions { break }
+            if lo[k] < hi[k] { reads.push(Read { piece, start: base + lo[k], end: base + hi[k] }) }
+        }
+    }
+    runs.clear()
+}
+
+// Send guesses last with a separate allowance. Even many edits in many segments
+// must leave room for all the spellings the search is about to read.
+priv fn Generation.extra_lists(st: Generation, mut extra: Vec<Read>) needs { std.sys.Fs } {
+    if extra.is_empty() { return }
+    st.request(mut extra, mut Ahead { cold: true, most: 2 << 20 }, 4096)
+    extra.clear()
+}
+
 priv enum Stage { Heads, Spellings, Lists }
 
 // The upper directory is resident. Start the next reads in every segment
@@ -302,6 +343,8 @@ fn Snapshot.read_ahead(s: Snapshot, words: [ReadWord], page: u64, maximum: u64, 
     if s.segments() == 0 || words.is_empty() { return }
     let st = s.state
     let reads: Vec<Read> = []
+    let runs: Vec<SpellingRun> = []
+    let extra: Vec<Read> = []
     let phrases = s.len() >= PAIR_MINIMUM && words.any({ term => term.follows })
     let modes = Vec.filled<Extensions>(words.len(), .Stored)
     let small = st.small_parts(page != 0, positions)
@@ -371,13 +414,13 @@ fn Snapshot.read_ahead(s: Snapshot, words: [ReadWord], page: u64, maximum: u64, 
                 if stage is .Spellings {
                     if small[0] { continue }
                     let (first, end) = d.blocks_for(term.word, term.prefix && (!covered || later) && starts is .None)
-                    let at = d.offsets(first)[0]
-                    reads.push(Read { piece: i, start: r.words + at, end: r.words + std.num.min(at + MOST_SPELLINGS, d.offsets(end)[0]) })
+                    d.request_blocks(i, r.words, first, end, a.empty && positions && !covered && starts is .None, mut runs, mut reads)
                 } else if starts is .None || i == 0 {
                     if first && a.empty && !term.prefix && seg.removed_rows == 0 { term.first_rows(i, d, r.words, mut reads) }
                     else { term.lists(i, d, r.words, starts is .Some(_), positions, covered, mut reads) }
                 }
             }
+            if !runs.is_empty() { request_short_lists(i, r.words, mut runs, mut extra, 4096, positions) }
         }
         // The ends of the files may still be in memory when nothing else is, so they come last.
         if stage is .Heads {
@@ -390,6 +433,7 @@ fn Snapshot.read_ahead(s: Snapshot, words: [ReadWord], page: u64, maximum: u64, 
         }
         if a.cold && !a.empty { st.request_unsure(mut reads, mut a) }
         st.step(mut reads, mut a, 4096)
+        if stage is .Spellings { st.extra_lists(mut extra) }
     }
     if a.empty && positions && page != 0 && words.len() == 1 && !words[0].word.is_empty() {
         s.one_word(words[0], page, maximum, mut a)
@@ -524,7 +568,7 @@ fn Generation.prefetch_columns(st: Generation, fields: [u16], mut a: Ahead, most
 
 // With one edit only the group under the first letter is needed. A
 // change of the initial costs two and can reach every group.
-priv fn Snapshot.spellings(s: Snapshot, words: [ReadWord], mut a: Ahead) needs { std.sys.Fs } {
+priv fn Snapshot.spellings(s: Snapshot, words: [ReadWord], positions: bool, mut a: Ahead) needs { std.sys.Fs } {
     let check: Vec<ReadWord> = [t.clone() for t in words if t.edits > 0 && !t.word.is_empty() && t.word.len() <= sic.text.MAX_WORD]
     if check.is_empty() { return }
     let any_first = check.any({ t => t.edits > 1 })
@@ -559,13 +603,25 @@ priv fn Snapshot.spellings(s: Snapshot, words: [ReadWord], mut a: Ahead) needs {
     }
     if !a.empty { s.state.look(groups, mut a) }
     if !a.empty { return }
+    let runs: Vec<SpellingRun> = []
+    let extra: Vec<Read> = []
+    let gap = if words.len() == 1 { 4096u64 } else { 16384u64 }
     for i in 0..s.segments() {
         let d = s.segment(i).dictionary()
         if d.count == 0 { continue }
         let base = s.state.files[i].sections.words
-        for term in check { d.nearby(term) { from, to => reads.push(Read { piece: i, start: base + from, end: base + to }) } }
+        for term in check {
+            d.nearby(term) { first, end =>
+                if first == end {
+                    let start = base + d.offsets(first)[0]
+                    reads.push(Read { piece: i, start, end: start + 32 })
+                } else { d.request_blocks(i, base, first, end, true, mut runs, mut reads) }
+            }
+        }
+        request_short_lists(i, base, mut runs, mut extra, gap, positions)
     }
-    s.state.step(mut reads, mut a, if words.len() == 1 { 4096 } else { 16384 })
+    s.state.step(mut reads, mut a, gap)
+    s.state.extra_lists(mut extra)
 }
 
 @derive(Copy)
@@ -593,7 +649,7 @@ priv fn Snapshot.one_word(s: Snapshot, term: ReadWord, page: u64, maximum: u64, 
     }
     if common && !s.segment(0).layout.single { return }
     let broad = if term.prefix { s.prefix_postings(word) } else { move literal }
-    if broad.df() < maximum && term.edits > 0 { s.spellings([term.clone()], mut a) }
+    if broad.df() < maximum && term.edits > 0 { s.spellings([term.clone()], true, mut a) }
     let rows: Vec<RowHint> = []
     for n in 0..std.num.min(256, s.windows()) {
         let w = Window.new(n)
@@ -708,18 +764,22 @@ priv fn Snapshot.ask_for_spellings(s: Snapshot, words: [ReadWord], pairs: bool, 
     }
     st.step(mut reads, mut a)
     if stop() { return false }
-    s.spellings(words, mut a)
+    s.spellings(words, pairs, mut a)
     if stop() { return false }
+    let runs: Vec<SpellingRun> = []
+    let extra: Vec<Read> = []
     for i in 0..s.segments() {
         let d = s.segment(i).dictionary()
         if d.count == 0 { continue }
         let base = st.files[i].sections.words
         for word in halves {
             let block = d.floor(word)
-            reads.push(Read { piece: i, start: base + d.offsets(block)[0], end: base + d.offsets(block + 1)[0] })
+            d.request_blocks(i, base, block, block + 1, a.empty, mut runs, mut reads)
         }
+        request_short_lists(i, base, mut runs, mut extra, 16384, pairs)
     }
     st.step(mut reads, mut a)
+    st.extra_lists(mut extra)
     if stop() { return false }
     let asked: Vec<Pair> = []
     // A split found in one segment makes ranking open both words in every segment.
