@@ -1,6 +1,6 @@
 # At rest and with many clients
 
-What sic, Meilisearch and Elasticsearch take while nobody asks, how long they take to start, and how many clients at once they serve. [load.py](load.py) measures it, and [readme.py](readme.py) writes the tables.
+What sic, Meilisearch and Elasticsearch take while nobody asks, how long they take to start, and how many clients at once they serve. [load.py](load.py) measures it, and [readme.py](readme.py) writes the tables. How sic loads 93 million papers is [further down](#93-million-papers).
 
 1,000,000 Hacker News records, each server on 6 cores with 8 GB of memory and the clients on 2 others, medians of 5 rounds in turns. These are short titles, so the answers a second can't be compared with those of the 10.3 million papers in [elasticsearch.md](elasticsearch.md), searched on 8 cores. *At rest* is a server that has loaded them, answered one search and waits. Its memory is what only it has, without files that the system keeps in memory. Most of Elasticsearch's is the 2 GB heap that it was given, which it takes whole when it starts.
 
@@ -67,6 +67,46 @@ sic is ahead in every row, but right after loading it holds 47 times as much mem
 Starting times differ from the older ones in [engines.md](engines.md): the clock now starts with the program instead of the script's own preparations, and stops at the first search that finds something in 1,000,000 records, not at the first sign of life with 31,944.
 
 After a crash sic reads from its log which prices and other numbers changed. In a shop with 2 million products and the longest log, 279,000 changes, the first search by price then took 119 ms instead of 62 ms, once.
+
+## 93 million papers
+
+Every fifth file of OpenAlex's snapshot of 14 October 2026, 135 GB as OpenAlex packs them, so a fair part of all 465 million works. They have all their fields. Titles, abstracts and the names of authors are searched.
+
+<!-- large_load -->
+sic nightly.29, 2026-12-30.
+
+| 93,036,792 papers | sic |
+|---|---:|
+| ready to search | 3,153 s |
+| of these it had nothing to do | 242 s |
+| processor time | 11,324 s |
+| most memory | 1,484 MB |
+| most on disk while loading | 56.8 GB |
+| on disk | 56.3 GB |
+| on disk per paper | 605 bytes |
+| segments | 93 |
+
+| joined with | segments | it took | most memory | most on disk |
+|---|---:|---:|---:|---:|
+| 256 MiB | 91 | 11 s | 46.2 MB | 56.4 GB |
+| 512 MiB | 13 | 647 s | 434 MB | 71.6 GB |
+| 2 GiB, stopped early | 23 | 1,231 s | 556 MB | 62.4 GB |
+
+| a typical search in | nothing in memory | read from the disk | files in memory | over 1.5 s |
+|---|---:|---:|---:|---:|
+| 13 segments | 724 ms | 243 MB | 14.3 ms | 5 of 50 |
+| 23 segments | 843 ms | 286 MB | 16.0 ms | 10 of 50 |
+| 91 segments | 1,307 ms | 357 MB | 19.2 ms | 25 of 50 |
+<!-- end -->
+
+- **The load** ran on 16 cores of an AMD EPYC 7313 with `--max-indexing-memory 2GiB`. The papers came in 3,027 uploads, up to three of which waited while sic worked on another. They had been sorted by subject before, which took 13 minutes and isn't in the table.
+- **sic was killed once,** after 65 million papers, and started again. It went on where it was: in the end every upload had been taken once, and the number of papers was right. We didn't compare their contents. The 96 seconds before it had papers again aren't in the table either.
+- **Joining.** sic writes new papers into segments of their own and joins these, while it loads and when it has nothing else to do. How many are left depends on the memory it may use for that. Each row began with a copy of the 93 segments, on 4 cores. The last one was stopped before a join of 38.9 million papers.
+- **The searches** are ten questions of two to five words, five times each, on 9 cores of an AMD EPYC 7713P with 32 GB of memory, cached files included. *Nothing in memory* is a server that has just started, with none of the index's files in memory, and has shown one page of papers. *Files in memory* is the third time that the same is asked. *Over 1.5 s* counts those with nothing in memory that took longer. There sic [normally stops](goals.md#100-million-papers) and answers with what it has. Here they could take as long as they needed. Each question found the same ten papers in all three.
+
+**With nothing in memory these searches take too long, and the more segments there are, the longer.** We haven't measured fewer than 13 with this version.
+
+It's one load, and others used the computers and their disks too.
 
 ## Repeat it
 
