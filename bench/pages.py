@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+"""Paper pages over persistent HTTP on Linux. See pages.md for the protocol.
+
+    pages.py prepare WORK COUNT SAMPLE FILE... [--vectors ROWS.f16]
+    pages.py load WORK ENGINE [--tuned]
+    pages.py run WORK ENGINE ROUND [--tuned] [--cold] [--profile]
+
+Use an empty WORK for each collection. ENGINE is sic, meilisearch or elasticsearch.
+SIC and MEILISEARCH name executables, ENGINES the folder from engines/setup.sh.
+MEMORY (bytes) includes the file cache. Requires cgroup v2, numpy, orjson and pycurl.
+"""
+import argparse, datetime, hashlib, io, json, math, multiprocessing, os, random, signal, statistics, subprocess, sys, time
+from pathlib import Path
+import numpy as np
+import orjson, pycurl
+from bench import free_port, to_merge
+from fetch import FIELDS, same
+from nearest import WANTED, WIDTH
+sys.path.insert(0, str(Path(__file__).resolve().parent / "engines"))
+import engines, machine, race
+
+KINDS = ("paper", "references", "similar", "page")
+NAMES = ("sic", "meilisearch", "elasticsearch")
+CLIENTS = (1, 16, 64, 256)
+INDEX = "/indexes/docs"
+now = machine.now
+
+
+def save(file, value):
+    part = file.with_suffix(".part")
+    part.write_bytes(orjson.dumps(value, option=orjson.OPT_INDENT_2) + b"\n")
+    part.replace(file)
+
+
+def records(files):
+    for file in files:
+        with race.opened(file) as source:
+            yield from source.stdout
+            if source.wait():
+                raise ValueError(f"reading {file} failed")
+
+
+def card(doc, fields):
+    data = orjson.dumps({k: doc[k] for k in fields if k in doc}, option=orjson.OPT_SORT_KEYS)
+    return hashlib.blake2b(data, digest_size=16).digest()
+
+
+def units(rows):
+    values = rows.astype("f8")
+    return values / np.linalg.norm(values, axis=1, keepdims=True)
+
+
+def truth(rows, ids):
+    """The twentieth cosine, leaving the question itself out. Bound memory even with a million rows."""
+    result = []
+    for start in range(0, len(ids), 256):
+        some = ids[start:start + 256]
+        queries = units(rows[some])
+        best = np.full((len(some), WANTED), -np.inf)
+        for at in range(0, len(rows), 16384):
+            scores = queries @ units(rows[at:at + 16384]).T
+            where = np.flatnonzero((some >= at) & (some < at + scores.shape[1]))
+            scores[where, some[where] - at] = -np.inf
+            block = np.concatenate((best, scores), axis=1)
+            best = np.partition(block, -WANTED, axis=1)[:, -WANTED:].copy()
+        result.extend(best.min(axis=1).tolist())
+    if not np.isfinite(result).all():
+        raise ValueError("missing or zero vectors")
+    return result
+
+
+def prepare(a):
+    """One pass over the input. Keep whole records for a sample and fingerprints of list fields for everyone."""
+    a.work.mkdir(parents=True, exist_ok=True)
+    rng = random.Random(728)
+    selected = rng.sample(range(a.count), a.sample)
+    positions = set(selected)
+    ids = np.empty(a.count, dtype="S24")
+    cards = np.empty(a.count, dtype="V16")
+    fields = ["id", "title", "year"] if a.short else FIELDS
+    refs, present, edges = {}, 0, 0
+    with open(a.work / "sample", "wb") as out:
+        for i, line in enumerate(records(a.files)):
+            doc = orjson.loads(line)
+            key = doc["id"]
+            if len(key) > ids.itemsize or not key.isalnum() or not key.isascii():
+                raise ValueError(key)
+            ids[i], cards[i] = key, card(doc, fields)
+            links = doc.get("referenced_works") or []
+            present += bool(links)
+            edges += len(links)
+            if i in positions:
+                refs[i] = list(dict.fromkeys(v.rsplit("/", 1)[-1] for v in links))
+                out.write(line.rstrip(b"\n") + b"\n")
+    if i + 1 != a.count:
+        raise ValueError(f"expected {a.count} papers, read {i + 1}")
+    order = np.argsort(ids)
+    keys = ids[order]
+    if np.any(keys[1:] == keys[:-1]):
+        raise ValueError("duplicate paper IDs")
+    np.save(a.work / "keys", keys)
+    np.save(a.work / "cards", cards[order])
+    questions = []
+    for i in selected:
+        key = ids[i].decode()
+        if present:
+            wanted = np.asarray(refs[i], dtype=keys.dtype)
+            at = np.searchsorted(keys, wanted)
+            hits = keys[np.minimum(at, len(keys) - 1)] == wanted
+            names = [k.decode() for k in wanted[hits][:WANTED]]
+        else:
+            names = [ids[j + (j >= i)].decode() for j in rng.sample(range(a.count - 1), WANTED)]
+        questions.append([key, names])
+    info = dict(count=a.count, fields=fields, with_references=present, links=edges,
+                sample=a.sample, lists=sum(bool(q[1]) for q in questions), vectors=bool(a.vectors))
+    print(info, flush=True)
+    if a.vectors:
+        # The compact input uses its row numbers as keys, even if uploaded out of order.
+        if a.short and not np.array_equal(np.sort(ids.astype("i8")), np.arange(a.count)):
+            raise ValueError("vector keys are not the row numbers")
+        row = [int(q[0]) for q in questions] if a.short else selected
+        vectors = np.memmap(a.vectors, "<f2", "r", shape=(a.count, WIDTH))
+        np.save(a.work / "rows", np.array([int(k) for k in keys]) if a.short else order)
+        limits = truth(vectors, np.array(row))
+        for q, limit in zip(questions, limits):
+            q.append(limit)
+    save(a.work / "questions.json", questions)
+    save(a.work / "input.json", dict(files=[os.path.abspath(f) for f in a.files],
+                                     vectors=os.path.abspath(a.vectors) if a.vectors else None))
+    save(a.work / "plan.json", info)
+
+
+class Papers:
+    def __init__(self, work):
+        self.plan = orjson.loads((work / "plan.json").read_bytes())
+        self.source = orjson.loads((work / "input.json").read_bytes())
+        self.questions = orjson.loads((work / "questions.json").read_bytes())
+        self.keys, self.cards = (np.load(work / f"{name}.npy", mmap_mode="r") for name in ("keys", "cards"))
+        if self.source["vectors"]:
+            self.rows = np.load(work / "rows.npy", mmap_mode="r")
+            self.vectors = np.memmap(self.source["vectors"], "<f2", "r", shape=(len(self.keys), WIDTH))
+        self.docs = {orjson.loads(line)["id"]: line for line in open(work / "sample", "rb")}
+
+    def places(self, keys):
+        wanted = np.array(keys, dtype=self.keys.dtype)
+        at = np.searchsorted(self.keys, wanted)
+        if not np.array_equal(self.keys[at], wanted):
+            raise ValueError(f"unknown keys {keys}")
+        return at
+
+    def vector(self, key):
+        return self.vectors[self.rows[self.places([key])[0]]]
+
+    def check(self, kind, q, data, es, limit):
+        key, refs, *threshold = q
+        if kind == "paper":
+            if not same(self.docs[key], data):
+                raise ValueError(f"whole record differs for {key}")
+            return 0
+        answer = orjson.loads(data)
+        if kind == "references":
+            if es:
+                items = answer["docs"]
+                if [h["_id"] for h in items] != refs or not all(h.get("found") for h in items):
+                    raise ValueError("incomplete multi-get")
+                docs = [h["_source"] for h in items]
+            else:
+                docs = answer["results"]
+                if answer["total"] != len(refs):
+                    raise ValueError("wrong fetch total")
+            if sorted(d["id"] for d in docs) != sorted(refs):
+                raise ValueError(f"wrong references for {key}")
+        else:
+            if es:
+                if answer["timed_out"] or answer["_shards"]["failed"]:
+                    raise ValueError("partial search")
+                docs = [h["_source"] for h in answer["hits"]["hits"]]
+            else:
+                if answer["processingTimeMs"] >= 1500:
+                    raise ValueError("possible search cutoff")
+                docs = answer["hits"]
+            if len(docs) != limit or len({d["id"] for d in docs}) != limit:
+                raise ValueError(f"{len(docs)} hits instead of {limit} distinct papers")
+        places = self.places([d["id"] for d in docs])
+        if any(card(doc, self.plan["fields"]) != self.cards[i].tobytes() for i, doc in zip(places, docs)):
+            raise ValueError(f"list fields differ for {key}")
+        if kind == "references":
+            return 0
+        others = [self.rows[i] for i, doc in zip(places, docs) if doc["id"] != key][:WANTED]
+        scores = units(self.vectors[others]) @ units(self.vector(key))
+        return int((scores >= threshold[0] - 1e-6).sum())
+
+
+def requests(papers, kind, q, es, tuned, limit):
+    """A page waits for its paper, then asks for both lists. The vector is already known to the client."""
+    key, refs = q[:2]
+    fields = papers.plan["fields"]
+    out = []
+    if kind in ("paper", "page"):
+        path = f"/docs/_source/{key}?realtime=false" if es else f"{INDEX}/documents/{key}"
+        out.append(("paper", path, None))
+    if kind in ("references", "page") and refs:
+        path = "/docs/_mget?realtime=false&_source_includes=" + ",".join(fields) if es else INDEX + "/documents/fetch"
+        body = {"ids": refs}
+        if not es:
+            body.update(fields=fields, limit=len(refs))
+        out.append(("references", path, orjson.dumps(body)))
+    if kind in ("similar", "page"):
+        vector = papers.vector(key).astype("f4").tolist()
+        if es:
+            path = "/docs/_search?request_cache=false"
+            knn = {"field": "v", "query_vector": vector, "k": limit}
+            if tuned:
+                knn["num_candidates"] = 10000
+            body = {"size": limit, "_source": fields, "track_total_hits": False, "knn": knn}
+        else:
+            path = INDEX + "/search"
+            body = {"vector": vector, "hybrid": {"embedder": "v", "semanticRatio": 1},
+                    "limit": limit, "attributesToRetrieve": fields}
+        out.append(("similar", path, orjson.dumps(body)))
+    return out
+
+
+def transfer(port, clients, batches, pipe, es):
+    """Drive one group of clients. Build and check JSON outside the measured interval."""
+    pool = pycurl.CurlMulti()
+    pool.setopt(pycurl.M_MAXCONNECTS, 2 * clients)
+    base = f"http://127.0.0.1:{port}"
+    active, waiting, answers = {}, iter(batches), []
+    headers = ["Content-Type: application/json", "Expect:", "Accept-Encoding: identity"]
+
+    def send(handle, request, page):
+        kind, path, body = request
+        out = io.BytesIO()
+        handle.setopt(pycurl.URL, base + path)
+        handle.setopt(pycurl.WRITEFUNCTION, out.write)
+        if body is None:
+            handle.setopt(pycurl.HTTPGET, 1)
+        else:
+            handle.setopt(pycurl.POSTFIELDS, body)
+        active[handle] = (page, kind, out)
+        pool.add_handle(handle)
+
+    def start(handles):
+        item = next(waiting, None)
+        if item:
+            q, first, *rest = item
+            send(handles[0], first, (handles, now(), q, rest, []))
+
+    def drive(warming):
+        opened = 0
+        while active:
+            pool.perform()
+            _, done, errors = pool.info_read()
+            if errors:
+                raise RuntimeError(str(errors))
+            for handle in done:
+                end = now()
+                page, kind, out = active.pop(handle)
+                opened += handle.getinfo(pycurl.NUM_CONNECTS)
+                if handle.getinfo(pycurl.RESPONSE_CODE) != 200:
+                    raise ValueError((kind, handle.getinfo(pycurl.RESPONSE_CODE), out.getvalue()[:250]))
+                pool.remove_handle(handle)
+                if warming:
+                    continue
+                handles, began, q, rest, replies = page
+                replies.append((kind, out.getvalue()))
+                if rest:
+                    for h, request in zip(handles, rest, strict=False):
+                        send(h, request, page)
+                    rest.clear()
+                elif not any(h in active for h in handles):
+                    answers.append((q, end - began, replies))
+                    start(handles)
+            if active and not done:
+                pool.select(0.1)
+        return opened
+
+    groups = [[pycurl.Curl() for _ in range(2 if len(batches[0]) > 2 else 1)] for _ in range(clients)]
+    for group in groups:
+        for handle in group:
+            handle.setopt(pycurl.HTTPHEADER, headers)
+            handle.setopt(pycurl.PROXY, "")
+            handle.setopt(pycurl.TIMEOUT, 120)
+            handle.setopt(pycurl.HTTP_VERSION, pycurl.CURL_HTTP_VERSION_1_1)
+            send(handle, ("connect", "/" if es else "/health", None), None)
+    drive(True)
+    pipe.send("ready")
+    pipe.recv()
+    cpu, began = time.process_time(), now()
+    for group in groups:
+        start(group)
+    opened = drive(False)
+    pipe.send((began, now(), time.process_time() - cpu, opened))
+    pool.close()
+    return answers
+
+
+def worker(pipe, core, port, count, papers, kind, queries, es, tuned, limit):
+    try:
+        os.sched_setaffinity(0, [core])
+        batches = [(q, *requests(papers, kind, q, es, tuned, limit)) for q in queries]
+        answers = transfer(port, count, batches, pipe, es)
+        times, sizes, found, lists = [], [], 0, 0
+        for q, seconds, replies in answers:
+            if len(replies) != (2 + bool(q[1]) if kind == "page" else 1):
+                raise ValueError("missing reply")
+            times.append(1000 * seconds)
+            sizes.append(sum(len(data) for _, data in replies))
+            for part, data in replies:
+                lists += part == "references"
+                found += papers.check(part, q, data, es, limit)
+        pipe.send((times, sizes, found, lists))
+    except BaseException as error:
+        pipe.send(error)
+        raise
+
+
+def receive(pipe):
+    value = pipe.recv()
+    if isinstance(value, BaseException):
+        raise value
+    return value
+
+
+def wave(a, side, papers, kind, clients, queries):
+    """Warm runs are closed loop. Cold runs send exactly one page per client after eviction."""
+    context = multiprocessing.get_context("fork")
+    n = min(len(a.client), clients)
+    pipes, jobs = [], []
+    try:
+        for i in range(n):
+            here, there = context.Pipe()
+            count = len(range(i, clients, n))
+            args = (there, a.client[i], side.port, count, papers, kind, queries[i::n], a.es, a.tuned, a.limit)
+            job = context.Process(target=worker, args=args)
+            job.start()
+            there.close()
+            jobs.append(job)
+            pipes.append(here)
+        for pipe in pipes:
+            if receive(pipe) != "ready":
+                raise RuntimeError("no connection")
+        left = side.evict() if a.cold else None
+        group = side.group
+        faults, cpu = group.faults(), group.cpu()
+        for pipe in pipes:
+            pipe.send(True)
+        spans = [receive(pipe) for pipe in pipes]
+        cpu, faults = group.cpu() - cpu, group.faults() - faults
+        memory = int(group.text("memory.current"))
+        checked = [receive(pipe) for pipe in pipes]
+        times, sizes, found, lists = zip(*checked)
+        starts, ends, costs, opened = zip(*spans)
+        return dict(seconds=max(ends) - min(starts), cpu=cpu, memory=memory, faults=faults, left=left,
+                    client=sum(costs), busy=max(c / (y - x) for c, x, y in zip(costs, starts, ends)), opened=sum(opened),
+                    times=sum(times, []), sizes=sum(sizes, []), found=sum(found), lists=sum(lists))
+    finally:
+        for job in jobs:
+            job.join(0.1)
+            if job.is_alive():
+                job.terminate()
+                job.join()
+
+
+def server(a):
+    folder = a.work / (a.engine + ("-hnsw" if a.es and a.tuned else ""))
+    if a.action == "load":
+        folder.mkdir()
+    elif not (folder / "data").is_dir():
+        raise ValueError(f"load {folder.name} first")
+    if folder.is_symlink() or any(p.is_symlink() or (p.is_file() and p.stat().st_nlink > 1) for p in folder.rglob("*")):
+        raise ValueError("use a private copy of the store")
+    if a.es:
+        config = folder / "config/elasticsearch.yml"
+        if config.exists() and f"path.data: {folder}/data\n" not in config.read_text():
+            raise ValueError("copy just the data, never another server's configuration")
+        side = engines.Elasticsearch("openalex", str(folder))
+    else:
+        side = (engines.Sic if a.engine == "sic" else engines.Meilisearch)("openalex", str(folder))
+        side.program = side.command[0] = os.path.abspath(os.environ.get(a.engine.upper(), side.program))
+    side.command = ["taskset", "-c", ",".join(map(str, a.server)), *side.command]
+    return side
+
+
+def load(a, side, source, info):
+    ask = side.http.ask
+    if a.es:
+        properties = {"title": {"type": "text"}, info["fields"][-1]: {"type": "integer"}}
+        if info["vectors"]:
+            properties["v"] = {"type": "dense_vector", "dims": WIDTH}
+            if a.tuned:
+                properties["v"]["index_options"] = {"type": "hnsw", "m": 32, "ef_construction": 200}
+        ask("PUT", "/docs", {"settings": {"number_of_shards": 1, "number_of_replicas": 0, "refresh_interval": "-1"},
+                             "mappings": {"dynamic": False, "properties": properties}})
+    else:
+        side.wait(ask("POST", "/indexes", {"uid": "docs", "primaryKey": "id"}))
+        settings = {"searchableAttributes": ["title", "text" if info["fields"][-1] == "year" else "abstract"]}
+        if info["vectors"]:
+            settings["embedders"] = {"v": {"source": "userProvided", "dimensions": WIDTH}}
+        side.wait(ask("PATCH", INDEX + "/settings", settings))
+
+    def send(batch):
+        if a.es:
+            reply = ask("POST", "/docs/_bulk?filter_path=errors,items.*.error", bytes(batch), "application/x-ndjson")
+            if reply["errors"]:
+                raise ValueError(str(reply)[:500])
+        else:
+            side.wait(ask("POST", INDEX + "/documents", bytes(batch), "application/x-ndjson"))
+
+    if info["vectors"]:
+        vectors = np.memmap(source["vectors"], "<f2", "r", shape=(info["count"], WIDTH))
+    batch = bytearray()
+    for i, line in enumerate(records(source["files"])):
+        doc = orjson.loads(line)
+        if info["vectors"]:
+            row = int(doc["id"]) if info["fields"][-1] == "year" else i
+            v = vectors[row].astype("f4")
+            doc.update({"v": v} if a.es else {"_vectors": {"v": v}})
+        if a.es:
+            batch.extend(orjson.dumps({"index": {"_id": doc["id"]}}) + b"\n")
+        batch.extend(orjson.dumps(doc, option=orjson.OPT_SERIALIZE_NUMPY | orjson.OPT_APPEND_NEWLINE))
+        if len(batch) >= 64 << 20:
+            send(batch)
+            batch.clear()
+    if batch:
+        send(batch)
+    if a.es:
+        side.refresh()
+        side.settle()
+    elif a.engine == "sic":
+        side.settle()
+
+
+def ready(a, side, info):
+    ask = side.http.ask
+    if a.es:
+        settings = {"index.refresh_interval": "-1"}
+        if info["vectors"]:
+            settings["index.dense_vector.hnsw_enable_early_termination"] = not a.tuned
+        ask("PUT", "/docs/_settings", settings)
+        side.refresh()
+        count = ask("GET", "/docs/_count")["count"]
+        if info["vectors"]:
+            mapping = ask("GET", "/docs/_mapping/field/v?include_defaults=true")["docs"]["mappings"]["v"]["mapping"]["v"]
+            print("vector mapping", mapping, flush=True)
+            if a.tuned and mapping["index_options"]["type"] != "hnsw":
+                raise ValueError("expected the unquantized HNSW index")
+    else:
+        stats = ask("GET", INDEX + "/stats")
+        if stats["isIndexing"] or (a.engine == "sic" and to_merge(side.http)):
+            raise ValueError("store still changing")
+        count = stats["numberOfDocuments"]
+        if info["vectors"] and stats["numberOfEmbeddedDocuments"] != count:
+            raise ValueError("not all papers have vectors")
+    if count != info["count"]:
+        raise ValueError(f"found {count} papers, expected {info['count']}")
+    print(side.version, count, "papers", flush=True)
+
+
+def warm(side):
+    """Charge the file reads to this server's memory budget. Reject unsupported cache measurements."""
+    subprocess.run([sys.executable, "-c", """
+import os, sys
+for path, _, files in os.walk(sys.argv[1]):
+    for name in files:
+        with open(os.path.join(path, name), 'rb') as f:
+            while f.read(1 << 20):
+                pass
+""", side.data], preexec_fn=side.group.enter, check=True)
+    return cached(side)
+
+
+def cached(side):
+    files = machine.files(side.data)
+    size = sum(machine.sizes(files).values())
+    have = sum(machine.cached_by_kind(side.data).values())
+    if have < 0.99 * size:
+        raise ValueError(f"only {have:,} of {size:,} bytes cached")
+    return have
+
+
+def measure(a, side, papers, kind, clients, queries):
+    size = clients if a.cold else len(queries)
+    waves = [wave(a, side, papers, kind, clients, queries[i:i + size]) for i in range(0, len(queries), size)]
+    times = sorted(t for w in waves for t in w["times"])
+    n = len(times)
+    if n != len(queries):
+        raise ValueError("lost a page")
+    total = lambda field: sum(w[field] for w in waves)
+    seconds = total("seconds")
+    row = dict(engine=a.engine, version=side.version, clients=clients, kind=kind, cold=a.cold, round=a.round,
+               tuned=a.tuned, limit=a.limit, count=len(papers.keys), asked=n, utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+               seconds=seconds, rate=n / seconds, median_ms=statistics.median(times), p95_ms=times[math.ceil(n * .95) - 1],
+               cpu_ms=1000 * total("cpu") / n, memory=max(w["memory"] for w in waves),
+               lists=total("lists"), bytes=sum(sum(w["sizes"]) for w in waves) / n, faults=total("faults"),
+               client_cpu=total("client") / seconds, busiest=max(w["busy"] for w in waves), reconnects=total("opened"),
+               left=max(w["left"] for w in waves) if a.cold else None,
+               cached=None if a.cold else cached(side), server_threads=len(a.server), client_threads=len(a.client), budget=machine.MEMORY)
+    if kind in ("similar", "page"):
+        row["found"] = total("found") / (WANTED * n)
+    print(orjson.dumps(row).decode(), flush=True)
+    return row
+
+
+def run(a, side, papers):
+    order = list(range(len(papers.questions)))
+    random.Random(100 + a.round).shuffle(order)
+    questions = [papers.questions[i] for i in order]
+    kinds = a.kinds or (KINDS if papers.plan["vectors"] else KINDS[:2])
+    if not a.cold:
+        warm(side)
+    for kind in kinds:
+        usable = [q for q in questions if kind != "references" or q[1]]
+        if len(usable) < max(a.clients) + a.prime:
+            raise ValueError(f"only {len(usable)} usable {kind} questions, increase the sample")
+        if a.prime:
+            wave(a, side, papers, kind, min(a.prime, 16), usable[:a.prime])
+        at = a.prime
+        for clients in a.clients:
+            count = (max(1, math.ceil(a.pages / clients)) * clients if a.cold else max(clients, a.pages))
+            if at + count > len(usable):
+                raise ValueError(f"need at least {at + count} {kind} questions")
+            part = usable[at:at + count]
+            at += count
+            out = a.work / ("profiles" if a.profile else "runs")
+            out.mkdir(exist_ok=True)
+            label = f"{a.engine}-{a.tuned}-{a.cold}-{a.round}-{kind}-{clients}"
+            file = out / (label + ".json")
+            if file.exists():
+                raise ValueError(f"already measured {label}")
+            if a.profile:
+                data = out / (label + ".perf")
+                proc = subprocess.Popen([os.environ.get("PERF", "perf"), "record", "-o", str(data), "-e", "cpu-clock:u",
+                                         "-F", "997", "-p", ",".join(map(str, side.group.processes()))])
+                time.sleep(.15)
+            try:
+                row = measure(a, side, papers, kind, clients, part)
+            finally:
+                if a.profile:
+                    proc.send_signal(signal.SIGINT)
+                    if proc.wait():
+                        raise ValueError("profile failed")
+            save(file, row)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = p.add_subparsers(dest="action", required=True)
+    prep = commands.add_parser("prepare")
+    prep.add_argument("work", type=Path)
+    prep.add_argument("count", type=int)
+    prep.add_argument("sample", type=int)
+    prep.add_argument("files", nargs="+")
+    prep.add_argument("--short", action="store_true", help="compact records keyed by vector row")
+    prep.add_argument("--vectors")
+    for action in ("load", "run"):
+        cmd = commands.add_parser(action)
+        cmd.add_argument("work", type=Path)
+        cmd.add_argument("engine", choices=NAMES)
+        cmd.add_argument("--tuned", action="store_true")
+        cmd.add_argument("--client-threads", type=int, default=4)
+    cmd.add_argument("round", type=int)
+    cmd.add_argument("--pages", type=int, default=1024, help="per kind and client count")
+    cmd.add_argument("--clients", type=int, nargs="+", default=CLIENTS)
+    cmd.add_argument("--kinds", choices=KINDS, nargs="+")
+    cmd.add_argument("--prime", type=int, default=256)
+    cmd.add_argument("--cold", action="store_true")
+    cmd.add_argument("--profile", action="store_true")
+    cmd.add_argument("--meili-hits", type=int, default=WANTED + 1)
+    a = p.parse_args()
+    a.work = a.work.resolve()
+    if a.action == "prepare":
+        return prepare(a)
+    if os.getenv("LOOSE"):
+        raise ValueError("these comparisons require control groups")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
+    cpus = sorted(os.sched_getaffinity(0))
+    if not 0 < a.client_threads < len(cpus):
+        raise ValueError("reserve at least one CPU for each of client and server")
+    a.server, a.client = cpus[:-a.client_threads], cpus[-a.client_threads:]
+    a.es = a.engine == "elasticsearch"
+    info = orjson.loads((a.work / "plan.json").read_bytes())
+    source = orjson.loads((a.work / "input.json").read_bytes())
+    side = server(a)
+    try:
+        side.start()
+        expected = {"elasticsearch": "9.5.5", "meilisearch": "1.60.2"}.get(a.engine)
+        if expected and side.version != expected:
+            raise ValueError(f"{side.version} instead of {expected}")
+        if a.action == "load":
+            load(a, side, source, info)
+        ready(a, side, info)
+        if a.action == "run":
+            os.sched_setaffinity(0, a.client)
+            a.limit = a.meili_hits if a.tuned and a.engine == "meilisearch" else WANTED + 1
+            run(a, side, Papers(a.work))
+    finally:
+        side.stop()
+
+
+if __name__ == "__main__":
+    main()
