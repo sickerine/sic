@@ -436,9 +436,11 @@ priv fn Window.covered(w: Window, bits: [u64]) -> Option<Window> {
     .Some(Window { start: start.to_u32(), end })
 }
 
+priv const REPLAY_LIMIT: u64 = 256
+
 priv fn Postings.chosen(p: Postings, s: Snapshot, w: Window, bits: [u64], counted: FieldSize, stop: () -> bool, emit: (u32, u32, u16, u16, u32) -> ()) -> bool {
     let .Some(range) = w.covered(bits) else { return true }
-    let expand = !p.summaries.is_empty() && !p.replay(s, w.start, range.end, bits, 256, emit)
+    let expand = !p.summaries.is_empty() && !p.replay(s, w.start, range.end, bits, REPLAY_LIMIT, emit)
     let steps = Steps {}
     p.scan_until(s, range.start, range.end, expand, w.start.to_u64(), bits, stop, if counted is .Words { .Counts } else { .Ends }) { c, segment =>
         steps.read(c, segment, counted) { field, at, count => emit(c.doc.to_u32(), c.tag, field, at, count) }
@@ -453,14 +455,25 @@ priv const RECORD_ROWS: u64 = 10240
 // opening thousands of lists, unless that's done already and they're short. The literal and unsummarized pieces still use their lists.
 priv fn Postings.replay(p: Postings, s: Snapshot, start: u32, end: u64, bits: [u64], most: u64,
     emit: (u32, u32, u16, u16, u32) -> ()) -> bool {
+    let docs: Vec<u32> = []
+    let .Some(budget) = p.replay_rows(s, start, end, bits, most, mut docs) else { return false }
+    if docs.is_empty() { return true }
+    let read = try s.replay(docs, p.prefix, true, budget) { id, tag, field, at, count =>
+        if tag != 0 { emit(id, tag, field, at, count) }
+    }
+    read is .Ok(true)
+}
+
+// Append the records of this window, returning its byte budget. None means to open the lists.
+priv fn Postings.replay_rows(p: Postings, s: Snapshot, start: u32, end: u64, bits: [u64], most: u64, mut docs: Vec<u32>) -> Option<u64> {
     let ready = Shared.with_mutex(s.opened) { mut all => all.laid.any({ open => Shared.with(open, { o => o.prefix == p.prefix }) }) }
-    if ready && !p.long(s) { return false }
+    if ready && !p.long(s) { return .None }
     let n = (end - start.to_u64() + 63) >> 6
     let windows = (n + 1023) >> 10
     let selected = 0u64
     for i in 0..n {
         selected += bits[i].popcount()
-        if selected > most * windows { return false }
+        if selected > most * windows { return .None }
     }
     let mask = Vec.filled<u64>(n, 0)
     for a in p.summaries { a.bitmap(s.segment(a.piece), start, end, 0, mut mask) }
@@ -468,15 +481,52 @@ priv fn Postings.replay(p: Postings, s: Snapshot, start: u32, end: u64, bits: [u
     for i in 0..n {
         mask[i] &= bits[i]
         hits += mask[i].popcount()
-        if hits > MOST_RECORDS * windows { return false }
+        if hits > MOST_RECORDS * windows { return .None }
     }
-    if hits == 0 { return true }
+    if hits == 0 { return .Some(0) }
     // More than a few only pay if they cost less than what these windows have of the lists.
-    if hits > 16 * windows && (!p.long(s) || hits * RECORD_ROWS * s.windows() > s.beginning(p.prefix).1 * windows) { return false }
+    if hits > 16 * windows && (!p.long(s) || hits * RECORD_ROWS * s.windows() > s.beginning(p.prefix).1 * windows) { return .None }
     // Reading one record costs about as much as going through this many rows of open lists, and opening the lists about three times that again.
-    if p.long(s) && hits * 65536 > p.df() * if ready { 1u64 } else { 4u64 } { return false }
+    if p.long(s) && hits * 65536 > p.df() * if ready { 1u64 } else { 4u64 } { return .None }
+    for i in 0..mask.len() {
+        let bits = mask[i]
+        while bits != 0 {
+            docs.push(start + ((i << 6) + bits.trailing_zeros()).to_u32())
+            bits &= bits - 1
+        }
+    }
     // The lists have to be gone through again for each window, so a few long records are worth more bytes the longer the lists are.
-    (try s.extensions(start, mask, p.prefix, std.num.max(65536, p.df() / 8) * windows, emit)) is .Ok(true)
+    .Some(std.num.max(65536, p.df() / 8) * windows)
+}
+
+/// Ask together for records that filtered will read one window at a time. The numbers are in order.
+/// For a trailing prefix, keep only the documents which still need it.
+pub fn Postings.expect_replay(p: Postings, s: Snapshot, selected: [u32], until: u64, keep: (u32) -> bool) {
+    if p.summaries.is_empty() || selected.len < 2 || !s.missed() || !s.uncapped(p.prefix) { return }
+    // One page of document numbers at most, even if the search expires during the first window.
+    let ids = selected[..std.num.min(selected.len, 1024)]
+    if ids[0] >> 16 == ids[ids.len - 1] >> 16 { return }
+    let docs: Vec<u32> = []
+    let at = 0u64
+    while at < ids.len {
+        if std.perf.now_ns() >= until { return }
+        let w = Window.new(ids[at].to_u64() >> 16)
+        let first = at
+        while at < ids.len && ids[at].to_u64() < w.end { at += 1 }
+        // A partial window could pass a limit that the complete one fails.
+        if at < selected.len && selected[at].to_u64() < w.end { break }
+        let start = ids[first] & ~63u32
+        let end = ids[at - 1].to_u64() + 1
+        let bits = Vec.filled<u64>((end - start.to_u64() + 63) >> 6, 0)
+        for id in ids[first..at] {
+            if !keep(id) { continue }
+            let bit = (id - start).to_u64()
+            bits[bit >> 6] |= 1u64 << (bit & 63)
+        }
+        let _ = p.replay_rows(s, start, end, bits, REPLAY_LIMIT, mut docs)
+    }
+    // A miss is already known. Sampling records here would wait for the very pages we intend to ask for.
+    if docs.len() > 1 { s.leave_word([], docs, false, .Records, until) }
 }
 
 // These probes visit one spelling at a time, avoiding a merge of large unions.

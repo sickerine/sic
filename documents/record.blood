@@ -9,20 +9,32 @@ priv fn append(b: [u8], code: u64, limit: u64, mut out: std.bytes.Bytes) fails {
     out.push_bytes(b[at + 4..at + 4 + n])
 }
 
+// What stays the same while reading a string, whether it is kept or passed over.
+priv struct WordTable { start: u64, slots: u64, pairs: u64, kept: u64 }
+
+@inline(always)
+priv fn word_table(b: [u8]) -> WordTable {
+    let at = directory(WORD)
+    WordTable { start: word32(b, at), slots: buckets(word32(b, at + 4)), pairs: word32(b, at + 36), kept: remembered(b) }
+}
+
 @inline(always)
 @overflow(wrap)
-priv fn Reader.word(mut r: Reader, b: [u8], data: [u8], prev: u64) -> u64 fails { Error } {
+priv fn Reader.word(mut r: Reader, b: [u8], data: [u8], prev: u64, table: WordTable) -> u64 fails { Error } {
     if prev != 0 {
         let hit = r.pair(b, data, prev)?
         if hit != 0 { return hit }
     }
-    let word = r.take(b, data, WORD)?
+    let at = table.start
+    let entry = interval(b, mut at, r.x & 65535, table.slots)
+    r.advance(data, after_symbol(r.x, entry))?
+    let word = entry >> 32
     let bank = bank_of(word)
     if bank != BANKS {
         word = r.take(b, data, RARE + bank)?
         if word < TEXT { fail Error.Record }
     }
-    r.known.read(b, word)?
+    r.known.read(table.kept, word)?
 }
 
 // What runs for each word or byte leaves out `Bytes.set` and `Bytes.truncate`: the library doesn't mark them `@inline`, so
@@ -30,15 +42,15 @@ priv fn Reader.word(mut r: Reader, b: [u8], data: [u8], prev: u64) -> u64 fails 
 @overflow(wrap)
 priv fn Reader.words(mut r: Reader, b: [u8], data: [u8], limit: u64, mut out: std.bytes.Bytes) fails { Error } {
     let space = false
-    let table = word32(b, directory(WORD) + 36)
+    let table = word_table(b)
     let prev: u64 = 0
     while true {
-        let word = r.word(b, data, prev)?
-        prev = context(b, table, word)
+        let word = r.word(b, data, prev, table)?
+        prev = context(b, table.pairs, word)
         if word == 1 { return }
         if word >= BACK && word < TEXT {
             let (from, n) = r.recent.repeat(word)?
-            let first = out.byte(from)
+            let first = out.view_of()[from]
             if space && letter(first) { punctuation(mut out, ' ', limit)? }
             let start = out.len()
             if n > limit - start { fail Error.Record }
@@ -132,11 +144,11 @@ priv fn punctuation(mut out: std.bytes.Bytes, c: u8, limit: u64) fails { Error }
 
 priv fn Reader.skip_words(mut r: Reader, b: [u8], data: [u8], limit: u64, mut out: std.bytes.Bytes) fails { Error } {
     let n: u64 = 0
-    let table = word32(b, directory(WORD) + 36)
+    let table = word_table(b)
     let prev: u64 = 0
     while true {
-        let word = r.word(b, data, prev)?
-        prev = context(b, table, word)
+        let word = r.word(b, data, prev, table)?
+        prev = context(b, table.pairs, word)
         if word == 1 { return }
         if word >= BACK && word < TEXT {
             let (_, size) = r.recent.repeat(word)?
@@ -307,7 +319,12 @@ fn Reader.whole(mut r: Reader, b: [u8], data: [u8], limit: u64, first: u64, dept
 @inline(always)
 priv fn Seen.keep(mut h: Seen, b: [u8], path: u64, start: u64, out: std.bytes.Bytes) {
     let flags = word16(b, directory(path) + 18)
-    if flags >= TRACK && (flags & WHOLE != 0 || (out.byte(start) != '{' && out.byte(start) != '[')) { h.add(path, start, out.len()) }
+    if flags < TRACK { return }
+    if flags & WHOLE == 0 {
+        let first = out.view_of()[start]
+        if first == '{' || first == '[' { return }
+    }
+    h.add(path, start, out.len())
 }
 
 // Appends a value that isn't made of others.
@@ -431,6 +448,7 @@ priv fn descend(b: [u8], mut need: Vec<u8>, mut work: Vec<u64>) {
 // Adds all that the paths in `work` need, which are needed themselves: what's inside them and every source of a copy. Each time this
 // goes through all paths of the model.
 priv fn sources(b: [u8], mut need: Vec<u8>, mut work: Vec<u64>) {
+    let seen = work.len()
     descend(b, mut need, mut work)
     let i: u64 = 0
     while i < work.len() {
@@ -443,7 +461,7 @@ priv fn sources(b: [u8], mut need: Vec<u8>, mut work: Vec<u64>) {
             if source != 0 && need[source] == 0 { need[source] = 1; work.push(source) }
         }
         // Copying an object takes everything inside it.
-        if i == work.len() { descend(b, mut need, mut work) }
+        if i == work.len() && i != seen { seen = i; descend(b, mut need, mut work) }
     }
 }
 
@@ -501,12 +519,17 @@ fn select_field(b: [u8], data: [u8], limit: u64, name: str, mut out: std.bytes.B
 @derive(Copy, Eq)
 priv enum Wanted { Unknown, Yes, No }
 
+// The offsets belong to a shape, the paths they need to the model.
+priv struct SelectedShape { code: u64, offsets: Vec<u64> = [] }
+
+// Keep as many shapes as a page is likely to use.
+priv const KEPT_SHAPES: u64 = 64
+
 /// A page's requested top-level fields. Reuse across records and models.
 pub struct Selection {
     priv names: Map<str, bool> = Map.new()
     priv hash: u64 = 0
-    priv shape: u64 = 0
-    priv offsets: Vec<u64> = []
+    priv shapes: Vec<SelectedShape> = []
     priv paths: Vec<Wanted> = []
     priv need: Vec<u8> = []
     // The paths that the last record added to those.
@@ -529,16 +552,23 @@ priv fn Selection.wants(pick: Selection, key: [u8]) -> bool fails { Error } {
 
 // Finds the wanted members of a shape, which holds for as long as its symbol stays the same. A path has one name, so whether
 // that's wanted, and what its values depend on, is found out once for a model.
-priv fn Selection.resolve(mut pick: Selection, b: [u8], hash: u64, code: u64, shape: [u8]) fails { Error } {
-    if pick.hash != hash {
-        pick.shape = 0
+priv fn Selection.resolve(mut pick: Selection, b: [u8], hash: u64, code: u64, shape: [u8]) -> u64 fails { Error } {
+    if pick.hash != hash || pick.shapes.is_empty() {
+        pick.shapes.clear()
+        pick.shapes.push(SelectedShape { code: LISTED })
         pick.need = Vec.filled<u8>(word32(b, 0), 0)
         pick.paths = Vec.filled<Wanted>(word32(b, 0), .Unknown)
     }
-    if pick.shape == code && code != LISTED { return }
+    // Listed names change from record to record. Use the first slot for them, with fresh offsets each time.
+    let i: u64 = 0
+    if code == LISTED { pick.shapes[0].offsets.clear() } else {
+        if pick.shapes.find_index({ s => s.code == code }) is .Some(found) { return found }
+        if pick.shapes.len() == KEPT_SHAPES { pick.shapes.truncate(1) }
+        i = pick.shapes.len()
+        pick.shapes.push(SelectedShape { code })
+    }
     // If this record is damaged, all is found out again for the next one.
     pick.hash = 0
-    pick.offsets.clear()
     pick.work.clear()
     let at: u64 = 1
     while at < shape.len() {
@@ -554,26 +584,26 @@ priv fn Selection.resolve(mut pick: Selection, b: [u8], hash: u64, code: u64, sh
             }
         }
         if wanted == .Yes {
-            pick.offsets.push(at)
-            if pick.offsets.len() == pick.names.len() { break }
+            pick.shapes[i].offsets.push(at)
+            if pick.shapes[i].offsets.len() == pick.names.len() { break }
         }
         at += 4 + n
     }
     if !pick.work.is_empty() { sources(b, mut pick.need, mut pick.work) }
     pick.hash = hash
-    pick.shape = code
+    i
 }
 
 fn Selection.read(mut pick: Selection, b: [u8], hash: u64, data: [u8], limit: u64, mut out: std.bytes.Bytes) fails { Error } {
     let r = reader(data, limit)?
     let root = r.root(b, data, limit)?
     let shape = root.shape(b)
-    pick.resolve(b, hash, root.code, shape)?
-    if pick.offsets.is_empty() { return }
+    let i = pick.resolve(b, hash, root.code, shape)?
+    if pick.shapes[i].offsets.is_empty() { return }
     pick.seen.clear(pick.need.len())
     pick.scratch.clear()
     let at: u64 = 1
-    for pos in pick.offsets {
+    for pos in pick.shapes[i].offsets {
         while at < pos {
             r.skip(b, data, limit, word16(shape, at), 1, pick.need, mut pick.seen, mut pick.scratch)?
             at += 4 + word16(shape, at + 2)

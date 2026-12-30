@@ -1,0 +1,143 @@
+namespace sic.server
+
+// Give every change its own task so that the order of settings and writes
+// is part of the case, even with a stopped clock.
+priv fn change_index(e: sic.tasks.Engine, settings: str, docs: Vec<str> = [])
+    needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log }
+    fails { sic.tasks.Error, std.json.Bad }
+{
+    if !settings.is_empty() {
+        let _ = e.enqueue(.Configure { index: "a", settings: std.json.Value.parse(settings)?, reset: false, new_index: true }, .None)?
+        while e.step()? {}
+    }
+    if !docs.is_empty() {
+        let _ = e.enqueue(.Add { index: "a", file: e.new_file(), count: docs.len(), primary: .Some("id"), partial: false, create: true, new_index: true }, .None, std.bytes.of_str(std.text.join(docs, "\n")))?
+        while e.step()? {}
+    }
+}
+
+test "a reused row cannot inherit a null while filtering was off" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        let app = App.new(Options {})?
+        defer App.close(move app)
+        let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+        defer sic.tasks.Engine.close(move e)
+        change_index(e, r#"{"filterableAttributes":["genre"],"sortableAttributes":["genre"]}"#, [r#"{"id":1,"genre":null}"#])?
+        let ask = r#"{"filter":"genre IS NULL"}"#
+        let route = "/indexes/a/documents/fetch"
+        assert member(answer_to(app, e, route, ask), "total").as_u64() == .Some(1)
+        change_index(e, r#"{"filterableAttributes":[]}"#)?
+        let _ = e.enqueue(.Delete { index: "a", keys: ["1"] }, .None)?
+        while e.step()? {}
+        change_index(e, r#"{"filterableAttributes":["genre"]}"#, [r#"{"id":2}"#])?
+        assert member(answer_to(app, e, route, "{}"), "results").encode() == r#"[{"id":2}]"#
+        let answer = answer_to(app, e, route, ask)
+        assert member(answer, "total").as_u64() == .Some(0)
+        assert member(answer, "results").encode() == "[]"
+    }
+}
+
+test "sorted fetch lists empty missing and mixed values exactly once across pages" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        let app = App.new(Options {})?
+        defer App.close(move app)
+        let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+        defer sic.tasks.Engine.close(move e)
+        change_index(e, r#"{"sortableAttributes":["v"]}"#, [
+            r#"{"id":0,"v":[1,"x"]}"#, r#"{"id":1,"v":null}"#, r#"{"id":2,"v":[]}"#, r#"{"id":3,"v":{}}"#,
+            r#"{"id":4,"v":""}"#, r#"{"id":5,"v":[""]}"#, r#"{"id":6}"#, r#"{"id":7,"v":2}"#
+        ])?
+        for direction in ["asc", "desc"] {
+            let seen: Vec<u64> = []
+            for offset in [0u64, 3, 6] {
+                let request = "{\"sort\":[\"v:$direction\"],\"offset\":$offset,\"limit\":3}"
+                let answer = answer_to(app, e, "/indexes/a/documents/fetch", request)
+                assert member(answer, "total").as_u64() == .Some(8)
+                let rows = member(answer, "results")
+                assert rows.len() == std.num.min(3, 8 - offset)
+                for i in 0..rows.len() { seen.push(member(rows.at(i)?, "id").as_u64() ?? 99) }
+            }
+            seen.sort_unstable()
+            assert seen == [0u64, 1, 2, 3, 4, 5, 6, 7]
+        }
+    }
+}
+
+test "facets enabled after sorting see existing words and empty containers" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        let app = App.new(Options {})?
+        defer App.close(move app)
+        let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+        defer sic.tasks.Engine.close(move e)
+        change_index(e, r#"{"sortableAttributes":["v"]}"#, [r#"{"id":1,"v":"red"}"#, r#"{"id":2,"v":[]}"#, r#"{"id":3,"v":{}}"#, r#"{"id":4}"#])?
+        change_index(e, r#"{"filterableAttributes":[{"attributePatterns":["v"],"features":{"facetSearch":false,"filter":{"equality":true}}}]}"#)?
+        let empty = answer_to(app, e, "/indexes/a/documents/fetch", r#"{"filter":"v IS EMPTY","fields":["id"]}"#)
+        assert member(empty, "results").encode() == r#"[{"id":2},{"id":3}]"#
+        change_index(e, r#"{"filterableAttributes":["v"]}"#)?
+        let answer = answer_to(app, e, "/indexes/a/facet-search", r#"{"facetName":"v","facetQuery":"re"}"#)
+        let values = member(answer, "facetHits")
+        assert values.len() == 1
+        assert member(values.at(0)?, "value").as_str() == .Some("red")
+        assert member(values.at(0)?, "count").as_u64() == .Some(1)
+    }
+}
+
+test "distance pages do not restart at a thousand and zero radius includes the centre" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        let app = App.new(Options {})?
+        defer App.close(move app)
+        let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+        defer sic.tasks.Engine.close(move e)
+        let docs: Vec<str> = ["{\"id\":$i,\"_geo\":{\"lat\":0.${1000 + i},\"lng\":0}}" for i in 0..1002]
+        change_index(e, r#"{"filterableAttributes":["_geo"],"sortableAttributes":["_geo"]}"#, docs)?
+        let to = "/indexes/a/documents/fetch"
+        let last = answer_to(app, e, to, r#"{"fields":["id"],"sort":["_geoPoint(0,0):asc"],"offset":999,"limit":3}"#)
+        assert member(last, "total").as_u64() == .Some(1002)
+        assert member(last, "results").encode() == r#"[{"id":999},{"id":1000},{"id":1001}]"#
+        let first = answer_to(app, e, to, r#"{"fields":["id"],"filter":"_geoRadius(0.1,0,0)"}"#)
+        assert member(first, "results").encode() == r#"[{"id":0}]"#
+    }
+}
+
+test "a zero facet limit follows the change of scan after three thousand matches" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        let app = App.new(Options {})?
+        defer App.close(move app)
+        let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+        defer sic.tasks.Engine.close(move e)
+        let docs: Vec<str> = ["{\"id\":$i,\"v\":${i % 3}}" for i in 0..3001]
+        change_index(e, r#"{"filterableAttributes":["id","v"],"faceting":{"maxValuesPerFacet":0}}"#, docs)?
+        let few = answer_to(app, e, "/indexes/a/search", r#"{"filter":"id < 3000","facets":["v"],"limit":0}"#)
+        assert member(member(few, "facetDistribution"), "v").encode() == "{}"
+        let range = member(member(few, "facetStats"), "v")
+        assert member(range, "min").encode() == "0.0" && member(range, "max").encode() == "2.0"
+        // The tree walk compares the count with zero after inserting each value.
+        let answer = answer_to(app, e, "/indexes/a/search", r#"{"facets":["v"],"limit":0}"#)
+        assert member(member(answer, "facetDistribution"), "v").encode() == r#"{"0":1001,"1":1000,"2":1000}"#
+        let stats = member(member(answer, "facetStats"), "v")
+        assert member(stats, "min").encode() == "0.0" && member(stats, "max").encode() == "2.0"
+    }
+}
+
+test "an empty key in a deletion does not protect other keys and old task dates stay in the past" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        let app = App.new(Options {})?
+        defer App.close(move app)
+        let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+        defer sic.tasks.Engine.close(move e)
+        // A zero timestamp is treated as absent by both date filters.
+        std.sys.Clock.sleep(std.time.seconds(1))
+        change_index(e, "", [r#"{"id":1}"#, r#"{"id":2}"#])?
+        let task = answer_to(app, e, "/indexes/a/documents/delete-batch", r#"["",1]"#)
+        assert member(task, "taskUid").as_u64().is_some()
+        while e.step()? {}
+        let answer = answer_to(app, e, "/indexes/a/documents/fetch", "{}")
+        assert member(answer, "results").encode() == r#"[{"id":2}]"#
+        let all = answer_to(app, e, "/tasks", "", "", .Get)
+        assert member(all, "total").as_u64() == .Some(2)
+        let recent = answer_to(app, e, "/tasks", "", "", .Get, "afterEnqueuedAt=1960-01-01")
+        assert member(recent, "total").as_u64() == .Some(2)
+        let old = answer_to(app, e, "/tasks", "", "", .Get, "beforeEnqueuedAt=1960-01-01")
+        assert member(old, "total").as_u64() == .Some(0)
+    }
+}

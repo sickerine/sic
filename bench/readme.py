@@ -175,7 +175,7 @@ def fetch():
     other, rounded = (sum(k[x] for k in kinds.values()) for x in ("other_replies", "other_digits"))
     return "\n\n".join([
         f"Returning stored documents over HTTP, on one local connection and one request at a time: {records:,} papers with {all['input_bytes'] / records:,.0f} bytes of JSON each on average. sic {all['sic']} and "
-        f"Meilisearch 1.60.1, {all['date']}, on 4 cores with 8 GB of memory, files in memory. Medians of {all['rounds']} rounds in turns. " +
+        f"Meilisearch {all.get('meilisearch', '1.60.1')}, {all['date']}, on 4 cores with 8 GB of memory, files in memory. Medians of {all['rounds']} rounds in turns. " +
         (f"{other} of {sum(k['asked'] for k in kinds.values())} replies differ." if other else "Both give the same documents" +
          (", but Meilisearch changes the last digit of some long numbers." if rounded else ".")),
         pairs("milliseconds", "Meilisearch", [(text, kinds[k]["meilisearch"], kinds[k]["sic"]) for k, text in rows.items()])])
@@ -218,7 +218,7 @@ def elasticsearch():
     compared, numbers = against(all["searches"])
     warm, cold, loads = ({"versions": all["versions"].get(k, {})} for k in ("searches", "nothing in memory", "loads"))
     return "\n\n".join([
-        f"{versions(warm, 'sic', 'elasticsearch')}. With nothing in memory: {versions(cold, 'sic', 'elasticsearch')}.",
+        f"{versions(warm, 'sic', 'elasticsearch')}." + (f" With nothing in memory: {versions(cold, 'sic', 'elasticsearch')}." if cold != warm else ""),
         compared,
         *([all["note"]] if "note" in all else []),
         table(["sic loads", "", "Elasticsearch", "sic"],

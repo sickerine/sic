@@ -18,14 +18,27 @@ fn Wish.guide(w: Wish) -> Guide fails { sic.tasks.Error } {
     if w.ratio == 1.0 || blank { .Meaning } else { .Both }
 }
 
-/// Searching by a picture has to be switched on, whether or not the embedder could do it.
-fn Wish.check_media(w: Wish, on: sic.tasks.Features) fails { sic.tasks.Error } {
+/// Checked after opening the index and choosing the kind of search.
+fn Wish.check_search(w: Wish, on: sic.tasks.Features, o: Options) fails { sic.tasks.Error } {
     if w.media is .Some(_) { need_feature(on.multimodal, "multimodal", "passing `media` in a search query", "orgs/meilisearch/discussions/846")? }
+    if w.format is .Some(f) { check_style(f.style, o)? } else { check_style(sic.format.Style {}, o)? }
+}
+
+priv fn check_style(s: sic.format.Style, o: Options) fails { sic.tasks.Error } {
+    check_size("cropMarker", "invalid_search_crop_marker", s.marker.len(), o.crop_marker)?
+    check_size("highlightPreTag", "invalid_search_highlight_pre_tag", s.before.len(), o.highlight_tag)?
+    check_size("highlightPostTag", "invalid_search_highlight_post_tag", s.after.len(), o.highlight_tag)?
+}
+
+priv fn check_size(name: str, code: str, size: u64, limit: u64) fails { sic.tasks.Error } {
+    if size > limit { fail sic.tasks.Error.new(code, "`$name` is longer than the allowed maximum length. Expected up to $limit bytes, got $size") }
 }
 
 /// What a search found, what rules did to each of its hits if they did anything, and the vector it went by.
 struct Finding {
     answer: sic.rank.Answer
+    /// Legacy search counts which half supplied the hit even when no rule scores it.
+    legacy_semantic: Option<u64> = .None
     acts: Vec<Option<Act>> = []
     vector: Option<Vec<f32>> = .None
     /// How far the search got with its words, if anything is to be marked, or what it takes to find out.
@@ -47,6 +60,8 @@ struct Bounds {
     take: u64
     /// Whether the hits come in pages, for which all of them are counted.
     paged: bool
+    /// Only local legacy searches pass an offset into ranking. Each half of a hybrid starts at zero.
+    legacy_offset: Option<u64> = .None
 }
 
 /// The same for the first hits among some documents.
@@ -244,11 +259,19 @@ fn Subject.by_meaning(s: Subject, w: Wish, config: std.json.Value, vector: [f32]
     let total = s.how_many(among)
     let (before, close, after) = s.rules_around(w)
     let page = b.skip + b.take
-    // Pages with numbers count all that reach the threshold. Meilisearch goes through every document for that, unless the page ends
-    // with the last one that it may tell. How many there are is told no further than that, so it only shows in the values that are counted.
-    // Without any rule nothing after the page is gone through.
-    let through = b.paged && b.threshold is .Some(_) && (close || !before.is_empty() || !after.is_empty())
-    let need = if !through { page } else if all && page < s.tuned.rank.maximum { std.u64.MAX } else { s.tuned.rank.maximum }
+    // For a numbered page with a threshold, ranking continues until the returned hits fill
+    // the index limit. Only legacy search skips hits here. Otherwise the entire prefix counts.
+    // The difference shows in facets even when the total is capped.
+    let ranked = close || !before.is_empty() || !after.is_empty()
+    let through = b.paged && b.threshold is .Some(_) && ranked
+    // In legacy search an offset past the filtered documents ends ranking before it starts.
+    // A ranked page of length zero visits no bucket either, unless it must check every score.
+    if b.legacy_offset is .Some(from) && (from > total || from == page && ranked && !through) {
+        if all { some.add_all(s.numbers(these), Set.new<u32>()) }
+        return sic.rank.Answer { total }
+    }
+    let length = page - (b.legacy_offset ?? 0)
+    let need = if !through { page } else if all && length < s.tuned.rank.maximum { std.u64.MAX } else { s.tuned.rank.maximum }
     // If nothing else counts, only the closest have to be put in order.
     let plain = before.is_empty() && after.is_empty() && b.distinct is .None
     let near: Vec<sic.vector.Hit> = []
@@ -307,7 +330,7 @@ fn Subject.by_meaning(s: Subject, w: Wish, config: std.json.Value, vector: [f32]
         let d = rows[i]
         let full = passed.len() >= need
         // Documents that tie with the last one on the page are looked at together with it. Without any rule none do.
-        let tied = b.distinct is .Some(_) && i > 0 && (close || !before.is_empty() || !after.is_empty()) && equal.lookup(rows[i - 1]) == equal.lookup(d)
+        let tied = b.distinct is .Some(_) && i > 0 && ranked && equal.lookup(rows[i - 1]) == equal.lookup(d)
         if full && !tied { break }
         let score = if close { scores.lookup(d) ?? 0.0 } else { 1.0 }
         if b.threshold is .Some(least) {
@@ -384,7 +407,7 @@ fn Subject.by_both(s: Subject, app: App, w: Wish, config: std.json.Value, q: sic
     let first = if moves is .Some(m) { s.steered(app, w, .Words, config, q, [], whole, m, mut mine)? } else { Finding { answer: s.half(app, w, .Words, config, q, [], whole, all || narrowed, mut mine)? } }
     let words: view sic.rank.Answer = first.answer
     // How far the words got tells what's marked in the hits of both.
-    let debt: Option<sic.rank.Debt> = if w.format is .Some(_) { .Some(sic.rank.Debt.of(s.tuned.rank, whole.from_start(q), words)) } else { .None }
+    let debt: Option<sic.rank.Debt> = if w.formatted() { .Some(sic.rank.Debt.of(s.tuned.rank, whole.from_start(q), words)) } else { .None }
     let scores: Vec<sic.vector.Hit> = [sic.vector.Hit { doc: h.doc, score: h.score } for h in words.hits]
     let vector: Option<Vec<f32>> = .None
     if !sic.vector.enough(scores, w.ratio, count) {
@@ -420,13 +443,17 @@ fn Subject.by_both(s: Subject, app: App, w: Wish, config: std.json.Value, q: sic
     let seen: Set<str> = Set.new<str>()
     for p in pins { met.insert(p.hit.doc) }
     let (i, j) = (0u64, 0u64)
-    while hits.len() < count && (i < left.len() || j < right.len()) {
+    // Taking zero hits consumes none of the merged stream, even at an offset.
+    let semantic = 0u64
+    let end = if b.legacy_offset == .Some(count) { 0u64 } else { count }
+    while hits.len() < end && (i < left.len() || j < right.len()) {
         let close = j == right.len() || i < left.len() && compare_mixed(left[i].marks, right[j].marks) != .Less
         let r = if close { left[i].clone() } else { right[j].clone() }
         if close { i += 1 } else { j += 1 }
         if met.contains(r.hit.doc) { continue }
         if b.distinct is .Some(field) { if !is_new(sic.filter.distinct_keys(snapshot, field, r.hit.doc), mut seen) { continue } }
         met.insert(r.hit.doc)
+        if close && b.legacy_offset is .Some(from) && hits.len() >= from { semantic += 1 }
         hits.push(r)
     }
     if pins.len() > 0 { hits = with_pins(hits, pins, count) }
@@ -434,14 +461,20 @@ fn Subject.by_both(s: Subject, app: App, w: Wish, config: std.json.Value, q: sic
     let total = s.how_many(among)
     if narrowed {
         if b.distinct is .Some(field) {
-            // Of documents with the same value only those up to the end of the page count.
+            // Meilisearch removes the selected groups, then puts back only what the merge
+            // returns. In legacy search the merge itself has already skipped earlier hits.
             for d in mine.numbers() { if met.contains(d) || has_any(sic.filter.distinct_keys(snapshot, field, d), seen) { mine.remove(d) } }
-            for r in hits { mine.add(sic.index.Window.new((r.hit.doc >> 16).to_u64()), [r.hit.doc]) }
+            let start = std.num.min(b.legacy_offset ?? 0, hits.len())
+            for r in hits[start..] { mine.add(sic.index.Window.new((r.hit.doc >> 16).to_u64()), [r.hit.doc]) }
         }
         total = mine.len()
         some.add_chosen(mine)
     } else if all { some.add_all(s.numbers(among ?? Chosen { filter: .Some(sic.filter.Finder.all(snapshot)) }), Set.new<u32>()) }
-    Finding { answer: sic.rank.Answer { hits: [r.hit.clone() for r in page], total, degraded: first.answer.degraded || near.answer.degraded }, acts: [r.act.clone() for r in page], vector: .Some(v), debt, among: b.finder.clone() }
+    Finding {
+        answer: sic.rank.Answer { hits: [r.hit.clone() for r in page], total, degraded: first.answer.degraded || near.answer.degraded }
+        legacy_semantic: if b.legacy_offset.is_some() { .Some(semantic) } else { .None }
+        acts: [r.act.clone() for r in page], vector: .Some(v), debt, among: b.finder.clone()
+    }
 }
 
 /// Takes out the hits, with where they're from, and with what they're compared by if they are.

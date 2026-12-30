@@ -1,0 +1,150 @@
+namespace sic.bm25
+
+// One order for the page, the total and the documents to facet. Ranking the first few documents of each
+// segment separately would lose later representatives when values occur in several segments.
+struct Distinct {
+    field: view str
+    k: u64
+    kept: Option<view sic.filter.Numberings>
+    path: view str
+    limit: u64
+}
+
+/// Finds at most k hits and every distinct representative, including those without a value. None if a temporary
+/// run could not be made. In that case the caller can still use successive pages without temporary storage.
+pub fn Cache.distinct(c: Cache, s: sic.index.Snapshot, clause: Clause, finder: Option<sic.filter.Finder>, field: str,
+    k: u64, kept: Option<view sic.filter.Numberings>, path: str, searches: std.sync.Atomic<u64>, limit: u64)
+    -> Option<(Found, sic.filter.Finder)> needs { std.sys.Fs, std.tasks.Tasks } {
+    let unique = sic.filter.own_values(s, field) || s.field(field).is_none()
+    let cold = s.prefetch_first_rows() { => clause.words() }
+    let held = c.pin(s)
+    defer Slots.close(move held)
+    let q = Prepared.new(s, clause, .Some(held))
+    q.first = cold
+    if unique {
+        // The ordinary top k and its membership bits can come from the very same scan.
+        let out = Prepared.run(move q, s, finder, cold, k, true, searches)
+        return .Some((out.found, sic.filter.Finder.marked(std.mem.replace(mut out.marked, []))))
+    }
+    let d = Distinct { field, k, kept, path, limit }
+    let out = Prepared.run(move q, s, finder, cold, 65537, false, searches, .Some(d))
+    if !out.complete { return .None }
+    .Some((out.found, sic.filter.Finder.among(s, out.marked)))
+}
+
+/// For a small dictionary with one value per document we can keep just the best of each value. With several values
+/// the best of B may lose to an earlier A,B which itself loses to A. In that case only a global walk is safe.
+struct Representatives {
+    seen: sic.filter.Seen
+    numbers: sic.filter.ValueNumbers
+    winners: Vec<u64> = []
+    keys: Vec<u64> = []
+    best: Best
+    out: Outcome = Outcome {}
+}
+
+fn Representatives.new(s: sic.index.Snapshot, d: Distinct) -> Representatives {
+    let seen = sic.filter.Seen.new(s, d.field)
+    let small = seen.largest(s) <= 65536 / std.num.max(1, s.segments())
+    let numbers = if small { seen.numbers(s) } else { sic.filter.ValueNumbers.none() }
+    Representatives { seen, numbers, best: Best { k: d.k } }
+}
+
+// Flip only the magnitude bits to put larger scores first. BM25 scores are nonnegative, so the sign bit
+// stays clear even for zero on the last document. That leaves u64.MAX for an empty winner slot.
+const SCORE_BITS: u32 = 0x7fff_ffff
+fn rank_key(h: Hit) -> u64 { ((h.score.to_bits() ^ SCORE_BITS).to_u64() << 32) | h.doc.to_u64() }
+fn ranked_hit(key: u64) -> Hit { Hit { doc: (key & 0xffff_ffff).to_u32(), score: std.f32.from_bits((key >> 32).to_u32() ^ SCORE_BITS), segment: 0 } }
+
+priv fn Representatives.keep(mut x: Representatives, h: Hit) {
+    let w = h.doc.to_u64() >> 16
+    while x.out.marked.len() <= w { x.out.marked.push([]) }
+    if x.out.marked[w].is_empty() { x.out.marked[w] = Vec.filled<u64>(1024, 0) }
+    x.out.marked[w][((h.doc >> 6) & 1023).to_u64()] |= 1u64 << (h.doc & 63).to_u64()
+    x.out.found.total += 1
+    x.best.offer(h)
+}
+
+fn Representatives.offer(mut x: Representatives, s: sic.index.Snapshot, h: Hit, d: Distinct, mut runs: Vec<std.ReadMap>) -> bool needs { std.sys.Fs } {
+    if x.numbers.known() {
+        if x.numbers.of(s, h.doc) is .Some(i) {
+            while x.winners.len() <= i { x.winners.push(std.u64.MAX) }
+            x.winners[i] = std.num.min(x.winners[i], rank_key(h))
+        } else { x.keep(h) }
+        return true
+    }
+    if x.keys.len() >= d.limit {
+        if !write_run(d.path, mut x.keys, mut runs) { return false }
+        x.keys.clear()
+    }
+    x.keys.push(rank_key(h))
+    true
+}
+
+fn close_run(move file: std.ReadMap) { let _ = try std.ReadMap.close(move file) }
+
+// Only spill if another hit arrives after 32 MiB of keys. A mapping outlives the temporary name. No rename or sync.
+priv fn write_run(path: str, mut keys: Vec<u64>, mut runs: Vec<std.ReadMap>) -> bool needs { std.sys.Fs } {
+    let file = std.sys.AtomicFile.create(path, 384) catch { _ => return false }
+    defer std.sys.AtomicFile.abort(move file)
+    keys.sort_unstable()
+    let bytes = std.bytes.Bytes.new()
+    for key in keys {
+        bytes.push_u64_le(key)
+        if bytes.len() >= 65536 {
+            file.write_all(bytes) catch { _ => return false }
+            bytes.clear()
+        }
+    }
+    if bytes.len() > 0 { file.write_all(bytes) catch { _ => return false } }
+    let data = std.sys.Fs.mmap_ro_os(file.temp_path()) catch { _ => return false }
+    runs.push_linear(move data)
+    true
+}
+
+@derive(Copy)
+priv struct Head { key: u64, run: u64, next: u64 }
+
+/// Restore the smaller key first after taking the head of a run.
+priv fn sink_head(mut heap: Vec<Head>) {
+    let at = 0u64
+    while at * 2 + 1 < heap.len() {
+        let child = at * 2 + 1
+        if child + 1 < heap.len() && heap[child + 1].key < heap[child].key { child += 1 }
+        if heap[at].key <= heap[child].key { break }
+        heap.swap(at, child)
+        at = child
+    }
+}
+
+fn Representatives.finish(mut x: Representatives, s: sic.index.Snapshot, d: Distinct, runs: Vec<std.ReadMap>) -> Outcome {
+    if x.numbers.known() {
+        for i in 0..x.winners.len() { let key = x.winners[i]; if key != std.u64.MAX { x.keep(ranked_hit(key)) } }
+    } else {
+        x.keys.sort_unstable()
+        let heap: Vec<Head> = []
+        for i in 0..runs.len() { heap.push(Head { key: std.bytes.load_u64_le(runs[i].view_of(), 0), run: i, next: 8 }) }
+        heap.sort_by { a, b => a.key.cmp(b.key) }
+        let at = 0u64
+        while at < x.keys.len() || !heap.is_empty() {
+            let key = if heap.is_empty() || at < x.keys.len() && x.keys[at] < heap[0].key {
+                at += 1
+                x.keys[at - 1]
+            } else {
+                let first = heap[0]
+                let bytes = runs[first.run].view_of()
+                if first.next == bytes.len { let _ = try heap.swap_remove(0) }
+                else {
+                    heap[0].key = std.bytes.load_u64_le(bytes, first.next)
+                    heap[0].next += 8
+                }
+                sink_head(mut heap)
+                first.key
+            }
+            let hit = ranked_hit(key)
+            if x.seen.accept(s, hit.doc, d.kept) { x.keep(hit) }
+        }
+    }
+    x.out.found.hits = x.best.ranked()
+    std.mem.replace(mut x.out, Outcome {})
+}

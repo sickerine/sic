@@ -82,7 +82,7 @@ The default limit is **100 MB (100,000,000 bytes) per request after unpacking**.
 ## Docker
 
 ```sh
-docker run --rm -p 127.0.0.1:7700:7700 -v sic-data:/meili_data ghcr.io/sickerine/sic:nightly --db-path data
+docker run --rm -p 127.0.0.1:7700:7700 -v sic-data:/meili_data ghcr.io/sickerine/sic:nightly /usr/bin/sic --db-path data
 ```
 
 The volume keeps `data` when the container stops. Run the same command to start it again.
@@ -106,6 +106,10 @@ messages and the exit codes. `--help` lists what each option does. These are dif
 What does nothing is named at the start if it was given, except `--no-analytics`, and so is every variable that begins with
 `MEILI_` and isn't known. [options.blood](options.blood) has them all,
 [config.blood](config.blood) reads the file, and [greeting.blood](greeting.blood) has the text at the start.
+
+`MEILI_EXPERIMENTAL_MAX_CROP_MARKER_LEN` sets the limit in bytes for `cropMarker`.
+`MEILI_EXPERIMENTAL_MAX_HIGHLIGHT_TAG_LEN` sets it for `highlightPreTag` and `highlightPostTag` separately.
+Both limits default to 100. They apply even when no field is cropped or highlighted.
 
 On Linux, columns of numbers that changed, such as prices, stay in files without a name in `/dev/shm` for a while. They only go into
 the index's folder in a long pause or once the log has grown. They take at most 256 MB together, and no more than a sixteenth of
@@ -234,16 +238,16 @@ its stack of 28 KB gets a whole one. With `madvise` only programs that ask get a
 
 ## Adding things
 
-- A route: a `Page`, a line in `all_places`, and an arm in `App.answer`. Set `quick` only if it never waits
+- A route: a `Page`, a line in `all_places`, and an arm in `Call.turn`. Set `quick` only if it never waits
   for a disk, the network or a task. A page that finds out too late that it has to wait fails with
-  `elsewhere()`, and a patient thread begins the request anew.
+  `sic.tasks.elsewhere()`, and a patient thread begins the request anew.
 - A member of a body: a line in its form, at the place where Meilisearch has it. The order shows in the
   messages.
 - An error: `sic.tasks.Error.new(code, message)`. Status, type and link come from the code.
 
 ## Checks
 
-[conformance/README.md](../conformance/README.md) tells how to run them. `server/compare.py` sends good and
-bad requests to Meilisearch and to sic and compares the answers. `server/held.py` holds many slow clients and
+[conformance/README.md](../conformance/README.md) tells how to run them. [`conformance/server/compare.py`](../conformance/server/compare.py) sends good and
+bad requests to Meilisearch and to sic and compares the answers. [`conformance/server/held.py`](../conformance/server/held.py) holds many slow clients and
 sees whether others are still answered. What differs on purpose is in
 [not-tested.md](../conformance/not-tested.md).
