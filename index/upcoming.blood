@@ -32,7 +32,7 @@ pub struct Upcoming {
     priv lengths: Option<(u64, u32, u32)> = .None
     // Only these rows of them, if any are named.
     priv sized: Vec<u32> = []
-    // What tells which rows of the lists have a field that's nothing but some words.
+    // What tells which rows of the lists, from the first of two documents to the last, have a field that's nothing but some words.
     priv fitting: Option<Fitting> = .None
 }
 
@@ -158,8 +158,8 @@ pub fn Store.follow(s: Store, h: Upcoming, mut useless: u64) needs { std.sys.Fs 
     // A search that found pages missing isn't doubted, so what its hints bring isn't counted.
     let before = if h.sure { Option<u64>.None } else { fetched() }
     let a = Ahead { cold: true }
+    if !h.lists.is_empty() { now.ask_for_lists(h, mut a) }
     if h.fitting is .Some(x) { now.ask_for_fields(h, x, mut a) }
-    else if !h.lists.is_empty() { now.ask_for_lists(h, mut a) }
     if h.stretches is .Some((piece, all)) {
         let base = now.state.files[piece].sections.words
         let reads: Vec<Read> = [Read { piece, start: base + from, end: base + to } for (from, to) in all]
@@ -261,14 +261,16 @@ fn Snapshot.ask_for_lists(s: Snapshot, h: Upcoming, mut a: Ahead) needs { std.sy
 }
 
 // So many documents are looked at ahead at a time. What was asked for the first of them can come while others look at the next.
-priv const LOOKED_AHEAD: u64 = 1 << 20
+priv const LOOKED_AHEAD: u64 = WINDOWS_AHEAD << 16
 
 // Goes through a word's rows ahead of ranking and asks for what tells which of them have such a field.
 priv fn Snapshot.ask_for_fields(s: Snapshot, h: Upcoming, x: Fitting, mut a: Ahead) needs { std.sys.Fs } {
     for l in h.lists {
-        let (start, last) = (s.pieces()[l.piece].first.to_u64(), s.pieces()[l.piece].last.to_u64())
-        while start <= last && std.perf.now_ns() <= h.until {
-            l.ask_for_some(s, x, start.to_u32(), std.num.min(END_DOC, start + LOOKED_AHEAD), mut a)
+        let p = s.pieces()[l.piece]
+        let (start, last) = (std.num.max(h.docs[0], p.first).to_u64(), std.num.min(h.docs[1], p.last).to_u64())
+        while start <= last {
+            if std.perf.now_ns() > h.until { return }
+            l.ask_for_some(s, x, start.to_u32(), std.num.min(last + 1, start + LOOKED_AHEAD), mut a)
             start += LOOKED_AHEAD
         }
     }
@@ -699,17 +701,49 @@ pub fn Postings.expect_counts(p: Postings, s: Snapshot, n: u64) -> u64 {
     next
 }
 
-/// Says that the rows with such a field are looked for next, so that another thread goes through all rows of this word ahead of ranking.
-/// Only the first time, however many threads of a search say so, and not if the word counts are in memory.
-pub fn Postings.expect_fields(p: Postings, s: Snapshot, word: str, x: Fitting) {
-    if s.hints is .None || !std.os.linux() || !p.one_per_piece(p.lists) { return }
-    let new = Shared.with_mutex(s.opened) { mut all =>
-        if all.asked.any({ y => y.0 == std.u64.MAX && y.1 == word }) { return false }
-        all.asked.push((std.u64.MAX, word.clone()))
-        true
+// How far the rows of a word are gone through ahead of ranking for fields that are nothing but the search: the windows asked for last,
+// from one to before another. Once ranking gets there, it's time for the next ones.
+struct FieldsAhead {
+    word: str
+    start: u64 = 0
+    end: u64 = 0
+}
+
+// The most windows to go through at once. Whoever does it follows no other hint until then.
+priv const FIELDS_AHEAD: u64 = 8 * WINDOWS_AHEAD
+
+// Says that ranking is in window `n`. False if nothing is to be asked for yet. It's few windows at first, also after ranking left some
+// out, and then twice as many each time.
+fn FieldsAhead.reach(mut f: FieldsAhead, n: u64) -> bool {
+    if n < f.start { return false }
+    let windows = if n >= f.end { WINDOWS_AHEAD } else { std.num.min(FIELDS_AHEAD, 2 * (f.end - f.start)) }
+    f.start = std.num.max(f.end, n / WINDOWS_AHEAD * WINDOWS_AHEAD)
+    f.end = f.start + windows
+    true
+}
+
+/// Says that the rows with such a field are looked for in window `n` and those after it, so that another thread goes through the rows of
+/// this word ahead of ranking. Each part is asked for once a search, however many threads say so. Gives the window to call it again for,
+/// which is none that exists if the word counts are in memory.
+pub fn Postings.expect_fields(p: Postings, s: Snapshot, word: str, n: u64, x: Fitting) -> u64 {
+    if s.hints is .None || !std.os.linux() || !p.one_per_piece(p.lists) { return std.u64.MAX }
+    let (new, start, end) = Shared.with_mutex(s.opened) { mut all =>
+        let i = all.fields.find_index({ f => f.word == word }) ?? all.fields.len()
+        if i == all.fields.len() { all.fields.push(FieldsAhead { word: word.clone() }) }
+        let new = all.fields[i].reach(n)
+        (new, all.fields[i].start, all.fields[i].end)
     }
-    if !new || (!s.ahead().empty && !s.waits_for_rows(p.sample_rows(s, p.lists, 0, END_DOC, []), .Counts)) { return }
-    s.tell(Upcoming { dir: s.state.dir.clone(), generation: s.generation(), lists: p.lists.clone(), fitting: .Some(x.clone()), until: std.perf.now_ns() + TOO_LATE })
+    if !new { return start }
+    let all = s.windows()
+    if start >= all { return std.u64.MAX }
+    let (from, until) = (start << 16, std.num.min(end, all) << 16)
+    if !s.ahead().empty && !s.waits_for_rows(p.sample_rows(s, p.covering(s, from.to_u32(), all << 16), from, all << 16, []), .Counts) { return std.u64.MAX }
+    let lists = p.covering(s, from.to_u32(), until).to_vec()
+    if !lists.is_empty() {
+        s.tell(Upcoming { dir: s.state.dir.clone(), generation: s.generation(), lists, docs: [from.to_u32(), (until - 1).to_u32()], between: true,
+            fitting: .Some(x.clone()), until: std.perf.now_ns() + TOO_LATE })
+    }
+    start
 }
 
 /// Says that the word counts of the documents with this word are read next, from window `n` on: of about a thousand, or of those that
