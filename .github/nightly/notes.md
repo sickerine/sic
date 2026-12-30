@@ -119,6 +119,13 @@ only the points that weren't there for the one before, of the others all. A poin
 - Searches by words and meaning together wait far less for the disk since 0.1.0-nightly.28. With none of the files in memory they took 145 ms among 10.3 million papers instead of 563. Measured on 0.1.0-nightly.27 with only this change (d2ffa46).
 - Loading takes less work since 0.1.0-nightly.28: 4% fewer processor instructions for papers and 3% for made-up documents, joins included. The faster cutting of words alone saves 8% for shop products in several languages and 15% for Japanese texts (514937a, 9f7c6cf).
 - The task log packs small partial updates since 0.1.0-nightly.28, such as new prices for many products, if that saves an eighth (2c7584e).
+- The files have a new form again since 0.1.0-nightly.29, and a folder that an earlier nightly has written is refused with one clear error. Load your documents again, or make a dump with the version you have and start the new one with `--import-dump`.
+- Mended in 0.1.0-nightly.29: if the part of a file that finds documents by their ids was damaged on the disk, a new version of a document could be stored beside the old one, so that the index had it twice. That took an upload with ids that lead into the damaged part and others that don't. 0.1.0-nightly.28 and earlier ones have this. We found it by reading and in tests that damage files on purpose.
+- Mended in 0.1.0-nightly.29: deleting, editing or exporting documents by a filter or by ids went by files that sic hadn't compared with their checksums. If one was damaged on the disk, the wrong documents could be deleted or changed. Now what the task goes by is compared first, and if it's damaged the task fails and changes nothing. 0.1.0-nightly.28 and earlier ones have this. We found it by reading.
+- Shop pages with two filters, such as a colour and a price range, are faster since 0.1.0-nightly.29. Among 100,000 products a page with its facet counts takes 9.1 ms instead of 47.4 while browsing by colour, and 7.0 instead of 10.8 with a search. Of the 640 pages we tried, 95 in 100 now take at most 13.5 ms, where some kinds of page took up to 85. Measured during development against the build just before, with each page answered whole (b8c0e71 against ea98b1f).
+- A search for a single letter takes less work since 0.1.0-nightly.29 where uploads are small and keep coming, because small files now keep which documents have a word that begins with it. With 24 small files beside a large one it needs 96% fewer processor instructions in a shop and 28% fewer among papers. Measured during development (31d9060).
+- Searches whose last word is a short beginning, next to a very common word, take less work since 0.1.0-nightly.29. 16 chosen for this took 2.9 seconds together instead of 8.1 among 10.3 million papers and 5.5 instead of 7.7 among 50 million. With none of the files in memory at the start, one of them took 387 ms on average instead of 777. Usual searches hardly change (1142483 against 29a5908).
+- New prices for a few products write much less to the disk since 0.1.0-nightly.29. If the new values are ones that other products already have, 50 changes among 900,000 products write 15 KB instead of 170 and can be searched after 1.95 ms instead of 2.45. A single change takes 0.69 ms as before and writes 12 KB instead of 31 (4318a00 against 0.1.0-nightly.28).
 
 ## What got slower
 
@@ -139,6 +146,8 @@ only the points that weren't there for the one before, of the others all. A poin
 - Of 1,000 real questions among 10.3 million papers, seven need over 10% more processor instructions with 0.1.0-nightly.27 than before, the worst 2.1 times as many. All together need half (fb835ba).
 - Among 50 million papers a few searches need more processor instructions with 0.1.0-nightly.27: `cancer t` 14% more, `treatment d` and `system w` 5%. All the searches of that trial together need 2% fewer (779072f).
 - Among 20,000 papers with five files of 50 more beside them, 13 of 44 common words with a space after them need 1 to 5% more processor instructions since 0.1.0-nightly.28, such as `this`. In the same place `the` needs 79% fewer (9513d5f).
+- Ten new prices sent at once take 1.59 ms to be searchable with 0.1.0-nightly.29 instead of 1.12 among 900,000 products, and write a quarter as much to the disk (4318a00).
+- Uploads of 32 to 100 documents need 0.5 to 1.9% more processor instructions since 0.1.0-nightly.29, because their files now keep more about single letters (31d9060).
 
 ## Known faults
 
@@ -146,4 +155,5 @@ only the points that weren't there for the one before, of the others all. A poin
 - A nested Boolean `NEAR` can still run out of memory if an inner expression has many matching pairs in one document.
 - If the same field appears both as a dotted name and inside an object, changing the searchable fields can still give different matches or scores from rebuilding the index.
 - Scores for `typo` and `proximity`, the order and even which hits appear on the page can still differ from Meilisearch when words can be joined or split, with synonyms of several words, or with a different order of the ranking rules.
+- On ext4, an upload that arrives while a disk is nearly full can fail with `no_space_left_on_device` although it would fit. That happens in the moment, 5 to 31 ms once a minute, in which sic asks whether there's room to join files and there isn't. Its sender gets the error, and nothing that was accepted is lost. We saw it in a trial that asked far more often than sic does.
 - The TLS library is still at an early stage and hasn't been audited. Use a proxy for anything important.
