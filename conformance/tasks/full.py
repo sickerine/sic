@@ -25,7 +25,7 @@ import threading
 import time
 from pathlib import Path
 
-from both import Server
+from both import Server, named_files
 
 BASE, MORE = 20_000, 40_000
 KIB, MIB = 1 << 10, 1 << 20
@@ -152,7 +152,7 @@ class Trial:
             if (index / "manifest").exists():
                 m = json.loads((index / "manifest").read_bytes()[:-8])
                 top = m["next"]
-                named = {p["id"] for p in m["pieces"]} | {x["id"] for x in m["assets"]}
+                named = named_files(m)
                 # Small commits are in the log, and the manifest doesn't know their segments yet.
                 found += [f"{p.relative_to(self.folder)} of {p.stat().st_size} bytes" for p in index.iterdir() if p.stem.isdigit() and int(p.stem) not in named and (int(p.stem) < top or p.stat().st_size > 256 * KIB)]
         return found

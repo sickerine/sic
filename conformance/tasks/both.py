@@ -37,6 +37,14 @@ KEY = "masterkeymasterkey"
 NETWORK = "--experimental-allowed-ip-networks", "127.0.0.1/32"
 
 
+def named_files(manifest):
+    """File numbers that a committed index still needs."""
+    named = {part["id"] for kind in ("pieces", "assets") for part in manifest[kind]}
+    if bits := manifest.get("bits"):
+        named.add(bits["id"])
+    return named
+
+
 class Gate:
     """An embedder that answers nobody while it's shut."""
 
