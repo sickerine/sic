@@ -247,6 +247,14 @@ documents already ranked and read positions only for the tie in each
 window. The regular bucket evaluator then resumes at typo with the
 original word positions, without recounting frequencies.
 
+When there are hits to rank for one word with a split or a synonym of several words, the
+typo rule can settle each spelling class in turn. Each phrase in it needs
+its own set of matches. Only there can any occurrence of its first word
+improve field rank or position. A literal in the same document still
+decides exactness. Once the class is done, none of its documents can
+count again. A synonym on a join pays for the join, so a full page and
+capped count from the separate words without edits can settle the search.
+
 For one prefix, enough literal matches at position zero in the highest
 priority field can settle a page. An extension can promote a literal match
 in another field. Only check extensions for such a document when a tie or
