@@ -74,6 +74,8 @@ def truth(rows, ids):
 def prepare(a):
     """One pass over the input. Keep whole records for a sample and fingerprints of list fields for everyone."""
     a.work.mkdir(parents=True, exist_ok=True)
+    if (a.work / "runs").exists():
+        raise ValueError("choose a new folder, this one already has measurements")
     rng = random.Random(728)
     selected = rng.sample(range(a.count), a.sample)
     positions = set(selected)
@@ -82,6 +84,8 @@ def prepare(a):
     fields = ["id", "title", "year"] if a.short else FIELDS
     refs, present, edges = {}, 0, 0
     linked = orjson.loads(Path(a.references).read_bytes()) if a.references else {}
+    if a.references and not linked:
+        raise ValueError("the supplied reference map is empty")
     with open(a.work / "sample", "wb") as out:
         for i, line in enumerate(records(a.files)):
             doc = orjson.loads(line)
@@ -308,6 +312,7 @@ def transfer(port, clients, batches, pipe, es):
             start(group)
         drive()
         pipe.send((began, now(), time.process_time() - cpu))
+        pipe.recv()
         return answers
     finally:
         poll.close()
@@ -377,6 +382,8 @@ def wave(a, side, papers, kind, clients, queries):
         spans = [receive(pipe) for pipe in pipes]
         cpu, faults = group.cpu() - cpu, group.faults() - faults
         memory = int(group.text("memory.current"))
+        for pipe in pipes:
+            pipe.send(True)
         checked = [receive(pipe) for pipe in pipes]
         times, sizes, found, lists, failures, requests, pages = zip(*checked)
         if sum(pages) != len(queries):
@@ -479,6 +486,10 @@ def ready(a, side, info):
             if a.tuned and mapping["index_options"]["type"] != "hnsw":
                 raise ValueError("expected the unquantized HNSW index")
     else:
+        if a.engine == "meilisearch" and info["vectors"]:
+            hits = a.meili_hits if a.action == "run" and a.tuned else WANTED + 1
+            pagination = {"maxTotalHits": hits} if hits > 1000 else None
+            side.wait(ask("PATCH", INDEX + "/settings", {"pagination": pagination, "searchCutoffMs": None}))
         stats = ask("GET", INDEX + "/stats")
         if stats["isIndexing"] or (a.engine == "sic" and to_merge(side.http)):
             raise ValueError("store still changing")
@@ -534,7 +545,7 @@ def measure(a, side, papers, kind, clients, queries):
                seconds=seconds, rate=n / seconds, median_ms=statistics.median(times), p95_ms=times[math.ceil(n * .95) - 1],
                cpu_ms=1000 * total("cpu") / n, memory=max(w["memory"] for w in waves),
                lists=total("lists"), bytes=sum(sum(w["sizes"]) for w in waves) / n, faults=total("faults"),
-               client_cpu=total("client") / seconds, busiest=max(w["busy"] for w in waves), 
+               client_cpu=total("client") / seconds, busiest=max(w["busy"] for w in waves),
                left=max(w["left"] for w in waves) if a.cold else None,
                cached=None if a.cold else cached(side), server_threads=len(a.server), client_threads=len(a.client), budget=machine.MEMORY, disk=sum(machine.sizes(machine.files(side.data)).values()))
     if a.es:
@@ -546,21 +557,26 @@ def measure(a, side, papers, kind, clients, queries):
 
 
 def run(a, side, papers):
-    order = list(range(len(papers.questions)))
-    random.Random(100 + a.round).shuffle(order)
-    questions = [papers.questions[i] for i in order]
+    questions = papers.questions.copy()
+    random.Random(100 + 2 * a.round + a.cold).shuffle(questions)
     kinds = a.kinds or (KINDS if papers.plan["vectors"] else KINDS[:2])
     if not a.cold:
         warm(side)
     for kind in kinds:
-        usable = [q for q in questions if kind != "references" or q[1]]
-        if kind == "references" and papers.references:
-            usable = papers.references.copy()
-            random.Random(101 + a.round).shuffle(usable)
+        # Disjoint draws for the full record, neighbours and whole page on one server.
+        if kind == "references":
+            usable = (papers.references or [q for q in questions if q[1]]).copy()
+            random.Random(200 + 2 * a.round + a.cold).shuffle(usable)
+        elif papers.plan["vectors"] and not a.profile:
+            usable = questions[("paper", "similar", "page").index(kind)::3]
+        else:
+            usable = questions
         if len(usable) < max(a.clients) + a.prime:
             raise ValueError(f"only {len(usable)} usable {kind} questions, increase the sample")
         if a.prime:
-            wave(a, side, papers, kind, min(a.prime, 16), usable[:a.prime])
+            prime = wave(a, side, papers, kind, min(a.prime, 16), usable[:a.prime])
+            if prime["failed"]:
+                raise ValueError(f"warm-up failed: {prime['failed']}")
         at = a.prime
         for clients in a.clients:
             count = (max(1, math.ceil(a.pages / clients)) * clients if a.cold else max(clients, a.pages))
@@ -611,7 +627,7 @@ def report(folders):
             case = row["kind"], row["clients"], row["cold"], row["round"]
             if draws.setdefault(case, row["draw"]) != row["draw"]:
                 raise ValueError(f"different questions for {case}")
-            if row.get("request_hits") or row.get("refreshes"):
+            if row.get("request_hits") or row.get("query_hits") or row.get("refreshes"):
                 raise ValueError(f"check refreshes and cache hits for {engine} {case}")
             if not row["cold"] and row["faults"]:
                 raise ValueError(f"check major faults for {engine} {case}")
