@@ -67,25 +67,44 @@ only the points that weren't there for the one before, of the others all. A poin
 - Mended in 0.1.0-nightly.24: if several objects in one document had null in the same field, such as `[{"x": null}, {"x": null}]`, a filter such as `a.x IS NULL` could also find documents without the field, and deleting by that filter could delete them. The same went for empty values and `IS EMPTY`. All earlier nightlies we looked at have this. An index filled before keeps it, so load the documents again if you use such filters. We found it by reading.
 - Mended in 0.1.0-nightly.24: a search for a single letter whose time ran out just as its page was full could say 0 hits in total beside the hits it gave.
 - Mended in 0.1.0-nightly.24: a sorted search that asked for 1,024 hits or more at once, counting those it skips, could return a page with some hits missing or in the wrong place. 0.1.0-nightly.23 has this, and we haven't checked earlier ones.
-- In 0.1.0-nightly.25 a search can look up words just in the documents a filter leaves. In a trial of the filter change alone against the code for 0.1.0-nightly.24, 37 filtered searches and four unfiltered ones together took 745 ms instead of 2,341 ms and used 78% fewer processor instructions. The answers agreed in all five rounds on 10.3 million papers already in memory. Of those searches, 12 for short words or beginnings among papers cited more than 2,000 times took 193 ms together instead of 870 ms. The times for each set of searches are the middle results of five rounds.
-- Searches with `proximityPrecision` set to `byAttribute` take less work since 0.1.0-nightly.25: 22% fewer processor instructions than with 0.1.0-nightly.23 among 100,000 papers and 83% fewer among 100,000 made-up documents. We haven't measured larger indexes yet.
-- New in 0.1.0-nightly.25: the default upload limit is now 100,000,000 bytes after unpacking, down from 104,857,600. Split larger uploads between documents or set `--http-payload-size-limit`.
-- New in 0.1.0-nightly.25: each webhook gets a separate request for each batch, with the address and headers it had when the batch went into the queue. If another batch would take that webhook's queue over 16 MiB, sic skips the whole batch for that webhook and logs how many notifications it missed.
-- New in 0.1.0-nightly.25: if the client rules out every way sic can send the answer, sic now returns HTTP 406 before it creates a task. Browsers that accept both gzip and Brotli normally get gzip.
-- New in 0.1.0-nightly.25: the results of one multi-search now share a `requestUid`.
-- New in 0.1.0-nightly.25: indexes that can filter on `_geojson` now combine small uploads into larger files. Previously they kept a separate file for each upload.
-- New in 0.1.0-nightly.25: a busy index that has waited an hour to learn how to pack its documents can now do so between batches. Searches continue while the next batch waits.
-- New in 0.1.0-nightly.25: on Linux, changes to numbers such as prices can stay in `/dev/shm` until sic writes the updated columns to the index folder. If there isn't room, sic writes them there straight away.
-- Mended in 0.1.0-nightly.25: a search now uses the same index and settings throughout. Previously it could show documents added under another name after a swap, or new files with old settings.
-- Mended in 0.1.0-nightly.25: if the disk refuses to list the indexes, a snapshot now fails and leaves the previous copy in place. Previously it could replace a good copy with one missing every index.
-- Mended in 0.1.0-nightly.25: after a restart, if the disk won't confirm the task log, requests for tasks, batches and metrics now return `io_error` until it does. Previously a task could say `succeeded` while a power cut could still undo it.
-- Mended in 0.1.0-nightly.25: a power cut after the task log was rewritten could lose an accepted upload if the disk had failed to save the new file name. sic now waits for the name to be safe before confirming the upload.
-- Mended in 0.1.0-nightly.25: reordering searchable fields could hide hits or put them in the wrong order after files were joined if no document had the first field in the list. sic now rebuilds the index when the first field actually present changes.
-- Mended in 0.1.0-nightly.25: a point or shape in `_geojson` exactly on the edge of a `_geoBoundingBox` could be left out. sic now keeps the exact upper edges when checking groups of shapes.
-- Mended in 0.1.0-nightly.25: in a document like `{"":{"x":1},"x":1}`, editing the outer number could make filters, sorting and facets forget the inner one. sic now checks both values.
-- Mended in 0.1.0-nightly.25: with `legacySearch` enabled, a local search whose `offset` skips past every match now counts all matching documents in the estimated total and facets, even with `distinct`.
-- Mended in 0.1.0-nightly.25: if two files being joined claim the same live document, sic now reports `invalid_store_file` instead of trying forever to join them.
-- Mended in 0.1.0-nightly.26: If a separator you added is also a stop word, it now counts as a word between its neighbours, as in Meilisearch. Before, a search for the phrase "red blue" also found `red1blue`. Texts loaded before keep their old positions until they are loaded again.
+- In 0.1.0-nightly.26 a search can look up words just in the documents a filter leaves. In an early trial of the filter change alone against the code for 0.1.0-nightly.24, 37 filtered searches and four unfiltered ones together took 745 ms instead of 2,341 ms and used 78% fewer processor instructions. The answers agreed in all five rounds on 10.3 million papers already in memory. Of those searches, 12 for short words or beginnings among papers cited more than 2,000 times took 193 ms together instead of 870 ms. The times for each set of searches are the middle results of five rounds.
+- Searches with `proximityPrecision` set to `byAttribute` take less work since 0.1.0-nightly.26: 22% fewer processor instructions than with 0.1.0-nightly.23 among 100,000 papers and 83% fewer among 100,000 made-up documents. We haven't measured larger indexes yet.
+- New in 0.1.0-nightly.26: the default upload limit is now 100,000,000 bytes after unpacking, down from 104,857,600. Split larger uploads between documents or set `--http-payload-size-limit`.
+- New in 0.1.0-nightly.26: each webhook gets a separate request for each batch, with the address and headers it had when the batch went into the queue. If another batch would take that webhook's queue over 16 MiB, sic skips the whole batch for that webhook and logs how many notifications it missed.
+- New in 0.1.0-nightly.26: if the client rules out every way sic can send the answer, sic now returns HTTP 406 before it creates a task. Browsers that accept both gzip and Brotli normally get gzip.
+- New in 0.1.0-nightly.26: the results of one multi-search now share a `requestUid`.
+- New in 0.1.0-nightly.26: indexes that can filter on `_geojson` now combine small uploads into larger files. Previously they kept a separate file for each upload.
+- New in 0.1.0-nightly.26: a busy index that has waited an hour to learn how to pack its documents can now do so between batches. Searches continue while the next batch waits.
+- New in 0.1.0-nightly.26: on Linux, changes to numbers such as prices can stay in `/dev/shm` until sic writes the updated columns to the index folder. If there isn't room, sic writes them there straight away.
+- Mended in 0.1.0-nightly.26: a search now uses the same index and settings throughout. Previously it could show documents added under another name after a swap, or new files with old settings.
+- Mended in 0.1.0-nightly.26: if the disk refuses to list the indexes, a snapshot now fails and leaves the previous copy in place. Previously it could replace a good copy with one missing every index.
+- Mended in 0.1.0-nightly.26: after a restart, if the disk won't confirm the task log, requests for tasks, batches and metrics now return `io_error` until it does. Previously a task could say `succeeded` while a power cut could still undo it.
+- Mended in 0.1.0-nightly.26: a power cut after the task log was rewritten could lose an accepted upload if the disk had failed to save the new file name. sic now waits for the name to be safe before confirming the upload.
+- Mended in 0.1.0-nightly.26: reordering searchable fields could hide hits or put them in the wrong order after files were joined if no document had the first field in the list. sic now rebuilds the index when the first field actually present changes.
+- Mended in 0.1.0-nightly.26: a point or shape in `_geojson` exactly on the edge of a `_geoBoundingBox` could be left out. sic now keeps the exact upper edges when checking groups of shapes.
+- Mended in 0.1.0-nightly.26: in a document like `{"":{"x":1},"x":1}`, editing the outer number could make filters, sorting and facets forget the inner one. sic now checks both values.
+- Mended in 0.1.0-nightly.26: with `legacySearch` enabled, a local search whose `offset` skips past every match now counts all matching documents in the estimated total and facets, even with `distinct`.
+- Mended in 0.1.0-nightly.26: if two files being joined claim the same live document, sic now reports `invalid_store_file` instead of trying forever to join them.
+- 0.1.0-nightly.26 follows Meilisearch 1.60.2. Each of `cropMarker`, `highlightPreTag` and `highlightPostTag` can take up to 100 bytes in UTF-8.
+- Since 0.1.0-nightly.26 sic returns HTTP 431 and closes the connection if a request has more than 96 header fields. Each repetition counts.
+- In 0.1.0-nightly.26 sic reports progress while importing a dump and explains how to send a file of documents if you gave it in place of a dump.
+- In 0.1.0-nightly.26 sic checks that a V6 dump includes the task queue, the keys and the files of each index. A missing file could previously pass for an empty one. A restored instance starts without a name or leader.
+- In 0.1.0-nightly.26 a separator you added that is also a stop word counts as a word between its neighbours. Previously a search for the phrase "red blue" also found `red1blue`. Load those documents again for the new positions to take effect.
+- In 0.1.0-nightly.26 only an `_geo` object supplies a place for distance sorts and radius filters. Literal `_geo.lat` and `_geo.lng` fields still work in boxes. Literal `_vectors.*` keys no longer create facets. Load documents with geographic fields or literal `_vectors.*` keys again. When a document has both forms of coordinates and at least 1,000 places compete, the sort order can still differ from Meilisearch.
+- In 0.1.0-nightly.26 local vector and hybrid searches with `legacySearch` count each group only once after skipping the offset. In a purely semantic search, `semanticHitCount` now includes pinned hits on the returned page.
+- In 0.1.0-nightly.26 a Boolean `NEAR` at the top of a query can count repeated phrases without keeping every matching pair in memory. Previously a single document could exhaust memory and exactly 4,294,967,296 matches could count as none.
+- In 0.1.0-nightly.26 sic ranks close places within each group left by the earlier rules. Previously a tie within a metre could put a place on the wrong page.
+- In 0.1.0-nightly.26 one group of hits can no longer inherit the previous group's spellings when ranked by proximity. With proximity after a sort, some hits could get too low a score.
+- In 0.1.0-nightly.26 a synonym can still decide the order when two spellings tie on the number of typos. This also applies when searching selected fields or using `proximityPrecision` set to `byAttribute`.
+- In 0.1.0-nightly.26 the positions of numbers formed by joining words count towards the rank of a hit even when typos on numbers are off. Searching only selected fields now follows the same prefix limit.
+- In 0.1.0-nightly.26 a full page can still admit better hits when a word matches only when joined to the next one. For example, later titles starting with `blue seaformation` can beat `small blue seaformation` for `blue seas formation`.
+- In 0.1.0-nightly.26 the task log can record the failure of a large batch on a full disk using the room it kept free. Previously even a deletion could wait behind it.
+- In 0.1.0-nightly.26 sic keeps the files of a batch until the disk confirms that a rejected log entry is gone. Previously a restart after a second disk error could show a task as successful while its documents were missing.
+- In 0.1.0-nightly.26 a federated search that has several query vectors at the same position now returns the last one there. Previously the answer could have several keys of the same name.
+- Since 0.1.0-nightly.26 an upload that leaves the settings alone no longer makes the next search read all the synonyms again.
+- In 0.1.0-nightly.26 sic refuses a task or dump whose JSON would be too deeply nested to read back from the task log. If a batch would leave such a change, it fails without applying it. In earlier nightlies a task could be accepted and then block all later tasks, even after a restart.
+- Since 0.1.0-nightly.26 a search for a common short word can still use the lists of first words kept for large files after a small upload. sic checks up to 4,096 matching documents in files without those lists.
+- 0.1.0-nightly.26 limits how much of an unfinished Brotli upload sic saves. An upload that never ended could fill the disk in some builds from source between 0.1.0-nightly.24 and 0.1.0-nightly.26. No published version had this fault.
 
 ## What got slower
 
@@ -97,21 +116,17 @@ only the points that weren't there for the one before, of the others all. A poin
 - With `distinct` and `proximity` ranked before `typo` or `exactness`, then `wordPosition` or `attributeRank`, then one more rule, searches need 13 to 31% more processor instructions since 0.1.0-nightly.23. That's what the mend above costs (c03be65). In the default order it's at most 0.7%.
 - With `maxTotalHits` raised, two of 1,000 searches got more than 10% dearer with 0.1.0-nightly.24 among 10.3 million papers, while all together got 22% cheaper: `being among b40 students` needs 31% more processor instructions and `p 9022` 18% more.
 - With short made-up documents the server needs at most 143 MB of memory with 0.1.0-nightly.24 instead of 110, because uploads are taken in together. With whole papers it needs 271 MB instead of 279. Measured with 100,000 made-up documents and up to 20,000 papers.
-- In the 0.1.0-nightly.25 filter trial on 10.3 million papers, `in` among papers cited more than 1,000 times took 38.8 ms instead of 22.5 ms.
-- In the filter trial for 0.1.0-nightly.25 on 10.3 million papers, `nl` among papers in Italian took 51.6 ms instead of 44.9 ms.
-- In the filter trial for 0.1.0-nightly.25 on 10.3 million papers, `of` among papers cited more than 2,000 times took 25.3 ms instead of 22.5 ms, even though it used fewer processor instructions.
+- In the early filter trial for 0.1.0-nightly.26 on 10.3 million papers, `in` among papers cited more than 1,000 times took 38.8 ms instead of 22.5 ms.
+- In the early filter trial for 0.1.0-nightly.26 on 10.3 million papers, `nl` among papers in Italian took 51.6 ms instead of 44.9 ms.
+- In the early filter trial for 0.1.0-nightly.26 on 10.3 million papers, `of` among papers cited more than 2,000 times took 25.3 ms instead of 22.5 ms, even though it used fewer processor instructions.
 - With none of the files in memory, 20 usual searches among 10.3 million papers averaged 51.0 ms in 0.1.0-nightly.23 against 63.3 ms in 0.1.0-nightly.22. Processor time rose 4% for those searches, 42% while typing, 59% with filters and 32% for rare words.
+- In a trial of the distance sort for 0.1.0-nightly.26 among a million places, `mora detin` with `distinct` needed 57% more processor instructions, 243 million instead of 155 million. All the distance searches together needed 67% fewer (3b0e4a7 against 39c52c0).
+- In a trial for 0.1.0-nightly.26 on 10.3 million papers, with all words required and typo tolerance and prefix search off, two of 800 questions needed 2 to 3.3 times as many processor instructions. The 800 together needed 10% fewer. The answers were the same (3fe4f3c against 1ab7099).
 
 ## Known faults
 
-- On a full disk, recording the failure of a very large batch or a change of settings can take more room than the task log keeps free. Even a deletion can then wait behind it.
 - A search can give missing or garbled documents without an error if a file was damaged on disk and sic hasn't checked it yet.
-- If the disk reports an error after writing the end of a batch, refuses to erase it and the server stops before writing anything else to the log, tasks can say `succeeded` after restart although their documents are missing.
-- A wide Boolean `NEAR` with repeated phrases can run out of memory even on one document. A field with 11,111 copies of `aa bb cc ` gives 123,454,321 matches for `"aa bb" NEAR/65535 cc`.
+- A nested Boolean `NEAR` can still run out of memory if an inner expression has many matching pairs in one document.
 - If the same field appears both as a dotted name and inside an object, changing the searchable fields can still give different matches or scores from rebuilding the index.
-- With `proximityPrecision` set to `byAttribute`, repeated words with a typo or a word with synonyms can get a different score from Meilisearch.
-- Scores for `typo` and `proximity` can still differ from Meilisearch when words can be joined or split, with synonyms of several words, or with a different order of the ranking rules.
-- With ranking rules in the order `attributeRank, sort, wordPosition, typo, exactness, proximity` and more than 4,096 matches, hits that lack the last word of a search can get too low a score for `proximity`, and so a wrong place, if that word begins many others. 0.1.0-nightly.23 has this too. By reading, the default ranking rules can't lead to it.
-- With synonyms and `attributesToSearchOn`, some searches still give different answers from Meilisearch.
-- When ranking rules come before a sort by distance, places less than two metres apart can appear in the wrong order or on the wrong page.
+- Scores for `typo` and `proximity`, the order and even which hits appear on the page can still differ from Meilisearch when words can be joined or split, with synonyms of several words, or with a different order of the ranking rules.
 - The TLS library is still at an early stage and hasn't been audited. Use a proxy for anything important.
