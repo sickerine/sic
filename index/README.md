@@ -284,10 +284,11 @@ that length or in the optional field. It leaves the mask alone for several
 spellings in one piece. `keep_whole` keeps exactly the rows with all of
 these. A different occurrence can supply each one. It looks at the places
 first and at the word counts last, which are stored apart and are only read
-for the few rows left. A `Fitting` says what to look for. Its `starts`, from
-`stored_starts`, also rule out rows without a field that begins with another
-word, in the segments that store that. With `sized` the caller says that
-every row has a field of that length.
+for the few rows left. In a segment whose rows list their fields the two are
+together, and the word counts come first. A `Fitting` says what to look for.
+Its `starts`, from `stored_starts`, also rule out rows without a field that
+begins with another word, in the segments that store that. With `sized` the
+caller says that every row has a field of that length.
 
 For lists of at least 128 documents, the writer uses spare codes in each block's
 width byte. With one searchable field a block can rule out position zero.
