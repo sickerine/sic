@@ -25,7 +25,8 @@ A search engine written from scratch in [Blood](https://github.com/anomalyco/blo
 <!-- end -->
 
 - **The same answers.** sic passes 1,174 of Meilisearch's own 1,180 tests and 1,763 of the 1,765 of its JavaScript SDK. In 54,000 ordinary searches every document, order, score and total was the same. [All results](conformance/README.md#results)
-- **100 million papers on one machine.** On 18 cores they loaded in 32 minutes with 1.9 GB of memory, and took up to 4.5 GB while the files were merged afterwards. [How it does with them](bench/goals.md#100-million-papers)
+- **93 million papers on one machine.** A fifth of OpenAlex, with every field, could be searched after 53 minutes, on 16 cores and with 1.5 GB of memory. [How it loads](bench/load.md#93-million-papers) and [what 100 million smaller records take](bench/goals.md#100-million-papers)
+- **Other languages too.** With Chinese, Japanese, Korean, Thai and German texts sic gives Meilisearch's answers, and loading takes 6 to 27 times fewer instructions. German compounds are the exception. [Six languages](bench/languages.md)
 - **Moving is quick.** A Meilisearch dump of 1 million papers takes 25 seconds and 0.4 GB of memory to import. Meilisearch needs 187 seconds and 5.3 GB. [How to move](server/README.md#moving-from-meilisearch)
 
 <!-- large -->
@@ -162,9 +163,10 @@ Give a search `boolean` in place of `q`, and it takes brackets, phrases, wildcar
 - **Many searches by meaning at once.** With 16 clients Elasticsearch gives 1.9 times as many answers, though it finds 17% of the nearest papers there and sic 99%.
 - **Many features in one search.** Among a million records one in twenty of such searches takes sic 0.29 seconds or more, and Meilisearch 0.03.
 - **Common words in larger shops.** With 100,000 products one in twenty takes 2.7 ms or more, and 2.0 in Meilisearch.
+- **Very common words, in any language.** Among 80,000 articles they take sic 1.2 to 2.1 times as many instructions as Meilisearch, and the worst 35 times.
 - **Whole questions in the ordinary search.** It's made for a few words, as in Meilisearch, and Elasticsearch finds better answers. sic has [`/ask`](bm25/README.md) for questions, which is still experimental.
 
-<sub>[10 million papers](bench/elasticsearch.md#five-runs-in-turns): sic nightly.23. [Many features](bench/meilisearch.md#three-sets-of-records): c2b819ed. [Shops](bench/meilisearch.md#small-shops): nightly.26. [Whole questions](bench/retrieval.md#three-engines): 3d6367af.</sub>
+<sub>[10 million papers](bench/elasticsearch.md#five-runs-in-turns): sic nightly.23. [Many features](bench/meilisearch.md#three-sets-of-records): c2b819ed. [Shops](bench/meilisearch.md#small-shops): nightly.26. [Common words](bench/languages.md): 4f2bb6b3. [Whole questions](bench/retrieval.md#three-engines): 3d6367af.</sub>
 
 ## More
 

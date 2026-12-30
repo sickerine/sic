@@ -1,6 +1,6 @@
 # sic and Meilisearch
 
-Papers, Hacker News and movies on one machine, then small shops on GitHub's. **Bold** is where sic is better or level, which means at most 5% behind.
+Papers, Hacker News and movies on one machine, then small shops on GitHub's. Texts in Chinese, Japanese, Korean, Thai and German have [a page of their own](languages.md). **Bold** is where sic is better or level, which means at most 5% behind.
 
 ## Three sets of records
 

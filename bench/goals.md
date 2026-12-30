@@ -23,11 +23,11 @@
 
 | All of OpenAlex on a small machine | now | goal | still to go |
 |---|---:|---:|---:|
-| papers in one index | 50 million | 465 million | 9.3× more |
+| papers in one index | 93 million | 465 million | 5.0× more |
 
-The 50 million loaded in 85 minutes with less than 2 GB of memory. Searching them isn't fast enough yet: a typical search that was asked before takes 49 ms and a slow one 375 ms, and with nothing in memory a typical one takes 1.6 s. The machine's clock ran fast that day, so these times are up to 6% too long.
+The 93 million are every fifth file of OpenAlex, with all fields. They could be searched after 53 minutes, on 16 cores and with 1.5 GB of memory. A typical search with the files in memory takes 14 ms. With nothing in memory it takes 0.7 seconds at best, which is far too long. [How they loaded and what the searches take](load.md#93-million-papers)
 
-All of OpenAlex, with all fields, would take about 310 GB at rest, and up to 360 GB while it's being joined. Both are estimates. 50 million papers from whole files picked by chance take 697 bytes each with a version shortly before nightly.1, and 55% of them have an abstract, against 53% of all works. Loaded in OpenAlex's own order they pack a little better. The 10.3 million above are smaller records, and 46% have an abstract.
+They take 605 bytes each on the disk. At that rate all of OpenAlex would take 281 GB.
 
 ## 100 million papers
 
@@ -49,4 +49,4 @@ As in Meilisearch, a search stops after 1.5 s and answers with what it has, unle
 
 ## Which sic was measured
 
-On disk per paper and processor time to load: nightly.27. A typical and a slow search, and after deleting: c9d9038f. A typical search with nothing in memory and 16 clients at once: 0.1.0-nightly.23. 50 million papers: loaded with 1d515d00, searched with 51c272d6. 100 million papers: nightly.16, on an AMD EPYC 7313 shared with others.
+On disk per paper and processor time to load: nightly.27. A typical and a slow search, and after deleting: c9d9038f. A typical search with nothing in memory and 16 clients at once: 0.1.0-nightly.23. 93 million papers: nightly.29. 100 million papers: nightly.16, on an AMD EPYC 7313 shared with others.

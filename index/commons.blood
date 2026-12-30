@@ -1,0 +1,248 @@
+namespace sic.index
+
+// The lists of a beginning can be so many that looking into each of them for every window takes most of a search. A large one is laid
+// out once for all searches that run at the moment. The first that needs it takes the bytes for it from a room that all indexes
+// share, before it begins, and the others wait for that one alone. The last one that has it lets go of it. Where there's no room each
+// search goes on by itself.
+
+/// The most bytes of lists that searches lay out together, of all indexes. One letter has 130 MB in 93 million papers.
+pub const COMMONS: u64 = 128 << 20
+
+/// What the searches of one index lay out together.
+linear struct Commons {
+    all: Vec<CommonLists> = []
+    // The last sizes that were reckoned, so that not every search goes through all words for one. They stay, for a segment never changes.
+    sizes: Vec<Reckoned> = []
+    room: Shared<Mutex<Holding>>
+}
+
+priv struct Reckoned { id: u64, prefix: str, size: Size }
+
+priv const MOST_SIZES: u64 = 64
+
+linear struct CommonLists {
+    // The number of the segment, whose lists never change, and its place among the others, by which cursors know it.
+    id: u64
+    piece: u64
+    prefix: str
+    bytes: u64
+    // The searches that have it, or the one that makes it.
+    users: u64 = 1
+    // None as long as it's being made.
+    open: Option<Shared<Opened>> = .None
+    // Wakes those who wait, once it's made or given up.
+    bell: Shared<std.sync.WaitFlag>
+}
+
+priv fn CommonLists.release(move x: CommonLists) {
+    let CommonLists { open, bell, .. } = move x
+    release_laid(move open)
+    bell.with { flag => flag.notify_all() }
+    release_bell(move bell)
+}
+
+priv fn release_bell(move bell: Shared<std.sync.WaitFlag>) { Shared.release_with(move bell) { move flag => std.sync.WaitFlag.close(move flag) } }
+
+/// Whether somebody who wants a layout that isn't there may make it, has to go without, or finds another one at it.
+enum Claim { Granted, Refused, Taken }
+
+fn Commons.new(move room: Shared<Mutex<Holding>>) -> Shared<Mutex<Commons>> { Shared.new_mutex(Commons { room: move room }) }
+
+fn Commons.release(move commons: Shared<Mutex<Commons>>) {
+    Shared.release_mutex_with(move commons) { move x =>
+        let Commons { all, room, .. } = move x
+        all.drain_with { move x => CommonLists.release(move x) }
+        Shared.release_mutex(move room)
+    }
+}
+
+priv fn release_laid(move open: Option<Shared<Opened>>) { if move open is .Some(x) { Shared.release(move x) } }
+
+priv fn Commons.find(x: Commons, id: u64, piece: u64, prefix: str) -> Option<u64> {
+    for i in 0..x.all.len() { if x.all[i].id == id && x.all[i].piece == piece && x.all[i].prefix == prefix { return .Some(i) } }
+    .None
+}
+
+priv fn Commons.has(x: Commons, id: u64, piece: u64, prefix: str) -> bool { if x.find(id, piece, prefix) is .Some(i) { x.all[i].open.is_some() } else { false } }
+
+// Counts one more search that has it, if it's there.
+priv fn Commons.join(mut x: Commons, id: u64, piece: u64, prefix: str) -> Option<Shared<Opened>> {
+    let i = x.find(id, piece, prefix) ?? return .None
+    let found: Option<Shared<Opened>> = match x.all[i].open { .Some(open) => .Some(open.share()), .None => .None }
+    if found.is_some() { x.all[i].users += 1 }
+    found
+}
+
+fn Commons.claim(mut x: Commons, id: u64, piece: u64, prefix: str, bytes: u64) -> Claim {
+    if x.find(id, piece, prefix).is_some() { return .Taken }
+    let fits = Shared.with_mutex(x.room) { mut room => room.take(bytes) }
+    if !fits { return .Refused }
+    x.all.push_linear(CommonLists { id, piece, prefix: prefix.clone(), bytes, bell: Shared.new(std.sync.WaitFlag.new()) })
+    .Granted
+}
+
+// Now others can have it. Returns what's to be let go of, which is nothing.
+priv fn Commons.put(mut x: Commons, id: u64, piece: u64, prefix: str, move open: Shared<Opened>) -> Option<Shared<Opened>> {
+    let i = x.find(id, piece, prefix) ?? return .Some(move open)
+    x.all[i].bell.with { flag => flag.notify_all() }
+    std.mem.replace(mut x.all[i].open, .Some(move open))
+}
+
+// Waits until it's made or given up, but no longer than a search may go without a look at the time.
+priv fn Commons.wait(commons: view Shared<Mutex<Commons>>, id: u64, piece: u64, prefix: str) {
+    let bell: Option<Shared<std.sync.WaitFlag>> = Shared.with_mutex(commons) { mut x => if x.find(id, piece, prefix) is .Some(i) { .Some(x.all[i].bell.share()) } else { .None } }
+    let .Some(own) = move bell else { return }
+    let _ = own.with { flag => flag.wait_timeout(10_000_000) }
+    release_bell(move own)
+}
+
+// One search less has it. Returns it if that was the last.
+priv fn Commons.leave(mut x: Commons, id: u64, piece: u64, prefix: str) -> Option<CommonLists> {
+    let i = x.find(id, piece, prefix) ?? return .None
+    x.all[i].users -= 1
+    if x.all[i].users != 0 { return .None }
+    match move (try x.all.remove(i)) { .Ok(last) => .Some(last), .Err(_) => .None }
+}
+
+/// Counts a search less that has a layout or was to make it. The last one's bytes are only free for others once the memory is.
+fn Commons.let_go(commons: view Shared<Mutex<Commons>>, id: u64, piece: u64, prefix: str) {
+    let last: Option<CommonLists> = Shared.with_mutex(commons) { mut x => x.leave(id, piece, prefix) }
+    let .Some(x) = move last else { return }
+    let bytes = x.bytes
+    CommonLists.release(move x)
+    Shared.with_mutex(commons) { mut x => Shared.with_mutex(x.room) { mut room => room.give_back(bytes) } }
+}
+
+/// How many lists some words have in a segment, how many of them are short, and how many rows those hold. Then the same of longer ones, of
+/// up to `longest` rows.
+@derive(Copy)
+struct Size { lists: u64 = 0, short: u64 = 0, rows: u64 = 0, longest: u64 = POSTING_BLOCK, longer: u64 = 0, more: u64 = 0, pages: u64 = 0 }
+
+fn Size.add(mut n: Size, list: List) {
+    if list.df <= POSTING_BLOCK { n.short += 1; n.rows += list.df } else if list.df <= n.longest { n.longer += 1; n.more += list.df }
+}
+
+priv fn Size.with_longer(n: Size) -> Size { Size { lists: n.lists, short: n.short + n.longer, rows: n.rows + n.more, pages: n.pages } }
+
+/// What they take in memory when they're laid out.
+fn Size.bytes(n: Size) -> u64 { std.mem.size_of<List>() * n.lists + 8 * (n.rows + n.pages + 1) }
+
+/// With as much room as they take and no more.
+fn Opened.sized(n: Size, common: bool = false) -> Opened {
+    let open = Opened { piece: 0, prefix: "", common }
+    open.short.reserve(n.short)
+    open.long.reserve(n.lists - n.short)
+    open
+}
+
+fn Segment.pages(s: Segment) -> u64 { (s.docs.to_u64() + 65535) >> 16 }
+
+// Goes through the words with a beginning without keeping any. None if it was stopped.
+priv fn Segment.reckon(s: Segment, prefix: str, longest: u64, stop: () -> bool) -> Option<Size> {
+    let (n, late, size) = (0u64, false, Size { pages: s.pages(), longest })
+    s.dictionary().prefix_headers(prefix) { h, same =>
+        n += 1
+        late = n % LISTS_A_LOOK == 0 && stop()
+        if !same { size.lists += 1; size.add(h.list) }
+        !late
+    }
+    if late { .None } else { .Some(size) }
+}
+
+// Lays out the lists of up to so many rows too.
+priv fn Opened.take_longer(mut open: Opened, longest: u64) {
+    let (all, more) = (std.mem.take(mut open.long), 0u64)
+    for list in all { if list.df <= longest { more += 1 } }
+    open.long.reserve(all.len() - more)
+    for list in all { if list.df <= longest { open.short.push(list); open.held += list.df } else { open.long.push(list) } }
+}
+
+/// Whether another search has laid it out.
+fn Snapshot.has_common(s: Snapshot, piece: u64, prefix: str) -> bool {
+    let id = s.pieces()[piece].id
+    Shared.with_mutex(s.commons) { mut x => x.has(id, piece, prefix) }
+}
+
+/// The layout of a beginning that all searches share, made now if there's none. None if with so many `rows` wanted that doesn't pay, if there's
+/// no room for it, or if it was stopped. It has all lists of the segment, also of words that only removed documents have: another search
+/// may see a state that still has them.
+fn Snapshot.common(s: Snapshot, piece: u64, prefix: str, rows: u64, stop: () -> bool) -> Option<Shared<Opened>> {
+    // One that's there is good for any number of rows.
+    if s.join(piece, prefix) is .Some(open) { return .Some(move open) }
+    let seg = s.segment(piece)
+    let size = s.size_of(piece, prefix, stop) ?? return .None
+    if !pays(size.short, size.rows, seg, rows) { return .None }
+    // The longer ones only save a few looks for each of their rows, so where there's no room for all the short ones come first.
+    let (longest, whole) = (size.longest, size.with_longer())
+    match move (s.ask(piece, prefix, whole, stop)) {
+        .Ok(open) => return .Some(move open),
+        .Err(ours) => if ours { size = whole } else {
+            if size.longer == 0 { return .None }
+            match move (s.ask(piece, prefix, size, stop)) { .Ok(open) => return .Some(move open), .Err(now) => if !now { return .None } }
+            longest = POSTING_BLOCK
+        }
+    }
+    let open = seg.open(s, piece, prefix, Opened.sized(size, true), stop) ?? { s.give_up(piece, prefix); return .None }
+    if longest > POSTING_BLOCK { open.take_longer(longest) }
+    let work: [u32; 128] = [0; 128]
+    if !open.lay_out(seg, mut work, stop) { s.give_up(piece, prefix); return .None }
+    .Some(s.hand_out(move open))
+}
+
+// None if it was stopped.
+fn Snapshot.size_of(s: Snapshot, piece: u64, prefix: str, stop: () -> bool) -> Option<Size> {
+    let id = s.pieces()[piece].id
+    let known: Option<Size> = Shared.with_mutex(s.commons) { mut x =>
+        for r in x.sizes { if r.id == id && r.prefix == prefix { return .Some(r.size) } }
+        .None
+    }
+    if known is .Some(_) { return known }
+    let seg = s.segment(piece)
+    let longest = std.num.max(std.num.min(seg.pages() * s.rows_a_window, MOST_LAID), POSTING_BLOCK)
+    s.expect_words(piece, prefix)
+    let size = seg.reckon(prefix, longest, stop) ?? return .None
+    Shared.with_mutex(s.commons) { mut x =>
+        if x.sizes.len() == MOST_SIZES { let _ = try x.sizes.remove(0) }
+        x.sizes.push(Reckoned { id, prefix: prefix.clone(), size })
+    }
+    .Some(size)
+}
+
+// The layout that another search made, which from then on this one has too.
+priv fn Snapshot.join(s: Snapshot, piece: u64, prefix: str) -> Option<Shared<Opened>> {
+    let id = s.pieces()[piece].id
+    let found: Option<Shared<Opened>> = Shared.with_mutex(s.commons) { mut x => x.join(id, piece, prefix) }
+    let .Some(open) = move found else { return .None }
+    let own = open.share()
+    Shared.with_mutex(s.opened) { mut all => all.laid.push_linear(move own) }
+    .Some(move open)
+}
+
+// Waits for whoever makes it. Without one it says whether this search is to make it, and then it has to `hand_out` that or `give_up`.
+// Otherwise there's no room or it was stopped.
+fn Snapshot.ask(s: Snapshot, piece: u64, prefix: str, size: Size, stop: () -> bool) -> Result<Shared<Opened>, bool> {
+    let id = s.pieces()[piece].id
+    loop {
+        if s.join(piece, prefix) is .Some(open) { return .Ok(move open) }
+        let claim = Shared.with_mutex(s.commons) { mut x => x.claim(id, piece, prefix, size.bytes()) }
+        match claim {
+            .Granted => return .Err(true),
+            .Refused => return .Err(false),
+            .Taken => {}
+        }
+        if stop() { return .Err(false) }
+        Commons.wait(s.commons, id, piece, prefix)
+    }
+}
+
+priv fn Snapshot.hand_out(s: Snapshot, move open: Opened) -> Shared<Opened> {
+    let (id, piece, prefix) = (s.pieces()[open.piece].id, open.piece, open.prefix.clone())
+    let whole = Shared.new(move open)
+    let (kept, own) = (whole.share(), whole.share())
+    let old: Option<Shared<Opened>> = Shared.with_mutex(s.commons) { mut x => x.put(id, piece, prefix, move whole) }
+    release_laid(move old)
+    Shared.with_mutex(s.opened) { mut all => all.laid.push_linear(move kept) }
+    own
+}
+
+fn Snapshot.give_up(s: Snapshot, piece: u64, prefix: str) { Commons.let_go(s.commons, s.pieces()[piece].id, piece, prefix) }
