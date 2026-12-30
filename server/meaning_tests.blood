@@ -21,6 +21,13 @@ test "without ranking rules only what's on the page or before it takes others wi
             let got = answer_to(app, e, "/indexes/x/search", "{\"vector\":[1.0],\"hybrid\":{\"embedder\":\"e\",\"semanticRatio\":1.0},\"distinct\":\"n\",\"rankingScoreThreshold\":0.5,\"hitsPerPage\":$n}")
             assert member(got, "totalHits").as_u64() == .Some(total)
         }
+        let body = r#"{"vector":[1.0],"hybrid":{"embedder":"e","semanticRatio":1.0},"limit":2}"#
+        let mixed = r#"{"q":"absent","vector":[1.0],"hybrid":{"embedder":"e","semanticRatio":0.8},"offset":1,"limit":2}"#
+        assert member(answer_to(app, e, "/indexes/x/search", mixed), "semanticHitCount").as_u64() == .Some(0)
+        assert member(answer_to(app, e, "/indexes/x/search", body), "semanticHitCount").as_u64() == .Some(0)
+        e.set_features(sic.tasks.Features { legacy_search: .Some(true) })?
+        assert member(answer_to(app, e, "/indexes/x/search", body), "semanticHitCount").as_u64() == .Some(2)
+        assert member(answer_to(app, e, "/indexes/x/search", mixed), "semanticHitCount").as_u64() == .Some(2)
     }
 }
 
@@ -43,6 +50,10 @@ test "values are counted of all that are close enough, unless a page holds as ma
             let .Object { keys, .. } = member(member(got, "facetDistribution"), "id") else { assert false; return }
             assert std.text.join([keys[i].clone() for i in 0..keys.len()], " ") == counted
         }
+        e.set_features(sic.tasks.Features { legacy_search: .Some(true) })?
+        let got = answer_to(app, e, "/indexes/x/search", r#"{"vector":[1,0],"hybrid":{"embedder":"e","semanticRatio":1},"rankingScoreThreshold":0.7,"facets":["id"],"page":2,"hitsPerPage":1}"#)
+        assert member(got, "totalHits").as_u64() == .Some(2)
+        assert member(member(got, "facetDistribution"), "id").encode() == r#"{"1":1,"3":1,"5":1}"#
     }
 }
 
@@ -170,5 +181,105 @@ test "an embedder that doesn't answer is only asked again in the time that's lef
             asked.push(http.ClientStubCtrl.request_count() - before)
         }
         assert asked[0] > 1 && asked[1] == 1
+    }
+}
+
+test "numbered pages count the filtered union of word and vector hits before taking the page" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        let rng = std.rand.seeded(seed)
+        let app = App.new(Options {})?
+        defer App.close(move app)
+        let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+        defer sic.tasks.Engine.close(move e)
+        let settings = std.json.Value.parse(r#"{"searchableAttributes":["title"],"filterableAttributes":["live","g","id"],"embedders":{"e":{"source":"userProvided","dimensions":2}}}"#)?
+        let _ = e.enqueue(.Configure { index: "x", settings, reset: false, new_index: true }, .None)?
+        // The first two share a. Losing the second must leave b free in the next segment.
+        let groups: Vec<Vec<str>> = [["a"], ["a", "b"], ["b"]]
+        for i in 0..rng.below(8) { groups.push(["g${rng.below(4)}"]) }
+        let n = groups.len()
+        let docs: Vec<str> = []
+        for i in 0..n {
+            let title = if i == 0 { "red" } else { "blue" }
+            docs.push("{\"id\":$i,\"live\":true,\"title\":\"$title\",\"g\":${std.json.encode(groups[i])},\"_vectors\":{\"e\":[1,0]}}")
+        }
+        // One more by words alone, one without a vector and one excluded from both searches.
+        docs.push("{\"id\":$n,\"live\":true,\"title\":\"red\",\"g\":\"c\",\"_vectors\":{\"e\":[-1,0]}}")
+        docs.push("{\"id\":${n + 1},\"live\":true,\"title\":\"blue\",\"g\":\"d\",\"_vectors\":{\"e\":null}}")
+        docs.push("{\"id\":${n + 2},\"live\":false,\"title\":\"red\",\"g\":\"e\",\"_vectors\":{\"e\":[1,0]}}")
+        for (from, to) in [(0u64, 2u64), (2, docs.len())] {
+            let file = e.new_file()
+            std.sys.Fs.write_atomic(file, std.bytes.of_str(std.text.join(docs[from..to].to_vec(), "\n")))?
+            let _ = e.enqueue(.Add { index: "x", file, count: to - from, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+            while e.step()? {}
+        }
+        for mixed in [false, true] {
+            let ratio = if mixed { "0.8" } else { "1.0" }
+            for distinct in [false, true] {
+                let wanted: Vec<u64> = []
+                for i in 0..n {
+                    if distinct && wanted.any({ j => groups[j].any({ key => groups[i].contains(key) }) }) { continue }
+                    wanted.push(i)
+                }
+                if mixed { wanted.push(n) }
+                let unique = if distinct { ",\"distinct\":\"g\"" } else { "" }
+                let ask = "\"q\":\"red\",\"filter\":\"live = true\",\"vector\":[1,0],\"hybrid\":{\"embedder\":\"e\",\"semanticRatio\":$ratio},\"rankingScoreThreshold\":0.6$unique"
+                let total = wanted.len()
+                for (page, size) in [(1u64, 2u64), (2, 1), (1 + rng.below(total), 1 + rng.below(4)), (total, 1), (total + 1, 1)] {
+                    let got = answer_to(app, e, "/indexes/x/search", "{$ask,\"page\":$page,\"hitsPerPage\":$size,\"facets\":[\"id\"]}")
+                    let lo = std.num.min(total, (page - 1) * size)
+                    let hi = std.num.min(total, page * size)
+                    let ids = [member(h, "id").as_u64() ?? 999 for h in items_of(member(got, "hits"))]
+                    assert ids == wanted[lo..hi].to_vec()
+                    assert member(got, "totalHits").as_u64() == .Some(total)
+                    assert member(got, "totalPages").as_u64() == .Some((total + size - 1) / size)
+                    assert member(got, "semanticHitCount").as_u64() == .Some([i for i in ids if i < n].len())
+                    let facet = member(member(got, "facetDistribution"), "id")
+                    for i in 0..docs.len() { assert member(facet, "$i").as_u64() == (if wanted.contains(i) { .Some(1u64) } else { .None }) }
+                }
+                // An estimate still includes unchecked low scores, but not another a after the first hit.
+                let first = answer_to(app, e, "/indexes/x/search", "{$ask,\"limit\":1}")
+                let estimate = if distinct { n + 1 } else { n + 2 }
+                assert member(first, "estimatedTotalHits").as_u64() == .Some(estimate)
+                let last = answer_to(app, e, "/indexes/x/search", "{$ask,\"offset\":1,\"limit\":20}")
+                assert member(last, "estimatedTotalHits").as_u64() == .Some(total)
+                assert [member(h, "id").as_u64() ?? 999 for h in items_of(member(last, "hits"))] == wanted[1..].to_vec()
+            }
+        }
+    }
+}
+
+test "legacy vector searches skip before ranking and hybrid searches skip at the merge" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        let app = App.new(Options {})?
+        defer App.close(move app)
+        let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+        defer sic.tasks.Engine.close(move e)
+        let settings = std.json.Value.parse(r#"{"filterableAttributes":["g"],"embedders":{"e":{"source":"userProvided","dimensions":2}}}"#)?
+        let _ = e.enqueue(.Configure { index: "x", settings, reset: false, new_index: true }, .None)?
+        let docs: Vec<str> = [r#"{"id":0,"title":"red","g":"a","_vectors":{"e":[1,0]}}"#, r#"{"id":1,"title":"blue","g":"a","_vectors":{"e":[0.8,0.6]}}"#,
+            r#"{"id":2,"title":"red","g":"b","_vectors":{"e":[0.6,0.8]}}"#]
+        let file = e.new_file()
+        std.sys.Fs.write_atomic(file, std.bytes.of_str(std.text.join(docs, "\n")))?
+        let _ = e.enqueue(.Add { index: "x", file, count: docs.len(), primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+        while e.step()? {}
+        for legacy in [false, true] {
+            if legacy { e.set_features(sic.tasks.Features { legacy_search: .Some(true) })? }
+            let ask = "\"vector\":[1,0],\"distinct\":\"g\",\"facets\":[\"g\"]"
+            for (offset, limit) in [(2u64, 1u64), (3, 1), (1, 0)] {
+                let got = answer_to(app, e, "/indexes/x/search", "{$ask,\"hybrid\":{\"embedder\":\"e\",\"semanticRatio\":1},\"filter\":\"g = a\",\"offset\":$offset,\"limit\":$limit}")
+                let total = if legacy && (offset > 2 || limit == 0) { 2u64 } else { 1u64 }
+                assert member(got, "hits").encode() == "[]"
+                assert member(got, "estimatedTotalHits").as_u64() == .Some(total)
+                assert member(member(member(got, "facetDistribution"), "g"), "a").as_u64() == .Some(total)
+            }
+            let got = answer_to(app, e, "/indexes/x/search", "{$ask,\"q\":\"red\",\"hybrid\":{\"embedder\":\"e\",\"semanticRatio\":0.8},\"page\":2,\"hitsPerPage\":1}")
+            assert [member(h, "id").as_u64() ?? 999 for h in items_of(member(got, "hits"))] == [2u64]
+            let total = if legacy { 1u64 } else { 2u64 }
+            assert member(got, "totalHits").as_u64() == .Some(total)
+            assert member(got, "totalPages").as_u64() == .Some(total)
+            assert member(got, "semanticHitCount").as_u64() == .Some(1)
+            let facet = member(member(got, "facetDistribution"), "g")
+            assert member(facet, "a").is_null() == legacy && member(facet, "b").as_u64() == .Some(1)
+        }
     }
 }
