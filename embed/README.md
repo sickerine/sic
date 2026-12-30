@@ -58,7 +58,7 @@ The programs in [conformance/embed](../conformance/embed) compare with the origi
 Python with `transformers`, and models downloaded beforehand.
 
 ```sh
-blood build --release sic.embed.main -o "$work/embed"
+blood build --release sic.programs.embed.main -o "$work/embed"
 python3 conformance/embed/pieces.py "$work/embed" "$model/tokenizer.json"
 python3 conformance/embed/encoder.py "$work/embed" "$model"
 python3 conformance/embed/servers.py "$work/sic-server" "$work/meilisearch" 150 sentence-transformers/all-MiniLM-L6-v2

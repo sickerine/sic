@@ -3,7 +3,7 @@
 usage: compare.py ORACLE TEXT KIND [--seed N] [--count N] [--show N] [--only SCRIPT] [--without NAMES] [FILE...]
 
 ORACLE prints charabia's answers and TEXT ours, for the same requests: they are what is built from
-oracle/ and from text/main.blood. KIND is one of:
+oracle/ and from sic.programs.text.main. KIND is one of:
   points    every code point, alone and between letters
   random    random text of every script, with random settings and languages
   words     words from files, one per line and with a tab, a comma or a number after it: together
