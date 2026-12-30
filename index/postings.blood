@@ -115,7 +115,7 @@ pub fn Snapshot.positions(s: Snapshot, word: str, doc: u32) -> Vec<Position> {
 
 // How many lists or records of a prefix to read between two looks at the clock. Each can be a read from the disk.
 const LISTS_A_LOOK: u64 = 128
-// Counting so many rows takes a millisecond, and so many steps of a sort half of one.
+// Counting so many rows takes a millisecond, going past them for others a few, and so many steps of a sort half of one.
 priv const ROWS_A_LOOK: u64 = 1 << 20
 const STEPS_A_LOOK: u64 = 1 << 16
 priv const WALKED_LISTS: u64 = 32
@@ -846,21 +846,24 @@ fn Opened.pages(open: Opened, first: u64, last: u64) -> [u64] from { open } {
     open.uses[if first == 0 { 0 } else { open.ends[first - 1] }..open.ends[last]]
 }
 
-// Visits what's laid out of the rows from `first` until before `limit`, as long as it's told to go on. False if it wasn't. In the compact
-// form each comes with its place there in the lower half, and those of a page lie in several blocks, of which the last one comes first.
+// Visits what's laid out of the rows from `first` until before `limit`, and is told whether each is wanted. In the compact form it comes with
+// its place there in the lower half, and those of a page lie in several blocks, of which the last one comes first. A wanted row takes as
+// long as thousands that are only passed, so it counts as many until the next look at the time. False if it was stopped.
 @inline(always)
-priv fn Opened.each_use(open: Opened, first: u32, limit: u32, visit: (u64) -> bool) -> bool {
-    let compact = open.is_compact()
+priv fn Opened.each_use(open: Opened, first: u32, limit: u32, stop: () -> bool, visit: (u64) -> bool) -> bool {
+    let (compact, passed) = (open.is_compact(), 0u64)
     for page in (first >> 16).to_u64()..((limit - 1) >> 16).to_u64() + 1 {
         let (start, end) = (if compact || page == 0 { 0 } else { open.ends[page - 1] }, open.ends[page])
         while end != start {
-            let from = if compact { (end - 1) & ~(BLOCK_ROWS - 1) } else { start }
+            if passed >= ROWS_A_LOOK { passed = 0; if stop() { return false } }
+            let from = if compact { (end - 1) & ~(BLOCK_ROWS - 1) } else { std.num.max(start, end.saturating_sub(LISTS_A_LOOK)) }
             for i in from..end {
                 let use = if compact { (((page << 16) | open.compact.rows[i].to_u64()) << 32) | i } else { open.uses[i] }
                 let row = (use >> 32).to_u32()
-                if row >= first && row < limit && !visit(use) { return false }
+                if row >= first && row < limit && visit(use) { passed += ROWS_A_LOOK / LISTS_A_LOOK }
             }
-            end = if compact { open.compact.before[from / BLOCK_ROWS].to_u64() * BLOCK_ROWS } else { start }
+            passed += end - from
+            end = if compact { open.compact.before[from / BLOCK_ROWS].to_u64() * BLOCK_ROWS } else { from }
         }
     }
     true
@@ -869,13 +872,14 @@ priv fn Opened.each_use(open: Opened, first: u32, limit: u32, visit: (u64) -> bo
 priv fn Opened.bitmap(open: Opened, s: Segment, start: u32, end: u64, mut result: [u64]) {
     let x = s.extent(start, end)
     if x.is_empty() { return }
-    let _ = open.each_use(x.first, x.limit) { use =>
+    // It's a page or two.
+    let _ = open.each_use(x.first, x.limit, { => false }) { use =>
         let row = (use >> 32).to_u32()
         if s.alive(row) {
             let bit = (s.global(row) - start).to_u64()
             result[bit >> 6] |= 1u64 << (bit & 63)
         }
-        true
+        false
     }
     let late = false
     if s.has_deletions() {
@@ -895,7 +899,7 @@ fn Opened.list_of(open: Opened, use: u64) -> u64 { if open.is_compact() { open.c
 fn Opened.list(open: Opened, s: Segment, i: u64) -> List { if open.is_compact() { open.compact.list(s.dictionary(), i) } else { open.short[i] } }
 
 // The lists that the next scan reads the positions of: the short ones that have one of the chosen documents, and all long ones.
-priv fn Opened.expect(open: Opened, disk: Snapshot, s: Segment, first: u32, limit: u32, base: u64, bits: [u64]) {
+priv fn Opened.expect(open: Opened, disk: Snapshot, s: Segment, first: u32, limit: u32, base: u64, bits: [u64], stop: () -> bool) {
     let docs: Vec<u32> = []
     for i in 0..bits.len {
         let mask = bits[i]
@@ -905,10 +909,11 @@ priv fn Opened.expect(open: Opened, disk: Snapshot, s: Segment, first: u32, limi
     if !open.long.is_empty() { disk.leave_word([Listed { piece: open.piece, list: l, tag: 1 } for l in open.long[..std.num.min(open.long.len(), MOST_LISTS)]], docs, true, .Nothing) }
     if open.ends.is_empty() { return }
     let used: Vec<u64> = []
-    let _ = open.each_use(first, limit) { use =>
+    let whole = open.each_use(first, limit, { => stop() }) { use =>
         if selected(bits, s.global((use >> 32).to_u32()).to_u64() - base) { used.push(open.list_of(use)) }
-        true
+        false
     }
+    if !whole { return }
     used.sort_unstable()
     used.dedup()
     // More at once would be taken for lists of which most have nothing.
@@ -941,14 +946,11 @@ priv fn Opened.scan(open: Opened, disk: Snapshot, s: Segment, start: u32, end: u
     if x.is_empty() { return true }
     let (first, limit) = (x.first, x.limit)
     if !open.ends.is_empty() && pays(if open.is_compact() { open.compact.lists } else { open.short.len() }, open.held, s, selected_rows(s, start, end, bits)) {
-        if bits.len() != 0 && disk.ahead().cold { open.expect(disk, s, first, limit, base, bits) }
-        let hits = 0u64
-        let whole = open.each_use(first, limit) { use =>
+        if bits.len() != 0 && disk.ahead().cold { open.expect(disk, s, first, limit, base, bits, { => stop() }) }
+        let whole = open.each_use(first, limit, { => stop() }) { use =>
             let row = (use >> 32).to_u32()
             let doc = s.global(row).to_u64()
-            if !selected(bits, doc - base) || !s.alive(row) { return true }
-            hits += 1
-            if hits % LISTS_A_LOOK == 0 && stop() { return false }
+            if !selected(bits, doc - base) || !s.alive(row) { return false }
             let c = if open.is_compact() { open.at_row(s, use, 1) } else { open.at_use(s, use, 1) }
             c.doc = doc
             hit(c, s)
