@@ -592,7 +592,8 @@ class Maker:
             body["federation"] = federation
             for query in queries:
                 if self.chance(0.4):
-                    query["federationOptions"] = self.parts({"weight": self.pick(0, 0.5, 1, 2.5)}, 0.95)
+                    # From 2 on Meilisearch no longer takes equal scores of two servers for equal, see not-tested.md, part 3.
+                    query["federationOptions"] = self.parts({"weight": self.pick(0, 0.5, 1, 1.5 if self.network else 2.5)}, 0.95)
                 if self.chance(self.wanted(0.12 if self.network else 0.02, "queryPosition")):
                     query.setdefault("federationOptions", {})["queryPosition"] = self.pick(0, 1, 8)
                 if self.network and self.chance(0.8):
