@@ -3,11 +3,12 @@ namespace sic.index
 // Ranking can't reach the disk. Where it learns the places of many reads at once, it leaves word for a thread that can,
 // which asks for all of them while ranking waits for the first. Nothing depends on whether anybody follows a hint.
 
-/// What a search is about to read.
+/// A request to the disk workers, usually for what a search is about to read.
 pub struct Upcoming {
     /// The directory of the store it's about.
     pub dir: str
     priv generation: u64
+    priv cleanup: bool = false
     // These lists, all of them or where they have the documents, and then also the positions there.
     priv lists: Vec<Listed> = []
     priv positions: bool = false
@@ -15,14 +16,16 @@ pub struct Upcoming {
     // The lists from the first of these documents to the last, with all that's between them. The same goes for positions and ends.
     priv between: bool = false
     priv rows: RowPart = .Nothing
-    // It's about the edits and cuts of these words, and nothing else. `pairs` is as for `prefetch_spellings`, and by `until` it's too late.
+    // It's about the edits and cuts of these words, and nothing else. By `until` it's too late.
     priv words: Vec<ReadWord> = []
-    priv pairs: bool = false
+    /// Whether the halves of these words are counted next to each other, as for `prefetch_spellings`.
+    pub pairs: bool = false
+    // Also bounds work across windows when a search replays records.
     priv until: u64 = 0
     // The search that left it had found pages missing before.
     priv sure: bool = false
     // These stretches of the words of a segment, wherever they are in it.
-    priv stretches: Option<(u64, Vec<(u64, u64)>)> = .None
+    stretches: Option<(u64, Vec<(u64, u64)>)> = .None
     // It's about the models of the records that the search shows, and nothing else.
     priv models: bool = false
     // The lengths of the documents in these rows of a segment, for ranking.
@@ -30,6 +33,12 @@ pub struct Upcoming {
     // Only these rows of them, if any are named.
     priv sized: Vec<u32> = []
 }
+
+/// Wakes a disk worker to remove the files of interrupted joins.
+pub fn Upcoming.cleanup() -> Upcoming { Upcoming { dir: "", generation: 0, cleanup: true } }
+
+/// Whether this is about removing files rather than reading them.
+pub fn Upcoming.clears(h: Upcoming) -> bool { h.cleanup }
 
 // What's read of the documents besides the lists: where their fields end, that with how many words each field has, or their records.
 @derive(Copy)
@@ -108,9 +117,9 @@ const USELESS: u64 = 8
 
 /// Leaves hints here from now on.
 pub fn Store.hinting(move s: Store, move to: std.sync.Sink<Upcoming>) -> Store {
-    let Store { dir, pool, writer, stops, logged, hints, large_join, group_after } = move s
+    let Store { dir, pool, writer, stops, holding, commons, logged, hints, large_join, group_after } = move s
     drop_sink(move hints)
-    Store { dir, pool: move pool, writer: move writer, stops: move stops, logged, hints: .Some(move to), large_join, group_after }
+    Store { dir, pool: move pool, writer: move writer, stops: move stops, holding: move holding, commons: move commons, logged, hints: .Some(move to), large_join, group_after }
 }
 
 fn share_sink(s: view Option<std.sync.Sink<Upcoming>>) -> Option<std.sync.Sink<Upcoming>> { if s is .Some(x) { .Some(x.share()) } else { .None } }
@@ -170,7 +179,7 @@ pub fn Store.follow(s: Store, h: Upcoming, mut useless: u64) needs { std.sys.Fs 
         }
     } else if !(h.rows is .Nothing) {
         let rows = now.state.rows_of(h.docs)
-        now.state.prefetch_rows(mut rows, h.rows, mut a)
+        now.state.prefetch_rows(mut rows, h.rows, mut a, h.until)
     }
     useless = if before is .Some(n) && fetched() == .Some(n) { useless + 1 } else { 0 }
 }
@@ -201,27 +210,29 @@ fn Snapshot.ask_for_lists(s: Snapshot, h: Upcoming, mut a: Ahead) needs { std.sy
                 let at = s.state.files[l.piece].sections.words + l.list.places
                 reads.push(Read { piece: l.piece, start: at, end: at + size })
             }
-        } else { reads.push(Read { piece: l.piece, start, end: start + std.num.min(l.list.blocks() * l.list.width.to_u64(), WHOLE_LIST) }) }
+        } else { reads.push(Read { piece: l.piece, start, end: start + std.num.min(l.list.skips(), WHOLE_LIST) }) }
     }
     s.state.request(mut reads, mut a, 4096)
     reads.clear()
     let (rows, piece): (Vec<u32>, u64) = ([], std.u64.MAX)
     for l in h.lists {
-        if l.list.df <= POSTING_BLOCK { continue }
+        let list = l.list
+        if list.df <= POSTING_BLOCK { continue }
         let seg = s.segment(l.piece)
         let b = seg.words()
+        if !list.open(b) { continue }
         let base = s.state.files[l.piece].sections.words
         if h.docs.is_empty() {
-            let last = l.list.block_bytes(b, l.list.blocks() - 1).1
-            reads.push(Read { piece: l.piece, start: base + l.list.offsets(b, 0).0, end: base + last })
+            let last = list.block_bytes(b, list.blocks() - 1).1
+            reads.push(Read { piece: l.piece, start: base + list.offsets(b, 0).0, end: base + last })
             continue
         }
         if h.between {
-            let first = l.list.jump(b, 0, seg.lower_bound(h.docs[0]))
-            if first == l.list.blocks() { continue }
-            let last = std.num.min(l.list.jump(b, first, seg.lower_bound(h.docs[h.docs.len() - 1])), l.list.blocks() - 1)
-            reads.push(Read { piece: l.piece, start: base + l.list.block_bytes(b, first).0, end: base + l.list.block_bytes(b, last).1 })
-            if h.positions { reads.push(Read { piece: l.piece, start: base + l.list.block_places(b, first).0, end: base + l.list.block_places(b, last).1 }) }
+            let first = list.jump(b, 0, seg.lower_bound(h.docs[0]))
+            if first == list.blocks() { continue }
+            let last = std.num.min(list.jump(b, first, seg.lower_bound(h.docs[h.docs.len() - 1])), list.blocks() - 1)
+            reads.push(Read { piece: l.piece, start: base + list.block_bytes(b, first).0, end: base + list.block_bytes(b, last).1 })
+            if h.positions { reads.push(Read { piece: l.piece, start: base + list.block_places(b, first).0, end: base + list.block_places(b, last).1 }) }
             continue
         }
         if l.piece != piece {
@@ -232,13 +243,13 @@ fn Snapshot.ask_for_lists(s: Snapshot, h: Upcoming, mut a: Ahead) needs { std.sy
         // Thousands of documents in thousands of lists: each block is looked at once, not each document.
         let (block, at) = (0u64, 0u64)
         while at < rows.len() {
-            block = l.list.jump(b, block, rows[at])
-            if block == l.list.blocks() { break }
-            at = beyond(rows, at, l.list.last_row(b, block))
-            let (x, y) = l.list.block_bytes(b, block)
+            block = list.jump(b, block, rows[at])
+            if block == list.blocks() { break }
+            at = beyond(rows, at, list.last_row(b, block))
+            let (x, y) = list.block_bytes(b, block)
             reads.push(Read { piece: l.piece, start: base + x, end: base + y })
             if h.positions {
-                let (x, y) = l.list.block_places(b, block)
+                let (x, y) = list.block_places(b, block)
                 reads.push(Read { piece: l.piece, start: base + x, end: base + y })
             }
         }
@@ -271,16 +282,46 @@ fn Snapshot.expect_stretches(s: Snapshot, piece: u64, move all: Vec<(u64, u64)>)
     s.tell(Upcoming { dir: s.state.dir.clone(), generation: s.generation(), stretches: .Some((piece, move all)) })
 }
 
+// Says that this search is about to go through all words that begin so, if the store is cold. Only the first time, however often it does.
+fn Snapshot.expect_words(s: Snapshot, piece: u64, prefix: str) {
+    let d = s.segment(piece).dictionary()
+    if !s.ahead().cold || d.count == 0 { return }
+    let new = Shared.with_mutex(s.opened) { mut all =>
+        if all.asked.any({ x => x.0 == piece && x.1 == prefix }) { return false }
+        all.asked.push((piece, prefix.clone()))
+        true
+    }
+    if new { s.expect_stretches(piece, d.words_with(prefix)) }
+}
+
+// The same for some of each segment, and leaves none of them.
+fn Snapshot.expect_all(s: Snapshot, mut all: Vec<Vec<(u64, u64)>>) {
+    for piece in 0..all.len() {
+        // Waiting for one takes no longer than asking for it.
+        if all[piece].len() > 1 { s.expect_stretches(piece, std.mem.replace(mut all[piece], [])) } else { all[piece].clear() }
+    }
+}
+
+// Says that ranking reads next where the fields of these documents end.
+fn Snapshot.expect_ends(s: Snapshot, docs: [u32]) {
+    let at = 0u64
+    while docs.len - at > 1 {
+        let end = std.num.min(docs.len, at + MOST_AHEAD)
+        s.leave_word([], docs[at..end], false, .Ends)
+        at = end
+    }
+}
+
 // Which of these documents, in ascending order, can be in this segment.
 priv fn Snapshot.within(s: Snapshot, piece: u64, docs: [u32]) -> (u64, u64) {
     let p = s.pieces()[piece]
     (docs.partition_point({ d => d < p.first }), docs.partition_point({ d => d <= p.last }))
 }
 
-fn Snapshot.leave_word(s: Snapshot, move lists: Vec<Listed>, docs: [u32], positions: bool, rows: RowPart) {
+fn Snapshot.leave_word(s: Snapshot, move lists: Vec<Listed>, docs: [u32], positions: bool, rows: RowPart, until: u64 = 0) {
     if s.hints is .None { return }
     let some = docs[..std.num.min(docs.len, MOST_AHEAD)].to_vec()
-    s.tell(Upcoming { dir: s.state.dir.clone(), generation: s.generation(), lists, positions, docs: some, rows })
+    s.tell(Upcoming { dir: s.state.dir.clone(), generation: s.generation(), lists, positions, docs: some, rows, until })
 }
 
 // With many waiting already, this one would come too late.
@@ -307,7 +348,7 @@ fn Snapshot.waits_for_rows(s: Snapshot, docs: [u32], part: RowPart, others: bool
         if i == before { continue }
         before = i
         let .Some(p) = s.place(docs[i]) else { continue }
-        let r = s.state.files[p.piece].sections
+        let r: view Sections = s.state.files[p.piece].sections
         let seg = s.segment(p.piece)
         let began = std.perf.now_ns()
         if counts && r.layout.columns != 0 {
@@ -350,6 +391,13 @@ priv fn Snapshot.waits_for_lists(s: Snapshot, total: u64, docs: [u32], positions
         if std.perf.now_ns() - began > WAIT { return true }
     }
     false
+}
+
+/// Whether reading where these documents have the word has to wait for the disk, by a look at a few of them. Unlike `expect_lists` it
+/// asks for nothing.
+pub fn Postings.waits(p: Postings, s: Snapshot, docs: [u32]) -> bool {
+    if s.hints is .None || !std.os.linux() || p.lists.is_empty() { return false }
+    s.waits_for_lists(p.lists.len(), docs, true, false) { i => p.lists[i] }
 }
 
 /// Says that these lists are read next, from one document to another. Like `expect_places` it doesn't look whether they're in memory.
@@ -495,6 +543,9 @@ fn Snapshot.expect_pairs(s: Snapshot, piece: u64, left: List, right: List, from:
     s.tell(Upcoming { dir: s.state.dir.clone(), generation: s.generation(), lists: [Listed { piece, list: left, tag: 0 }, Listed { piece, list: right, tag: 0 }], positions: true, docs, between: true, rows: .Ends })
 }
 
+// A spelling in at most so many documents, all in short lists, asks only for its own.
+priv const FEW_ROWS: u64 = 1024
+
 /// Says that the positions of the documents that `bits` chooses from `start` until before `end` are read next, and that part of
 /// their `rows`. It's for a search that found pages missing before, and doesn't look whether these are.
 fn Postings.expect_places(p: Postings, s: Snapshot, start: u32, end: u64, base: u64, bits: [u64], rows: RowPart) {
@@ -504,7 +555,12 @@ fn Postings.expect_places(p: Postings, s: Snapshot, start: u32, end: u64, base: 
     if lists.is_empty() && rows is .Nothing { return }
     let (from, to) = ((start.to_u64() - base) >> 6, std.num.min(bits.len, (end - base + 63) >> 6))
     let docs: Vec<u32> = []
-    if from < to { push_rows(bits[from..to], base + (from << 6), mut docs) }
+    // A beginning can have hundreds of rare spellings that are read one by one. If each of them asked for all documents chosen, it would
+    // be for the same ones again and again. Its short lists are read whole anyway.
+    if lists.is_empty() && p.summaries.is_empty() && p.df() <= FEW_ROWS {
+        p.ids(s, Window { start, end }, mut docs)
+        docs.retain { doc => (doc.to_u64() - base) >> 6 < bits.len && selected(bits, doc.to_u64() - base) }
+    } else if from < to { push_rows(bits[from..to], base + (from << 6), mut docs) }
     // Waiting for a single position takes no longer than asking for it, but where the fields end takes three waits more.
     if docs.len() > if rows is .Nothing { 1u64 } else { 0 } { s.leave_word(move lists, docs, true, rows) }
 }

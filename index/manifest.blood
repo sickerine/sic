@@ -6,6 +6,7 @@ namespace sic.index
 
 @derive(std.Json)
 struct Manifest {
+    format: u64
     generation: u64
     next: u64
     primary: Option<str>
@@ -20,10 +21,14 @@ struct Manifest {
     mean_bytes: u64 = 0
     docs: u64
     free: u64
+    @std.Json(omit_empty)
+    bits: Option<Removals> = .None
+    @std.Json(omit_empty)
+    later: Vec<Lost> = []
 }
 
 fn Manifest.new() -> Manifest {
-    Manifest { generation: 0, next: 1, primary: .None, settings: Settings {}, names: [], counts: [], pieces: [], docs: 0, free: 0 }
+    Manifest { format: FORMAT, generation: 0, next: 1, primary: .None, settings: Settings {}, names: [], counts: [], pieces: [], docs: 0, free: 0 }
 }
 
 fn io(e: std.sys.IoError) -> Error {
@@ -84,10 +89,30 @@ fn finish_part(path: str, move file: std.sys.AtomicFile, sync: bool = true) need
 
 /// How all files of a folder are written. It goes up with every change that another version can't read, and there's no other
 /// number for that: no version reads what one with another number wrote.
-pub const FORMAT: u64 = 4
+pub const FORMAT: u64 = 8
 
-/// Goes into the checksum of a manifest: "SIC.00" and the number added to the last digit.
-priv fn seed_of(format: u64) -> u64 { 0x3030_2e43_4953 + (format << 40) }
+// The format can still be read when the rest of the manifest has another shape.
+@derive(std.Json)
+priv struct Title { generation: u64, format: u64 = 0 }
+
+priv fn unreadable(body: [u8]) -> Error {
+    if (try std.json.decode_bytes<Title>(body)) is .Ok(t) && t.format != FORMAT { return another_version() }
+    damaged("manifest")
+}
+
+fn Manifest.check_fields(m: Manifest) fails { Error } {
+    if m.format != FORMAT { fail another_version() }
+    if m.counts.len() != m.names.len() || m.names.len() > 65536 || m.free > 1u64 << 32 { fail damaged("manifest fields") }
+}
+
+fn Manifest.decode(body: [u8], dir: str, sum: Option<u64> = .None) -> Manifest needs { std.sys.Fs } fails { Error } {
+    let m = try { std.json.decode_bytes<Manifest>(body)? } catch { _ => fail unreadable(body) }
+    m.check_fields()?
+    // The checksum can depend on the format. In the log the whole frame has already been checked.
+    if sum is .Some(expected) && std.hash.wyhash(body, 0) != expected { fail damaged("manifest") }
+    m.restore_rows(dir)?
+    m
+}
 
 fn Manifest.read(dir: str) -> Manifest needs { std.sys.Fs } fails { Error } {
     let file = "$dir/manifest"
@@ -95,22 +120,18 @@ fn Manifest.read(dir: str) -> Manifest needs { std.sys.Fs } fails { Error } {
     if bytes.len() < 8 { fail damaged("manifest") }
     let body: [u8] = bytes[0..bytes.len() - 8]
     let sum = std.bytes.load_u64_le(bytes, body.len())
-    if std.hash.wyhash(body, seed_of(FORMAT)) != sum {
-        for other in 0..100u64 { if std.hash.wyhash(body, seed_of(other)) == sum { fail another_version() } }
-        fail damaged("manifest checksum")
-    }
-    let m = try { std.json.decode_bytes<Manifest>(body)? } catch { _ => fail damaged("manifest") }
-    if m.counts.len() != m.names.len() || m.names.len() > 65536 || m.free > 1u64 << 32 { fail damaged("manifest fields") }
-    m
+    Manifest.decode(body, dir, .Some(sum))?
 }
 
 // Failure keeps the old manifest. A returned error means the rename succeeded
 // but the directory sync failed. Live readers must still see the new files.
-fn Manifest.save(m: Manifest, dir: str, new_files: bool = false, again: bool = false) -> Option<Error> needs { std.sys.Fs } fails { Error } {
-    if new_files { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { e => fail io(e) } }
+fn Manifest.save(mut m: Manifest, dir: str, new_files: bool = false, again: bool = false) -> Option<Error> needs { std.sys.Fs } fails { Error } {
+    let next = m.next
+    let text = m.whole(dir, false)?
+    if new_files || m.next != next { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { e => fail io(e) } }
     let bytes = std.bytes.Bytes.new()
-    bytes.push_str(std.json.encode(m))
-    let sum = std.hash.wyhash(bytes, seed_of(FORMAT))
+    bytes.push_str(text)
+    let sum = std.hash.wyhash(bytes, 0)
     bytes.push_u64_le(sum)
     let file = try { std.sys.AtomicFile.create("$dir/manifest", 420)? } catch { e => fail io(e) }
     if (try file.write_all(bytes)) is .Err(e) {
@@ -130,6 +151,7 @@ fn Manifest.save(m: Manifest, dir: str, new_files: bool = false, again: bool = f
 
 linear struct Generation {
     info: Manifest
+    full: Option<Shared<Manifest>> = .None
     dir: str
     files: Vec<MappedPiece>
     assets: Vec<std.ReadMap> = []
@@ -142,6 +164,8 @@ linear struct Generation {
     // Whether the places of the file that's being read are known to be right in the end, though a line in it may say something else.
     placed: bool = false
     unsynced: Vec<u64> = []
+    // New columns that have no file in the index yet.
+    held: Vec<InMemory> = []
     // The numbers that this commit changes in older segments, for the owner's log.
     renewed: Vec<NewNumbers> = []
 }
@@ -158,13 +182,16 @@ fn Generation.none(dir: str) -> Generation { Generation { info: Manifest.new(), 
 
 /// Turns an older generation into another. Files never change under their number, so those it has stay mapped,
 /// and what's in `checked` isn't compared again.
-fn Generation.renew(move old: Generation, move info: Manifest, checked: [Checked]) -> Generation needs { std.sys.Fs } fails { Error } {
-    let Generation { info: before, dir, files, assets, models, taken, .. } = move old
+fn Generation.renew(move old: Generation, move info: Manifest, checked: [Checked], move full: Option<Shared<Manifest>> = .None) -> Generation needs { std.sys.Fs } fails { Error } {
+    let Generation { info: before, dir, files, assets, models, taken, held, full: previous, .. } = move old
+    release_rows(move previous)
     leave_models(move taken)
+    let kept: Vec<InMemory> = []
     defer files.drain_with { move file => MappedPiece.close(move file) }
     defer assets.drain_with { move file => unmap(move file) }
     defer models.drain_with { move m => close_model(move m) }
-    let state = Generation { info, dir, files: [] }
+    held.drain_with { move h => if info.assets.any({ a => a.id == h.id }) { kept.push_linear(move h) } else { InMemory.close(move h) } }
+    let state = Generation { info, dir, files: [], held: move kept, full: move full }
     errdefer Generation.close(move state)
     for i in 0..state.info.assets.len() {
         let asset = state.info.assets[i].clone()
@@ -191,18 +218,22 @@ fn Generation.renew(move old: Generation, move info: Manifest, checked: [Checked
     state
 }
 
-fn Generation.close(move state: Generation) {
-    let Generation { files, assets, models, taken, .. } = move state
+fn Generation.close(move state: Generation) needs { std.sys.Fs } {
+    let Generation { files, assets, models, taken, held, full, .. } = move state
+    held.drain_with { move h => InMemory.close(move h) }
+    release_rows(move full)
     leave_models(move taken)
     models.drain_with { move m => close_model(move m) }
     assets.drain_with { move file => unmap(move file) }
     files.drain_with { move file => MappedPiece.close(move file) }
 }
 
+@inline(always)
 fn Generation.segment(s: Generation, i: u64) -> Segment {
     let file: [u8] = s.files[i].file.view_of()
     let renewed: [u8] = if s.files[i].renewed is .Some(k) { s.assets[k].view_of() } else { file[0..0] }
-    s.info.pieces[i].view(file, s.files[i].anchors, s.files[i].sections.layout, renewed)
+    let full: Option<view Shared<Manifest>> = match s.full { .Some(m) => .Some(m), .None => .None }
+    s.info.pieces[i].view(file, s.files[i].anchors, s.files[i].sections.layout, renewed, full, i)
 }
 
 @derive(Copy)
@@ -255,26 +286,32 @@ fn Generation.document(s: Generation, doc: u32, components: bool) -> Option<str>
 }
 
 priv fn file_id(name: str) -> Option<u64> {
-    let ext = if name.ends_with(".part") { ".part" } else { ".seg" }
+    let ext = if name.ends_with(".part") { ".part" } else if name.ends_with(".bits") { ".bits" } else { ".seg" }
     let .Ok(stem) = try std.text.strip_suffix(name, ext) else { return .None }
     let id = std.num.parse_u64(stem) ?? 0
     if id == 0 || "$id" != stem { .None } else { .Some(id) }
 }
 
-// The writer still holds the lock. A file can have its final name before
-// joining the candidate manifest. Keep everything an earlier commit may need.
 fn Store.discard(s: Store, move st: Generation) needs { std.sys.Fs } {
-    Generation.close(move st)
-    let next = Shared.with_mutex(s.pool) { mut p => p.info.next }
-    let .Ok(files) = try std.sys.Fs.list(s.dir) else { return }
-    for file in files {
-        let .Some(id) = file_id(file.name) else { continue }
-        if id >= next { let _ = try std.sys.Fs.remove("${s.dir}/${file.name}") }
-    }
+    for path in s.unpublished(move st) { let _ = try std.sys.Fs.remove(path) }
 }
 
-// Only a process exit can leave an AtomicFile between creation and rename.
-priv fn staged(name: str) -> bool {
+// The writer still holds the lock. A file can have its final name before
+// joining the candidate manifest. Keep everything an earlier commit may need.
+fn Store.unpublished(s: Store, move st: Generation) -> Vec<str> needs { std.sys.Fs } {
+    Generation.close(move st)
+    let next = Shared.with_mutex(s.pool) { mut p => p.info.next }
+    let .Ok(files) = try std.sys.Fs.list(s.dir) else { return [] }
+    let out: Vec<str> = []
+    for file in files {
+        let .Some(id) = file_id(file.name) else { continue }
+        if id >= next { out.push("${s.dir}/${file.name}") }
+    }
+    out
+}
+
+/// Whether this name is a temporary index file that never belongs in a snapshot.
+pub fn staged(name: str) -> bool {
     let .Ok(rest) = try std.text.strip_prefix(name, ".") else { return false }
     let pair = rest.split(".blood-tmp-")
     if pair.len() != 2 || (pair[0] != "manifest" && pair[0] != "joining" && file_id(pair[0]) is .None) { return false }
@@ -286,29 +323,31 @@ priv fn staged(name: str) -> bool {
 }
 
 // Removes what a killed process left half written. Call it before this one writes.
-fn clear_staged(dir: str) needs { std.sys.Fs } {
-    let .Ok(files) = try std.sys.Fs.list(dir) else { return }
+fn clear_staged(dir: str) needs { std.sys.Fs } fails { Error } {
+    let files = std.sys.Fs.list(dir) catch { e => fail io(e) }
     for file in files { if staged(file.name) { let _ = try std.sys.Fs.remove("$dir/${file.name}") } }
 }
 
 /// The first number that no file has, whether it's part of the index or left from a commit that never counted.
-fn free_number(dir: str) -> u64 needs { std.sys.Fs } {
+fn free_number(dir: str) -> u64 needs { std.sys.Fs } fails { Error } {
     let next = 0u64
-    for file in std.sys.Fs.list(dir) ?? [] { if file_id(file.name) is .Some(id) { next = std.num.max(next, id + 1) } }
+    for file in std.sys.Fs.list(dir) catch { e => fail io(e) } { if file_id(file.name) is .Some(id) { next = std.num.max(next, id + 1) } }
     next
 }
 
 // Unlink only our own numbered files. Readers of a retired file keep its mapping until close.
 // `saved` is the manifest on disk if it's an older one, which needs its files too.
-fn Manifest.collect(m: Manifest, dir: str, durable: bool = true, saved: Option<Manifest> = .None) needs { std.sys.Fs } {
-    let .Ok(files) = try std.sys.Fs.list(dir) else { return }
+fn Manifest.collect(m: Manifest, dir: str, durable: bool = true, saved: Option<Manifest> = .None) needs { std.sys.Fs } fails { Error } {
+    let files = std.sys.Fs.list(dir) catch { e => fail io(e) }
     let synced = durable
     let keep: Map<u64, bool> = Map.new()
     for p in m.pieces { keep.insert(p.id, true) }
     for a in m.assets { keep.insert(a.id, true) }
+    if m.bits is .Some(file) { keep.insert(file.id, true) }
     if saved is .Some(old) {
         for p in old.pieces { keep.insert(p.id, true) }
         for a in old.assets { keep.insert(a.id, true) }
+        if old.bits is .Some(file) { keep.insert(file.id, true) }
     }
     for file in files {
         let .Some(id) = file_id(file.name) else { continue }

@@ -3,7 +3,7 @@
 usage: compare.py MEILISEARCH FORMAT TEXT FOLDER [--seed N] [--documents N] [--queries N] [--show N]
 
 MEILISEARCH is started on a free port with its database in FOLDER, which has to be new or empty.
-FORMAT and TEXT are built from format/main.blood and text/main.blood. What a query looks for is
+FORMAT and TEXT are built from sic.programs.format.main and sic.programs.text.main. What a query looks for is
 worked out here, as far as it goes without typos: its words, words that start with the last one,
 its phrases and synonyms.
 """

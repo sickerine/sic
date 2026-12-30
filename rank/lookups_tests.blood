@@ -89,9 +89,10 @@ test "a filter gives the documents when every word is in too many" (seed: u64) {
                 right = search(s, settings, q)
                 took = std.num.min(took, std.perf.now_ns() - begun)
             }
-            settings.cutoff_ms = .Some(300)
+            let ms = test_cutoff(took)
+            settings.cutoff_ms = .Some(ms)
             for i in 0..30 {
-                q.started = .Some(std.perf.now_ns() + took * i / 25 - 300 * 1_000_000)
+                q.started = .Some(std.perf.now_ns() + took * i / 25 - ms * 1_000_000)
                 let page = search(s, settings, q)
                 assert page.total == right.total && page.hits.len() == right.hits.len()
                 for n in 0..page.hits.len() {
@@ -105,6 +106,278 @@ test "a filter gives the documents when every word is in too many" (seed: u64) {
                 }
             }
             settings.cutoff_ms = .None
+        }
+    }
+}
+
+test "a filter leaves every match for facets across windows even past the last hit" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title"], filterable: ["g"] })
+        let titles = ["red apple", "red apple", "red pear", "redapple pie", "apple red", "green apple", "red apples"]
+        for i in 0..65_836 {
+            if i < 65_236 { batch.put("{\"id\":$i}"); continue }
+            let title = titles[r.below(titles.len())]
+            batch.put("{\"id\":$i,\"title\":\"$title\",\"g\":${r.below(20)}}")
+        }
+        let _ = store.write(batch, 64 << 20)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        settings.maximum = 3
+        let tokenizer = settings.splitter()
+        let rules = sic.filter.Rules.read("[\"g\"]")?
+        let .Some(f) = sic.filter.Filter.read("\"g = 1\"", sic.filter.Features {})? else { std.test.fail_msg("missing filter"); return }
+        let columns = Table { sort: sic.filter.Sort.prepare(snapshot, []), filter: .Some(f.prepare(snapshot, rules)?) }
+        let s: Reader<Table> = Reader { snapshot, tokenizer, columns }
+        for strategy in ["last", "all"] {
+            for text in ["red apple ", "red ap", "redapple pie", "red aplpe", "apple red apple"] {
+                let q = Query { q: text.clone(), strategy: strategy.clone(), offset: r.below(2), limit: 1 + r.below(3) }
+                let (want, expected) = ranked(s, settings, q, true)
+                let got: Vec<u32> = []
+                let (page, found) = matching(s, settings, q) { w, ids =>
+                    for id in ids {
+                        assert id >= w.start && id.to_u64() < w.end
+                        got.push(id)
+                    }
+                }
+                if found is .Some(all) { all.each(snapshot) { _, ids => for id in ids { got.push(id) } } }
+                assert got == expected
+                assert std.json.encode(page) == std.json.encode(want)
+            }
+        }
+    }
+}
+
+test "a dense facet window keeps its bitmap instead of listing every filter match" {
+    // The eight samples of 2,048 rows can all be empty on a filter matching 31 of every 32 rows.
+    for n in 0..8u64 {
+        let bits = Vec.filled<u64>(1024, std.u64.MAX)
+        for i in 0..32 { bits[i] = 0 }
+        let found = Found {}
+        let w = sic.index.Window.new(n)
+        assert !found.take_filter(w, mut bits, 512)
+        assert found.ids.is_empty() && row_count(bits) == 63_488
+        for i in 40..1024 { bits[i] = 0 }
+        assert found.take_filter(w, mut bits, 512)
+        assert bits.is_empty() && found.ids.len() == 512
+        for i in 0..512 { assert found.ids[i] == w.start + 2048 + i.to_u32() }
+    }
+}
+
+test "a filter missed by every sample still gates the hits and all facet contributors" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let b = sic.index.Batch.new()
+        b.settings = .Some(sic.index.Settings { searchable: ["title"], filterable: ["g"] })
+        for i in 0..65_536u64 {
+            let title = if i == 0 || i == 2048 || i == 2049 || i == 63_488 { "red apple" } else { "stone" }
+            let group = if i % 8192 < 2048 { "" } else { ",\"g\":[1,2]" }
+            b.put("{\"id\":${100000 + i},\"title\":\"$title\"$group}")
+        }
+        // Sampling rounds down to a multiple of 128 within a segment. Align it to the bands above.
+        let _ = store.write(b, 512 << 20)?
+        while store.merge(512 << 20)? {}
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        assert snapshot.segments() == 1
+        let settings = Settings.of(snapshot)
+        settings.maximum = 2
+        let tokenizer = settings.splitter()
+        let rules = sic.filter.Rules.read("[\"g\"]")?
+        let .Some(f) = sic.filter.Filter.read("\"g EXISTS\"", sic.filter.Features {})? else { std.test.fail_msg("missing filter"); return }
+        let finder = f.prepare(snapshot, rules)?
+        assert finder.estimate(snapshot) == 0
+        let columns = Table { sort: sic.filter.Sort.prepare(snapshot, []), filter: .Some(finder) }
+        let s: Reader<Table> = Reader { snapshot, tokenizer, columns }
+        let q = Query { q: "red apple ", strategy: "all", offset: 1, limit: 1 }
+        let got: Vec<u32> = []
+        let (page, found) = matching(s, settings, q) { _, ids => for id in ids { got.push(id) } }
+        if found is .Some(all) { all.each(snapshot) { _, ids => for id in ids { got.push(id) } } }
+        let (want, expected) = ranked(s, settings, q, true)
+        assert got == expected && got == [2048u32, 2049, 63_488]
+        assert std.json.encode(page) == std.json.encode(want)
+        assert page.total == 2 && page.hits.len() == 1 && page.hits[0].doc == 2049
+    }
+}
+
+test "one rare word finds the same page across windows as reading every match" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let b = sic.index.Batch.new()
+        b.settings = .Some(sic.index.Settings { searchable: ["title"], filterable: ["g"] })
+        let step = 650 + r.below(300)
+        let rows: Vec<str> = []
+        for i in 0..66000 {
+            let title = if i == 65536 { "ox" } else if i % step == 0 { ["the ox", "ox red", "red ox ox"][r.below(3)] } else { "" }
+            b.put("{\"id\":$i,\"title\":\"$title\",\"g\":${i % 3}}")
+            rows.push(title.clone())
+        }
+        let _ = store.write(b, 64 << 20)?
+        let update = sic.index.Batch.new()
+        update.delete("0")
+        update.put("{\"id\":\"new\",\"title\":\"ox\",\"g\":1}")
+        let _ = store.write(update, 1 << 20)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        let .Some(f) = sic.filter.Filter.read("\"g >= 1\"", sic.filter.Features {})? else { assert false; return }
+        let filter = f.prepare(snapshot, sic.filter.Rules.read("[\"g\"]")?)?
+        for masked in [false, true] {
+            let columns = Table { sort: sic.filter.Sort.prepare(snapshot, []), filter: if masked { .Some(filter.clone()) } else { .None } }
+            let s: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns }
+            // Check membership from the original rows, independently of both ranking paths.
+            let ids: Vec<u32> = [snapshot.number("new") ?? std.u32.MAX]
+            for i in 1..rows.len() {
+                if rows[i].contains("ox") && (!masked || i % 3 != 0) { ids.push(snapshot.number("$i") ?? std.u32.MAX) }
+            }
+            let all = search(s, settings, Query { q: "ox ", limit: 1000 })
+            assert all.total == ids.len() && all.hits.len() == ids.len()
+            for hit in all.hits { assert ids.contains(hit.doc) }
+            for id in ids { assert all.hits.any({ hit => hit.doc == id }) }
+            for strategy in ["last", "all"] {
+                let q = Query { q: "ox ", strategy: strategy.clone(), offset: r.below(4), limit: 1 + r.below(30) }
+                let want = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
+                assert std.json.encode(search(s, settings, q)) == std.json.encode(want)
+            }
+        }
+    }
+}
+
+test "a filter missing every sample leaves the rare word to lead the search" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        // Join equal parts so the sample starts are known even when a write splits.
+        // Half the rows outside each sample pass both tests, 516,096 in all.
+        for part in 0..2u64 {
+            let b = sic.index.Batch.new()
+            if part == 0 { b.settings = .Some(sic.index.Settings { searchable: ["title"], filterable: ["a", "b"] }) }
+            let start = part * 524_288
+            for i in start..start + 524_288 {
+                let a = i % 2
+                let other = if i % 131_072 < 2048 { 1 - a } else { a }
+                let title = if i == 1_048_574 { "ox" } else { "elm" }
+                b.put("{\"id\":$i,\"title\":\"$title\",\"a\":$a,\"b\":$other}")
+            }
+            let _ = store.write(b, 1 << 30)?
+        }
+        while store.merge(1 << 30)? {}
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        assert snapshot.segments() == 1 && snapshot.number("1048574") == .Some(1_048_574)
+        let settings = Settings.of(snapshot)
+        let tokenizer = settings.splitter()
+        let .Some(f) = sic.filter.Filter.read("\"a = 0 AND b = 0\"", sic.filter.Features {})? else { assert false; return }
+        let filter = f.prepare(snapshot, sic.filter.Rules.read("[\"a\",\"b\"]")?)?
+        assert filter.estimate(snapshot) == 0
+        let columns = Table { sort: sic.filter.Sort.prepare(snapshot, []), filter: .Some(move filter) }
+        let s: Reader<Table> = Reader { snapshot, tokenizer, columns }
+        let q = Query { q: "ox ", strategy: "last", limit: 20 }
+        let p = prepared(s, settings, parse(tokenizer, q, settings), Plan {}, true)
+        let job = bucket_plan(s, snapshot, settings, q, move p, rules(settings, q, false), 4096, settings.begin())
+        let drivers = job.plan.drivers(snapshot, true)
+        assert drivers.least[0] == 1 && drivers.costs[0] == 1 && drivers.filter_cost(snapshot, Source.selection(s)) > 1
+        let answer = search(s, settings, q)
+        assert answer.total == 1 && answer.hits.len() == 1 && answer.hits[0].doc == 1_048_574
+        let want = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
+        assert std.json.encode(answer) == std.json.encode(want)
+    }
+}
+
+test "a common opening and two rarer words give the same page as ranking every document" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        // The two words sometimes meet in just a few rows and sometimes in hundreds.
+        let ways = ["healthy animal", "animal healthy", "healthy animals", "healthy young animal", "healthy animals animal", "healthy animalist", "animal healthy animals"]
+        for part in 0..3 {
+            let batch = sic.index.Batch.new()
+            if part == 0 { batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"] }) }
+            for id in part * 800..(part + 1) * 800 {
+                let first = if r.below(5) == 0 { "" } else { "of" }
+                let pair = if id % 5 == 0 { ways[r.below(ways.len())].clone() }
+                    else if id % 61 == 0 { "wild animal" }
+                    else { ["wild", "healthy", "animal", "healthyanimal", "healty animals", "ofhealthy", "wildanimal", "animal health y"][r.below(8)].clone() }
+                let title = ["$first $pair", "$pair $first", "$first", "a $pair"][r.below(4)]
+                batch.put("{\"id\":$id,\"title\":\"$title\",\"body\":\"$first $pair\"}")
+            }
+            if part > 0 { for _ in 0..50 { batch.delete("${r.below(part * 800)}") } }
+            let _ = store.write(batch, 16 << 20)?
+        }
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        let s: Reader<Plain> = Reader { snapshot, tokenizer: settings.splitter(), columns: Plain {} }
+        for text in ["of healthy animal", "of wild animal ", "of wild animal healthy", "of animal healthy", "of healty animal", "of healthyanimal ", "of health y animal ", "of healthyanimals ", "of wild animalist", "of healthy healthy animal"] {
+            let q = Query { q: text.clone(), offset: r.below(12) }
+            settings.cutoff_ms = .None
+            let full = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
+            for timed in [false, true] {
+                settings.cutoff_ms = if timed { .Some(60_000) } else { .None }
+                let answer = search(s, settings, q)
+                assert "$text ${std.json.encode(answer)}" == "$text ${std.json.encode(full)}"
+            }
+        }
+        let q = Query { q: "of healthy animal", offset: r.below(12) }
+        settings.cutoff_ms = .Some(0)
+        let late = search(s, settings, q)
+        let ids: Vec<u32> = []
+        // Without time to rank, the joined word counts alongside the literal in document order.
+        snapshot.union(["of", "ofhealthy"]).ids(snapshot, sic.index.Window.new(0), mut ids)
+        assert late.degraded && late.total == settings.maximum
+        assert [h.doc for h in late.hits] == ids[q.offset..q.offset + q.limit].to_vec()
+    }
+}
+
+test "several common words that few documents have together give the same page as ranking every document, also with a filter" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        let words = ["red", "map", "old", "sea", "fox"]
+        // Every word has too many documents to look the others up from them, and any two have few of them in common.
+        let share = [2 + r.below(2), 3 + r.below(5), 3 + r.below(5), 3 + r.below(5), 3 + r.below(5)]
+        for part in 0..2 {
+            let batch = sic.index.Batch.new()
+            if part == 0 { batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"] }) }
+            for id in part * 1200..(part + 1) * 1200 {
+                let some = [words[i].clone() for i in 0..words.len() if r.below(share[i]) == 0]
+                r.shuffle(mut some)
+                let cut = r.below(some.len() + 1)
+                batch.put("{\"id\":$id,\"title\":\"${std.text.join(some[..cut].to_vec(), " ")}\",\"body\":\"${std.text.join(some[cut..].to_vec(), " x ")}\"}")
+            }
+            if part > 0 { for _ in 0..50 { batch.delete("${r.below(part * 1200)}") } }
+            let _ = store.write(batch, 16 << 20)?
+        }
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        settings.typos = false
+        for turn in 0..12 {
+            // A filter that's asked about a third of the documents.
+            let allowed: Vec<u32> = [id for id in 0..2400u32 if r.below(3) == 0]
+            let filter: Option<sic.filter.Finder> = if turn % 2 == 0 { .None } else { .Some(sic.filter.Finder.of(snapshot, allowed)) }
+            let s: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns: Table { sort: sic.filter.Sort.prepare(snapshot, []), filter } }
+            settings.maximum = [1u64, 20, 100, 1000][r.below(4)]
+            let order = words.to_vec()
+            r.shuffle(mut order)
+            let q = Query { q: std.text.join(order[..3 + r.below(3)].to_vec(), " "), strategy: ["last", "last", "all"][r.below(3)].clone(), limit: 1 + r.below(8), offset: r.below(2) * r.below(4) }
+            settings.cutoff_ms = .None
+            let full = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
+            for timed in [false, true] {
+                settings.cutoff_ms = if timed { .Some(60_000) } else { .None }
+                let answer = search(s, settings, q)
+                assert "${std.json.encode(q)} ${told(s, answer)}" == "${std.json.encode(q)} ${told(s, full)}"
+                assert std.num.min(answer.total, settings.maximum) == std.num.min(full.total, settings.maximum)
+            }
         }
     }
 }

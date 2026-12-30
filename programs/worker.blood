@@ -1,0 +1,94 @@
+namespace sic.programs.worker
+
+// One stream per thread. A request is two little-endian lengths (path plus text, then path), the path
+// of an already prepared model and the text. Only one request can be outstanding on a stream.
+priv fn receive(fd: std.os.Fd, mut packet: std.bytes.Bytes, n: u64) -> bool needs { std.sys.Fs } {
+    while packet.len() < n {
+        if (std.sys.Fs.read_some(fd, mut packet) ?? 0) == 0 { return false }
+    }
+    true
+}
+
+/// Reuse the mapping and scratch space until the next text wants a different file.
+priv fn answer(fd: std.os.Fd, mut packet: std.bytes.Bytes, name: str) -> bool needs { std.sys.Fs } {
+    let source = std.sys.Fs.open(name, .Read) catch { _ => return false }
+    defer std.sys.Fs.close_quiet(move source)
+    let stamp = std.sys.Fs.stat_fd(source) catch { _ => return false }
+    let file = std.sys.Fs.mmap_ro_fd(source) catch { _ => return false }
+    defer { let _ = try std.ReadMap.close(move file) }
+    let model = sic.embed.Encoder.open(file.view_of()) catch { _ => return false }
+    if model.dimensions != sic.embedders.WIDTH { return false }
+    let work = sic.embed.Work.new()
+    let out = Vec.filled<f32>(model.dimensions, 0.0)
+    let bytes = std.bytes.Bytes.with_capacity(model.dimensions * 4)
+    while true {
+        let n = std.bytes.load_u32_le(packet, 0).to_u64()
+        let header = std.bytes.load_u32_le(packet, 4)
+        let names = (header & 0x7FFF_FFFF).to_u64()
+        if n > sic.embedders.MOST_BYTES || names > n || !receive(fd, mut packet, n + 8) || packet.len() != n + 8 { return false }
+        if packet.view_range(8, 8 + names) != std.bytes.of_str(name) { return true }
+        let text = packet.view_range(8 + names, n + 8)
+        if header & sic.embedders.PIECES != 0 {
+            if text.len() % 4 != 0 || text.len() / 4 > model.longest { return false }
+            let ids = [std.bytes.load_u32_le(text, i * 4) for i in 0..text.len() / 4]
+            if !model.embed_ids(move ids, mut work, mut out) { return false }
+        } else {
+            if text.len() > sic.embedders.MOST_TEXT { return false }
+            model.embed(text, mut work, mut out)
+        }
+        // Reuse question buffers, but give the scratch space of a document back at once.
+        if n - names > 1024 { work = sic.embed.Work.new() }
+        bytes.clear()
+        for x in out { bytes.push_u32_le(x.to_bits()) }
+        if (try std.sys.Fs.write_all(fd, bytes)).is_err() { return false }
+        packet.clear()
+        if !receive(fd, mut packet, 8) { return false }
+        // A replacement at the same name must not serve the old model.
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(name))) != .Ok(stamp) { return true }
+    }
+    false
+}
+
+priv fn serve(move fd: std.os.Fd) needs { std.sys.Fs } {
+    defer std.sys.Fs.close_quiet(move fd)
+    let packet = std.bytes.Bytes.new()
+    while receive(fd, mut packet, 8) {
+        let n = (std.bytes.load_u32_le(packet, 4) & 0x7FFF_FFFF).to_u64()
+        if n > sic.embedders.MOST_BYTES || !receive(fd, mut packet, n + 8) { return }
+        let name = std.text.from_utf8_lossy(packet.view_range(8, 8 + n))
+        if !answer(fd, mut packet, name) { return }
+    }
+}
+
+/// The process's input pipe belongs only to the server. Even if it dies before connecting,
+/// EOF ends all threads here, including one still waiting in accept.
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let args = std.os.args()
+        if args.len() != 1 { return }
+        let listener = std.sys.Unix.listen_with_mode(args[0], 32, 384)?
+        defer std.sys.Fs.close_quiet(move listener)
+        let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+        defer Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+        match std.sys.Thread.spawn((), std.sys.Thread.Options {}, { move _ => {
+            let _ = try std.sys.Stdio.read_all_bytes(1)
+            std.sys.Process.exit(0)
+        } }) {
+            .Ok(t) => threads.push_linear(move t)
+            .Err(_) => return
+        }
+        std.sys.Stdio.write_out("!")?
+        for _ in 0..sic.embedders.CONNECTIONS {
+            let fd = std.sys.Unix.accept(listener)?
+            match std.sys.Thread.spawn(move fd, std.sys.Thread.Options {}, { move s => serve(move s) }) {
+                .Ok(t) => threads.push_linear(move t)
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, .. } = move e
+                    std.sys.Fs.close_quiet(move arg)
+                    return
+                }
+            }
+        }
+        std.sys.Stdio.write_out("!")?
+    }
+}

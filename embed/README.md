@@ -37,8 +37,7 @@ model.embed("Represent this sentence for searching relevant passages: $question"
 A model that's rounded when it's prepared multiplies bytes. Each row on its way through the model is
 rounded to 255 steps between its own least and largest number, and the sums are exact, so a text gets the
 same vector, bit by bit, on every processor. The last matrix and what's added or normalised stays in
-single precision. [rounded.blood](rounded.blood) has three ways to multiply, all with the same result, and
-opening a model finds the fastest with a small trial:
+single precision. [rounded.blood](rounded.blood) has three ways to multiply, all with the same result.
 
 | | products at once in one core's register | needs |
 |---|---|---|
@@ -46,9 +45,10 @@ opening a model finds the fastest with a small trial:
 | AVX-512 with VNNI | 64 | `BLOOD_CPU=native` or the processor's name when building |
 | AVX2 | 16, in twice the steps | nothing: the default on x86-64 |
 
-A program can ask whether a processor has AVX-512, but Blood builds all of its functions for the same
-processor. So a release needs two builds for x86-64: the default one, and one with
-`BLOOD_CPU=icelake-server`, which only starts on processors with AVX-512 and VNNI.
+[version.sh](../version.sh) fixes the choice for each release build. On Linux x86-64 the server uses
+AVX2. Only on machines with the full x86-64-v4 instruction set, VNNI and operating system support can
+it start the embedded AVX-512 encoder. Linux Arm and Apple silicon use Arm dot products. When the
+build target is unknown, opening a model compares the best of five small products for each method.
 
 [quality.md](quality.md) compares models and sizes of vectors on scientific papers.
 
@@ -58,7 +58,7 @@ The programs in [conformance/embed](../conformance/embed) compare with the origi
 Python with `transformers`, and models downloaded beforehand.
 
 ```sh
-blood build --release sic.embed.main -o "$work/embed"
+blood build --release sic.programs.embed.main -o "$work/embed"
 python3 conformance/embed/pieces.py "$work/embed" "$model/tokenizer.json"
 python3 conformance/embed/encoder.py "$work/embed" "$model"
 python3 conformance/embed/servers.py "$work/sic-server" "$work/meilisearch" 150 sentence-transformers/all-MiniLM-L6-v2

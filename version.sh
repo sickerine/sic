@@ -21,11 +21,57 @@ name() {
 # Puts the way it's built, a name, its commit and that one's time into the source, or takes them out again.
 write() { lto="$1" at="$2" sha="${3:-\$Format:%H\$}" seconds="${4:-\$Format:%ct\$}" perl -pi -e 's/ LTO: str = "\K[^"]*/$ENV{lto}/; s/ NAME: str = "\K[^"]*/$ENV{at}/; s/ COMMIT: str = r#"\K[^"]*/$ENV{sha}/; s/ SECONDS: str = r#"\K[^"]*/$ENV{seconds}/' "$file"; }
 
+# The server and its encoder may use different instructions on the very same processor.
+tile() {
+  how="$1" perl -pi -e 's/^(priv const BUILT_FOR: .*? = ).*/$1$ENV{how}/' "$(dirname "$0")/embed/rounded.blood"
+}
+
+# Blood takes just one CPU flag. Its native probe can resolve a CPU and features together.
+# Ask clang for exactly what has_avx512_vnni checks, irrespective of the build machine.
+encoder() {
+  tmp=$(mktemp -d) || return 1
+  cat > "$tmp/clang" <<'SH'
+#!/bin/sh
+if [ "$1" = -march=native ]; then
+  shift
+  set -- -march=x86-64-v4 -mavx512vnni "$@"
+  : > "$(dirname "$0")/probed"
+fi
+exec "$SIC_CLANG" "$@"
+SH
+  tile '.Some(.Wide)' &&
+    chmod +x "$tmp/clang" &&
+    SIC_CLANG="${BLOOD_CC:-clang}" BLOOD_CC="$tmp/clang" BLOOD_CPU=native blood build --release $lto sic.programs.worker.main -o "$tmp/encoder" &&
+    test -f "$tmp/probed" &&
+    base64 -w0 "$tmp/encoder" > "$tmp/bytes" &&
+    bytes="$tmp/bytes" perl -pi -e 'if (/^const ENCODER: /) { open my $in, "<", $ENV{bytes} or die $!; my $data = <$in> or die; s/= ""/= "$data"/; }' "$file"
+}
+
+clean() {
+  tile .None
+  write
+  if [ -n "$tmp" ]; then
+    perl -pi -e 's/^const ENCODER: str = ".*"/const ENCODER: str = ""/' "$file"
+    rm -f "$tmp/clang" "$tmp/encoder" "$tmp/probed" "$tmp/bytes"
+    rmdir "$tmp"
+  fi
+}
+
 case $1 in
 --)
   shift; file=$(dirname "$0")/server/version.blood
-  write; trap write EXIT; trap 'exit 130' INT TERM HUP
-  write "$(printf '%s ' "$@" | grep -o -e '--lto [a-z]*')" ${SIC_VERSION:-$(name && git show -s --format='%H %ct')}
+  tmp=; write; trap clean EXIT; trap 'exit 130' INT TERM HUP
+  lto=$(printf '%s ' "$@" | grep -o -e '--lto [a-z]*')
+  write "$lto" ${SIC_VERSION:-$(name && git show -s --format='%H %ct')}
+  case "$(uname -sm) $* " in
+    "Linux x86_64 blood build"*" --release "*"sic.server.main "*) encoder || exit 1;;
+  esac
+  case "${BLOOD_CPU:-default} $(uname -sm) $* " in
+    *" --target"*) tile .None;;
+    "default Linux x86_64 blood build "*) tile '.Some(.Pairs)';;
+    "default Linux aarch64 blood build "*|"default Darwin arm64 blood build "*) tile '.Some(.Arm)';;
+    *) tile .None;;
+  esac || exit 1
   "$@";;
 next) echo "v$next-nightly.$(($(git tag -l "v$next-nightly.*" | sed 's/.*\.//' | sort -n | tail -1) + 1))";;
 list) TZ=UTC git for-each-ref --sort=-v:refname 'refs/tags/v*-nightly.*' --format='%(refname:short)  %(if)%(*objectname)%(then)%(*objectname:short=7)%(else)%(objectname:short=7)%(end)  %(creatordate:format-local:%Y-%m-%d %H:%M)  %(contents:subject)';;

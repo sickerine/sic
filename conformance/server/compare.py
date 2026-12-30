@@ -223,7 +223,9 @@ def spoiled(request, r):
         data = r.choice([data[:i], data + b"x", data[:i] + r.choice([b",", b"}", b"]", b"\"", b"\xff", b"\\", b"\n", b"0", b"-"]) + data[i:], b"", b" ", b"\n" + data])
     elif body is not None:
         headers = r.choice([{}, {"content-type": ""}, {"content-type": "text/plain"}, {"content-type": "application/json; charset=utf-8"}, {"content-type": "text/csv"},
-                            {"content-type": "application/x-ndjson"}, {"content-type": "Application/JSON"}, {"content-type": "nonsense"}])
+                            {"content-type": "application/x-ndjson"}, {"content-type": "Application/JSON"}, {"content-type": "nonsense"},
+                            {"content-type": "application/json+foo"}, {"content-type": "application/vnd.api+json"},
+                            {"content-type": "application/json; charset"}, {"content-type": 'application/json; charset="broken'}])
     else:
         params = dict(params)
         if params and r.random() < 0.8:

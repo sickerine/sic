@@ -12,10 +12,14 @@ struct Drivers {
     least: [u64; 10] = [0; 10]
 }
 
-// `most` is how many documents a window may have to look up one by one, if that's known.
-fn Plan.drivers(p: Plan, disk: sic.index.Snapshot, enabled: bool, most: Option<u64> = .None) -> Drivers {
+// `limit` bounds the documents to look up one by one across all windows.
+fn Plan.drivers(p: Plan, disk: sic.index.Snapshot, enabled: bool, limit: Option<u64> = .None) -> Drivers {
     let d = Drivers {}
-    if !enabled || p.count == 0 || (p.count == 1 && most.is_none()) { return d }
+    if !enabled || p.count == 0 { return d }
+    // A single literal has nothing to intersect, but a short list skips all the empty windows.
+    let alone = p.count == 1 && limit.is_none()
+    if alone && (p.terms.len() != 1 || p.terms[0].forms.len() != 1 || !p.terms[0].forms[0].exact ||
+        p.terms[0].forms[0].phrase || p.cursors.len() != 1 || p.cursors[0].df() > 4096) { return d }
     let counts: Vec<u64> = [c.df() for c in p.cursors]
     let broad = p.cursors.any({ c => c.many() })
     d.slots = Vec.filled<Vec<u64>>(p.count, [])
@@ -32,7 +36,8 @@ fn Plan.drivers(p: Plan, disk: sic.index.Snapshot, enabled: bool, most: Option<u
     // Charge a large union more for checking the same candidates
     // against many lists. Bound the vector of all documents at 1 MiB.
     d.limit = std.num.min(1 << 18, disk.windows() * (if broad { 24 } else { 64 }))
-    if most is .Some(n) { d.limit = disk.windows() * n }
+    if limit is .Some(n) { d.limit = n }
+    if alone && d.costs[0] > d.limit { return Drivers {} }
     let choice = 0u64
     for i in 0..p.count {
         if d.costs[i] < d.costs[choice] { choice = i }
@@ -41,10 +46,26 @@ fn Plan.drivers(p: Plan, disk: sic.index.Snapshot, enabled: bool, most: Option<u
     d
 }
 
+// For one short list, check its documents against the filter. Even a filter that
+// misses every sample can leave most of the index to be listed.
+fn Drivers.filter_cost(d: Drivers, disk: sic.index.Snapshot, selection: Selection) -> u64 {
+    if d.slots.len() > 1 && selection is .Filter(f) { return f.estimate(disk) }
+    GAP
+}
+
 // Documents in order, and for each of the plan's lists a bit for every one that's in it, or nothing if that wasn't looked up.
 struct Found {
     ids: Vec<u32> = []
     lists: Vec<Vec<u64>> = []
+}
+
+// A sample may have missed every match. Leave the bits for the ordinary word pass if
+// this window alone exceeds the budget for all the IDs. Never build a partial list.
+fn Found.take_filter(mut x: Found, w: sic.index.Window, mut bits: Vec<u64>, limit: u64) -> bool {
+    if row_count(bits) > limit { return false }
+    sic.filter.push_documents(bits, w, mut x.ids)
+    bits.clear()
+    true
 }
 
 fn Found.knows(x: Found, slot: u64) -> bool { slot < x.lists.len() && !x.lists[slot].is_empty() }
@@ -147,21 +168,97 @@ fn sparse_filter<S: ?Discard + Source>(s: S, ids: [u32], mut masks: Vec<u64>) {
     }
 }
 
-// For a short posting list, intersect document numbers first. Even
-// without a filter, a page that cannot be filled needs the edit walk.
+/// Looking a document up in an open block of a list, and unpacking one of its rows, in instructions.
+priv const A_LOOK: u64 = 25
+priv const A_ROW: u64 = 8
+
+// Whether this one has the lists of so many words that opening them pays once few documents are left.
+priv fn Plan.unfinished(p: Plan, slot: u64) -> bool { p.cursors[slot].many() || p.cursors[slot].broad() }
+
+// The word that the others are best looked up from, plus one, if that surely takes less than unpacking the lists of all.
+fn Plan.rarest_first(p: Plan, drivers: Drivers, a_block: u64) -> u64 {
+    let pick = GAP
+    for i in 0..p.count {
+        if drivers.slots[i].is_empty() { return 0 }
+        if (pick == GAP || drivers.costs[i] < drivers.costs[pick]) && !drivers.slots[i].any({ slot => p.unfinished(slot) }) { pick = i }
+    }
+    if pick == GAP { return 0 }
+    let rows = drivers.costs[pick]
+    let (apart, whole) = (rows * A_LOOK, rows * A_ROW)
+    for i in 0..p.count {
+        if i == pick { continue }
+        for slot in drivers.slots[i] {
+            if p.unfinished(slot) { continue }
+            let n = p.cursors[slot].df()
+            apart += rows * A_LOOK + std.num.min(rows, n / 128 + 1) * a_block
+            whole += n * A_ROW
+        }
+    }
+    if 3 * apart < 2 * whole { pick + 1 } else { 0 }
+}
+
+// Those of these documents that have a word beginning with this one, which none of them has as it is.
+priv fn Plan.begun(p: Plan, disk: sic.index.Snapshot, word: str, slots: [u64], ids: [u32], lists_a_record: u64) -> Vec<u32> {
+    let some: Vec<u32> = []
+    if slots.any({ slot => p.cursors[slot].many(ids.len * lists_a_record) && !p.cursors[slot].summarized() }) {
+        let read = try disk.replay(ids.to_vec(), word, true, ids.len * 16384) { id, _, _, _, _ =>
+            if some.is_empty() || some[some.len() - 1] != id { some.push(id) }
+        }
+        if read is .Ok(true) { return some }
+        some.clear()
+    }
+    let bits = Vec.filled<u64>(mask_width(ids), 0)
+    for slot in slots { if p.unfinished(slot) { p.cursors[slot].mark_ids(disk, ids, mut bits) } }
+    [ids[i] for i in 0..ids.len if bits[i >> 6] >> (i & 63) & 1 != 0]
+}
+
+// From the documents with the rarest word on, those that have each of the others too. Even without a filter, a page that cannot be
+// filled needs the edit walk. What begins with the last word comes last, and only for those that don't have it as it is.
 fn Plan.sparse_tie<S: ?Discard + Source>(p: Plan, s: S, disk: sic.index.Snapshot, settings: Settings, k: u64, start: u64, mut seen: Intersections, capacity: u64, all: bool, drivers: Drivers, pick: u64) -> bool {
     let required = if all { settings.maximum } else { k }
-    let found = Found {}
-    let range = sic.index.Window { start: 0, end: 1u64 << 32 }
-    found.collect(p, drivers.slots[pick], disk, range)
     let selection = Source.selection(s)
-    if all && selection is .Filter(f) {
-        found.filter(f, disk)
-        if drivers.slots[pick].len() == 1 { seen.kept = .Some(Filtered { slot: drivers.slots[pick][0], ids: found.ids.clone() }) }
+    // Each of those that are left has the first word too, so a page of them is also enough for a total of no more. Then the filter is
+    // only asked about these, and not about all documents around them.
+    let enough = all || settings.maximum <= k
+    let last = GAP
+    for i in 0..p.count { if i != pick && drivers.slots[i].any({ slot => p.unfinished(slot) }) { last = i } }
+    let ids: Vec<u32> = []
+    let open: Vec<u32> = []
+    let windows = disk.windows()
+    // At first as many of the rarest word as it takes for a full tie if they all have the others too, then twice as many each time.
+    let step = if selection is .All { std.num.max(1, windows * capacity / std.num.max(1, drivers.costs[pick])) } else { windows }
+    let done = 0u64
+    while done < windows {
+        let from = done
+        done = std.num.min(windows, done + step)
+        step *= 2
+        let found = Found {}
+        found.collect(p, drivers.slots[pick], disk, sic.index.Window { start: (from << 16).to_u32(), end: if done == windows { 1 << 32 } else { done << 16 } })
+        if enough && selection is .Filter(f) {
+            found.filter(f, disk)
+            if drivers.slots[pick].len() == 1 { seen.kept = .Some(Filtered { slot: drivers.slots[pick][0], ids: found.ids.clone() }) }
+        }
+        if !p.intersect(disk, drivers, pick, p.count, mut found, 0, false, { => settings.over(start) }, false) { return false }
+        if last == GAP { ids.append_copy(found.ids); if ids.len() > std.num.max(capacity, required) && selection is .All { break }; continue }
+        let yes = Vec.filled<u64>(mask_width(found.ids), 0)
+        if !found.ids.is_empty() {
+            for slot in drivers.slots[last] {
+                if p.unfinished(slot) { continue }
+                let bits = found.look(p, disk, slot)
+                for j in 0..yes.len() { yes[j] |= bits[j] }
+            }
+        }
+        for i in 0..found.ids.len() { if yes[i >> 6] >> (i & 63) & 1 != 0 { ids.push(found.ids[i]) } else { open.push(found.ids[i]) } }
+        // The rest can't make it a tie that's gone through any other way.
+        if ids.len() > std.num.max(capacity, required) && selection is .All { open.clear(); break }
     }
-    if !p.intersect(disk, drivers, pick, p.count, mut found, required, false, { => settings.over(start) }) { return false }
-    let ids = found.ids.view_of()
-    if all && !(selection is .Windows) {
+    if ids.len() + open.len() < required || settings.over(start) { return false }
+    if !open.is_empty() {
+        for t in p.terms { if t.size == 1 && t.first == last { ids.append_move(p.begun(disk, t.parts[0], drivers.slots[last], open, settings.lists_a_record)) } }
+        if ids.len() < required { return false }
+        ids.sort_unstable()
+    }
+    if enough && !(selection is .Windows) {
         for id in ids {
             if settings.cutoff_ms.is_some() && seen.unranked.len() < k { seen.unranked.push(id) }
             seen.full.add(1, id, capacity)
@@ -177,7 +274,7 @@ fn Plan.sparse_tie<S: ?Discard + Source>(p: Plan, s: S, disk: sic.index.Snapshot
         if settings.over(start) { return false }
         let w = sic.index.Window.new(n)
         let lo = next
-        while next < ids.len && ids[next].to_u64() < w.end { next += 1 }
+        while next < ids.len() && ids[next].to_u64() < w.end { next += 1 }
         if total >= settings.maximum && lo == next { continue }
         let allow: Vec<u64> = []
         if !Source.allows(s, w, mut allow) { continue }
@@ -282,18 +379,32 @@ fn Plan.spreads(p: Plan) -> [u64; 21] {
     ways
 }
 
-// The plan without the spellings of a word that would take more than so many typos in all, as each other word has some already.
+// The plan without the spellings that would take more than so many typos in all, as the words before and after have some already. Words can
+// also be joined, and where one of them is in no document that's the only way.
 fn Plan.closer(p: Plan, typos: u64) -> Plan {
     let closer = p.clone()
     if typos == GAP { return closer }
-    let least: [u64; 10] = [GAP; 10]
-    for t in p.terms { if t.size == 1 { for f in t.forms { least[t.first] = std.num.min(least[t.first], f.edits.to_u64()) } } }
-    let sum = 0u64
-    for i in 0..p.count { sum = sum.saturating_add(least[i]) }
+    let least: Vec<u64> = []
+    for t in p.terms {
+        let few = GAP
+        for f in t.forms { few = std.num.min(few, f.edits.to_u64()) }
+        least.push(few)
+    }
+    // The fewest typos that the words up to each place take, and those from it on.
+    let (before, after): ([u64; 11], [u64; 11]) = ([GAP; 11], [GAP; 11])
+    before[0] = 0
+    after[p.count] = 0
+    for i in 0..p.count {
+        let last = p.count - 1 - i
+        for n in 0..p.terms.len() {
+            let (first, end) = (p.terms[n].first, p.terms[n].first + p.terms[n].size)
+            if first == i { before[end] = std.num.min(before[end], before[i].saturating_add(least[n])) }
+            if first == last { after[last] = std.num.min(after[last], after[end].saturating_add(least[n])) }
+        }
+    }
     for t in mut closer.terms {
-        if t.size != 1 { continue }
-        let own = least[t.first]
-        t.forms.retain { f => sum != GAP && sum - own + f.edits.to_u64() <= typos }
+        let others = before[t.first].saturating_add(after[t.first + t.size])
+        t.forms.retain { f => others.saturating_add(f.edits.to_u64()) <= typos }
     }
     closer
 }
@@ -337,10 +448,16 @@ fn Plan.settle_split<S: ?Discard + Source>(mut p: Plan, s: S, i: u64, mut counts
 
 // Each possible split can admit a document only by way of its rarer half.
 // Keep all such halves until we know which documents can contain a path.
-fn Plan.confirm_splits<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapshot, mut counts: Counts) -> Option<Found> {
+fn Plan.confirm_splits<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapshot, settings: Settings, mut counts: Counts) -> Option<Found> {
     if !p.terms.any({ t => t.forms.any({ f => f.phrase }) }) { return .None }
     p.complete(disk)
-    let drivers = p.drivers(disk, true)
+    // When the files are cold, looking up a few more documents can avoid
+    // reading positions across the whole index for a split none of them uses.
+    let limit: Option<u64> = .None
+    if !settings.typos && !settings.prefix && disk.missed() && Source.selection(s) is .All {
+        limit = .Some(std.num.min(1 << 18, most_asked(disk, p.count)))
+    }
+    let drivers = p.drivers(disk, true, limit)
     let pick = drivers.least[p.count - 1]
     let found = Found {}
     if pick > 0 {

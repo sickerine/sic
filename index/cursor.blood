@@ -60,12 +60,30 @@ fn after(b: [u8], at: u64, first: u64, rows: u64) -> u64 {
 @inline
 fn List.blocks(l: List) -> u64 { (l.df + POSTING_BLOCK - 1) / POSTING_BLOCK }
 
+// How many bytes the skips take as the dictionary has it. That's enough to ask the disk for them, but not to read them.
 @inline
-fn List.jump(l: List, b: [u8], first: u64, target: u32) -> u64 {
+fn List.skips(l: List) -> u64 { l.blocks() * l.reckoned.to_u64() }
+
+// Takes how wide the skips are from the byte in front of them. The dictionary's sizes tell it too, but the byte also shows that the list
+// begins there. False if it can't be such a byte. Then the dictionary is damaged, and nothing of the list may be read.
+@inline
+fn List.open(mut l: List, b: [u8]) -> bool {
+    if l.df <= POSTING_BLOCK { return true }
+    let form = b[l.docs - 1]
+    if form < 8 || form > 10 { return false }
+    l.width = (5 + (4u64 << (form - 8).to_u64())).to_u8()
+    true
+}
+
+// The first block from `first` on that reaches `target`. Whoever looks into a list comes by here with block 0 before reading any of its
+// skips, which opens it. If it can't be opened, no block does.
+@inline
+fn List.jump(mut l: List, b: [u8], first: u64, target: u32) -> u64 {
     if l.df <= POSTING_BLOCK { first } else { l.jump_blocks(b, first, target) }
 }
 
-priv fn List.jump_blocks(l: List, b: [u8], first: u64, target: u32) -> u64 {
+priv fn List.jump_blocks(mut l: List, b: [u8], first: u64, target: u32) -> u64 {
+    if first == 0 && !l.open(b) { return l.blocks() }
     if load32(b, l.docs + first * l.width.to_u64()) >= target.to_u64() { return first }
     let lo = first + 1
     let hi = l.blocks()
@@ -80,8 +98,9 @@ priv fn List.jump_blocks(l: List, b: [u8], first: u64, target: u32) -> u64 {
 @inline
 fn List.last_row(l: List, b: [u8], block: u64) -> u32 { std.bytes.load_u32_le(b, l.docs + block * l.width.to_u64()) }
 
+// Where a block's rows and positions are, and the first row it can have. Every way to a block leads through here, and it takes an opened list.
 @inline(always)
-fn List.offsets(l: List, b: [u8], block: u64) -> (u64, u64, u32) {
+fn List.offsets(l: List, b: [u8], block: u64) -> (u64, u64, u32) requires l.width != 0 || l.df <= POSTING_BLOCK {
     let stride = l.width.to_u64()
     if stride == 0 { return (l.docs, l.places, 0) }
     let skip = l.docs + block * stride
@@ -455,18 +474,36 @@ fn FieldPosition.locate(mut p: FieldPosition, s: Segment, local: u32, value: u32
             if value < span && (!counted || !s.has_count(local)) { return value.to_u16() }
         }
         if s.layout.columns != 0 { return p.column(s, local, span, value, counted) }
-        let (at, _) = s.count_range(local)
+        let (at, end) = s.count_range(local)
         p.at = at
-        if p.end != 0 && s.has_count(local) { p.count = read_var(s.file, mut p.at).to_u32() }
+        if end - at >= MIDDLE_AFTER {
+            let middle = std.bytes.load_u16_le(s.file, end)
+            if middle != 0 && value >= (middle >> 6).to_u32() {
+                p.at += (middle & 63).to_u64()
+                p.end = (middle >> 6).to_u64()
+            }
+        }
+        if p.at == at && p.end != 0 && s.has_count(local) { p.count = read_var(s.file, mut p.at).to_u32() }
     }
-    while value.to_u64() >= p.end {
-        let (field, words, span) = take_count(s.file, mut p.at)
-        p.field = field
-        p.count = words
-        p.start = p.end
-        p.end += span.to_u64()
+    let (at, start, end) = (p.at, p.start, p.end)
+    let c = Count { field: p.field, words: p.count }
+    while value.to_u64() >= end {
+        take_count(s.file, mut at, mut c)
+        start = end
+        end += c.span.to_u64()
     }
-    (value.to_u64() - p.start).to_u16()
+    p.at = at
+    p.field = c.field
+    p.count = c.words
+    p.start = start
+    p.end = end
+    (value.to_u64() - start).to_u16()
+}
+
+// Walking the row's list to find a position already read the word count. A short first span alone doesn't tell it.
+@inline
+fn FieldPosition.words(p: FieldPosition, s: Segment, local: u32) -> u32 {
+    if p.at != 0 { p.count } else { s.word_count(local, p.field) }
 }
 
 // 1 if the word just located here is the only one of its field, else another number. Only a word at the end of its field can be,
@@ -475,7 +512,7 @@ priv fn FieldPosition.alone(p: FieldPosition, s: Segment, local: u32, at: u16) -
     let ended = !s.layout.single && p.end != std.u32.MAX.to_u64()
     if ended && p.end - p.start != at.to_u64() + 1 { return 0 }
     if ended && at == 0 { return 1 }
-    s.word_count(local, p.field)
+    p.words(s, local)
 }
 
 // The last field has whatever lies behind the others. It ends nowhere.
@@ -567,6 +604,13 @@ fn Cursor.within(c: Cursor, s: Segment, fields: [u16]) -> bool {
 /// Whether a field starts with this spelling and one has no other word. These can be two fields: a stop word may come before it.
 fn Cursor.alone(c: Cursor, s: Segment) -> bool {
     let (starts, found) = (false, false)
+    if !s.layout.single && s.layout.columns == 0 {
+        c.occurrences(s, true) { _, at, count =>
+            if at == 0 { starts = true }
+            if count == 1 { found = true }
+        }
+        return starts && found
+    }
     c.occurrences(s, false) { _, at, _ => if at == 0 { starts = true } }
     if !starts { return false }
     c.occurrences(s, false) { field, _, _ => if !found { found = s.word_count(c.row, field) == 1 } }

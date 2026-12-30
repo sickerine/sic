@@ -1,5 +1,5 @@
 #!/bin/bash
-# Compares sic with Meilisearch 1.60.1 on a machine of its own, such as a node of a cluster, and only counts what's right and wrong.
+# Compares sic with Meilisearch 1.60.2 on a machine of its own, such as a node of a cluster, and only counts what's right and wrong.
 #
 #   batch.sh random [SEED]    random settings, documents and searches: everything, marks, federated, chosen fields, fields inside others, stop words, distinct values that documents share, whole lives,
 #                             and searches with little time or none of their files in memory
@@ -23,11 +23,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 job=${1:-help} seed=${2:-1} began=$SECONDS
-case $job in random) kinds="everything marks federated fields nested stop-words rivals lives long-lives hurried";; large) kinds="sorts distinct";; *) sed -n '2,23p' "$0"; exit 2;; esac
+case $job in random) kinds="everything marks federated fields nested changes stop-words rivals lives long-lives hurried";; large) kinds="sorts distinct";; *) sed -n '2,23p' "$0"; exit 2;; esac
 kinds=${KINDS:-$kinds}
 results=${RESULTS:-${XDG_CACHE_HOME:-$HOME/.cache}/sic-conformance/batch}; mkdir -p "$results"; results=$(cd "$results" && pwd)
 commit=${COMMIT:-$(git rev-parse HEAD 2>/dev/null || grep -xE '[0-9a-f]{40}' .git/HEAD)} || { echo "say with COMMIT which commit this is" >&2; exit 2; }
-real=${MEILISEARCH_BINARY:-$results/meilisearch-1.60.1} sic=${SIC_BINARY:-$results/sic-$commit}
+real=${MEILISEARCH_BINARY:-$results/meilisearch-1.60.2} sic=${SIC_BINARY:-$results/sic-$commit}
 cores=${CORES:-$(nproc)} out=$results/$job-$seed-${commit:0:12}
 mkdir -p "$out/new"; touch "$out/done" "$out/known"
 TMPDIR=$(mktemp -d); trap 'rm -rf "$TMPDIR"' EXIT; trap 'exit 143' INT TERM
@@ -35,10 +35,10 @@ TMPDIR=$(mktemp -d); trap 'rm -rf "$TMPDIR"' EXIT; trap 'exit 143' INT TERM
 export TMPDIR SIC_CONFORMANCE_DIR=$TMPDIR PYTHONDONTWRITEBYTECODE=1 MEILI_MAX_INDEXING_THREADS=2 MEILI_MAX_INDEXING_MEMORY=1GiB sic real out
 
 if [ ! -x "$real" ]; then
-  curl -fsSL --retry 3 -o "$TMPDIR/real" https://github.com/meilisearch/meilisearch/releases/download/v1.60.1/meilisearch-linux-amd64
+  curl -fsSL --retry 3 -o "$TMPDIR/real" https://github.com/meilisearch/meilisearch/releases/download/v1.60.2/meilisearch-linux-amd64
   chmod +x "$TMPDIR/real"; mv "$TMPDIR/real" "$real"
 fi
-[ "$("$real" --version)" = "meilisearch 1.60.1" ] || { echo "$real isn't a Meilisearch 1.60.1 that starts here" >&2; exit 2; }
+[ "$("$real" --version)" = "meilisearch 1.60.2" ] || { echo "$real isn't a Meilisearch 1.60.2 that starts here" >&2; exit 2; }
 if [ ! -x "$sic" ]; then
   version=$(grep -oP 'toolchain: "\K[^"]+' workspace.blood)
   if [[ $(blood --version 2>/dev/null) != "blood $version"* ]]; then
@@ -69,6 +69,7 @@ compare() {
     federated) more=(--often federation,facetsByIndex,rankingScoreThreshold --skip $far);;
     # Each has some thousand documents, so making a failure small takes long. The others are counted.
     nested) more=(--nested --failures 8 --shrink 5) cases=$((cases / 5 + 1));;
+    changes) more=(--changes --shrink 5) cases=$((cases / 5 + 1));;
     fields) more=(--often attributesToSearchOn,matchingStrategy --skip $far);;
     stop-words) more=(--often stopWords,separatorTokens,nonSeparatorTokens,dictionary --skip $far);;
   esac

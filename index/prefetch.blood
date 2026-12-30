@@ -1,21 +1,18 @@
 namespace sic.index
 
-// Whether the vectors have to be read from the disk. Only the clock tells, and on a busy machine anything
-// can take long once, so it takes two slow samples. A false alarm costs advice calls. No result or
-// ranking decision depends on this.
-fn Generation.cold(st: Generation) -> bool { st.slow() && st.slow() }
+// How many places are known to be slow before any vector is looked at: enough if most of what the words read was missing.
+fn Snapshot.late_so_far(s: Snapshot) -> u64 { if s.ahead().empty { 2 } else { 0 } }
 
-// A page may leave the cache between searches. Sample one dictionary head, rotating among the pieces
-// and their groups.
-priv fn Generation.slow(st: Generation) -> bool {
-    if !std.os.linux() || st.files.is_empty() { return false }
-    let began = std.perf.now_ns()
-    let i = (began >> 17) % st.files.len()
-    // Where the heads are is known without reading the end of the dictionary, which would be a second page to wait for.
-    let file = st.files[i].file.view_of()
-    let (from, to) = (st.files[i].sections.heads, st.files[i].sections.heads + st.files[i].heads_size())
-    if to > from { let _ = std.u8.black_box(file[from + (began >> 9) % (to - from)]) }
-    std.perf.now_ns() - began > 8000
+// Counts places of vectors that take long to come from the disk, up to two. Only the clock tells, and on a busy machine anything
+// can take long once, so vectors are missing if it's two. A false alarm costs advice calls. No result or ranking decision depends
+// on this. It looks at the vectors themselves: in a mixed search the words have just brought everything else into memory.
+fn count_late(vectors: [u8], spans: [sic.vector.Span], mut slow: u64) {
+    if !std.os.linux() { return }
+    let looks = std.num.min(spans.len(), 4)
+    for k in 0..looks {
+        let at = spans[k * spans.len() / looks].start
+        if slow < 2 && at < vectors.len() && late(vectors, at) { slow += 1 }
+    }
 }
 
 // Of a small index a search asks for whole parts at once, up to so many bytes. Reading them takes less than waiting for one page to learn
@@ -428,7 +425,7 @@ priv fn ReadWord.lists(t: ReadWord, piece: u64, d: Dictionary, base: u64, starts
     }
     let cap = 8u64 << 20
     reads.push(Read { piece, start: base + list.docs, end: base + std.num.min(docs, list.docs + cap) })
-    // Gathering the lists of a beginning reads the first byte of each long one, even where they're too large to be read whole.
+    // Each long list of a beginning is gone through from its first skip on, also where they're too large to be read whole.
     if !covered && t.extends() && docs > list.docs + cap {
         d.prefix_headers(t.word) { l, _, _ =>
             if l.df > POSTING_BLOCK && l.docs >= list.docs + cap { reads.push(Read { piece, start: base + l.docs, end: base + l.docs + 1 }) }
@@ -450,15 +447,19 @@ priv fn ReadWord.first_rows(t: ReadWord, piece: u64, d: Dictionary, base: u64, m
     c.seek(d, word)
     if c.i == d.count || c.word != word || !c.header(d) { return }
     let l = c.list
-    let end = if l.long() { std.num.min(c.docs, l.docs + 1 + l.blocks() * (l.width.to_u64() + 1)) } else { c.docs }
+    let end = if l.long() { l.docs + l.skips() } else { c.docs }
     reads.push(Read { piece, start: base + l.docs, end: base + end })
 }
 
 // Reads the first byte of each of these until one wasn't in memory, then asks for all that come after it.
 priv fn Generation.bring(st: Generation, reads: [Read], mut a: Ahead) needs { std.sys.Fs } {
     let k = 0u64
+    let last = if a.cold { 0u64 } else { std.perf.now_ns() }
     while !a.cold && k < reads.len() {
-        a.cold = late(st.files[reads[k].piece].file.view_of(), reads[k].start)
+        let _ = std.u8.black_box(st.files[reads[k].piece].file.view_of()[reads[k].start])
+        let now = std.perf.now_ns()
+        a.cold = now - last > WAIT
+        last = now
         k += 1
     }
     if k == reads.len() { return }
@@ -470,20 +471,20 @@ priv fn Generation.bring(st: Generation, reads: [Read], mut a: Ahead) needs { st
 /// their heads, and then the heads of their places and letters with the first values. They're far apart, and each would be waited for.
 fn Generation.prefetch_openings(st: Generation, fields: [u16], mut a: Ahead) needs { std.sys.Fs } {
     if !std.os.linux() || fields.is_empty() { return }
-    let lists: Vec<Read> = []
-    for i in 0..st.files.len() {
-        let (start, end) = (st.segment(i).columns_start(), st.segment(i).words_start())
-        if end > start { lists.push(Read { piece: i, start: std.num.max(start, std.u64.saturating_sub(end, 4096)), end }) }
-    }
-    st.bring(lists, mut a)
     let heads: Vec<Read> = []
     for i in 0..st.files.len() {
+        let s = st.segment(i)
+        let (start, end) = (s.columns_start(), s.words_start())
+        if end > start { heads.push(Read { piece: i, start: std.num.max(start, std.u64.saturating_sub(end, 4096)), end }) }
+    }
+    st.bring(heads, mut a)
+    heads.clear()
+    for i in 0..st.files.len() {
+        let s = st.segment(i)
+        let base = s.columns_start()
         for f in fields {
-            if st.segment(i).is_renewed() && st.segment(i).new_column(f) is .Some(_) { continue }
-            if st.segment(i).column_span(f) is .Some((from, _)) {
-                let start = st.segment(i).columns_start() + from
-                heads.push(Read { piece: i, start, end: start + HEAD * 8 })
-            }
+            if s.is_renewed() && s.new_column(f) is .Some(_) { continue }
+            if s.column_span(f) is .Some((from, _)) { heads.push(Read { piece: i, start: base + from, end: base + from + HEAD * 8 }) }
         }
     }
     st.bring(heads, mut a)
@@ -584,7 +585,7 @@ priv fn Snapshot.one_word(s: Snapshot, term: ReadWord, page: u64, maximum: u64, 
     let common = literal.df() >= maximum
     if common && page <= 64 {
         let sample = Starts {}
-        let covered = s.starts(word) { w, starts, whole => sample.take(w, starts, whole, [], page) }
+        let covered = s.starts(word, !term.prefix) { w, starts, whole => sample.take(w, starts, whole, [], page) }
         if covered && sample.worth_reading(page, term.prefix) {
             s.state.prefetch_documents(sample.ids, mut a)
             return
@@ -668,9 +669,9 @@ fn Generation.request(st: Generation, mut reads: Vec<Read>, mut a: Ahead, gap: u
     }
 }
 
-// Two halves of a word and their lists in one segment, and where these end.
+// Two halves of a word and their lists in one segment.
 @derive(Copy)
-priv struct Pair { piece: u64, left: List, right: List, ends: (u64, u64) }
+priv struct Pair { piece: u64, left: List, right: List }
 
 /// Request what looking up the edits and cuts of these words reads, one level after the other in all segments:
 /// spellings, lists and, with `pairs`, the positions and counts that show two halves next to each other. No more is
@@ -721,71 +722,74 @@ priv fn Snapshot.ask_for_spellings(s: Snapshot, words: [ReadWord], pairs: bool, 
     st.step(mut reads, mut a)
     if stop() { return false }
     let asked: Vec<Pair> = []
-    for i in 0..s.segments() {
-        let d = s.segment(i).dictionary()
-        if d.count == 0 { continue }
-        let base = st.files[i].sections.words
-        let (left, right) = (Spelling {}, Spelling {})
-        for k in 0..halves.len() / 2 {
-            let x: [u8] = halves[2 * k]
-            let y: [u8] = halves[2 * k + 1]
+    // A split found in one segment makes ranking open both words in every segment.
+    // Ask for a half without the other too, but only for its rows within the first windows.
+    let forms: Vec<Read> = []
+    let (left, right) = (Spelling {}, Spelling {})
+    for k in 0..halves.len() / 2 {
+        let x: [u8] = halves[2 * k]
+        let y: [u8] = halves[2 * k + 1]
+        let before = asked.len()
+        forms.clear()
+        for i in 0..s.segments() {
+            let d = s.segment(i).dictionary()
+            if d.count == 0 { continue }
+            let base = st.files[i].sections.words
             left.seek(d, x)
-            if left.i == d.count || !std.bytes.eq(left.word, x) || !left.header(d) { continue }
-            // How many rows have the left one is read even if there's no right one.
-            reads.push(Read { piece: i, start: base + left.list.docs, end: base + left.list.docs + 1 })
+            let first = left.i != d.count && std.bytes.eq(left.word, x) && left.header(d)
+            if !first && s.segments() == 1 { continue }
             right.seek(d, y)
-            if right.i == d.count || !std.bytes.eq(right.word, y) || !right.header(d) { continue }
-            asked.push(Pair { piece: i, left: left.list, right: right.list, ends: (left.docs, right.docs) })
-            // Of a long list only the blocks with rows of the other one are read. Its skips have a byte in front and one more each
-            // than its header says. Reading the one in front here would wait for one list after the other.
+            let second = right.i != d.count && std.bytes.eq(right.word, y) && right.header(d)
+            if !first || !second {
+                if s.pieces()[i].last.to_u64() >= LISTS_AHEAD << 16 { continue }
+                for (there, start, end) in [(first, left.list.docs, left.docs), (second, right.list.docs, right.docs)] {
+                    if there && end - start <= 4096 { forms.push(Read { piece: i, start: base + start, end: base + end }) }
+                }
+                continue
+            }
+            asked.push(Pair { piece: i, left: left.list, right: right.list })
+            // Of a long list only the blocks with rows of the other one are read.
             for (list, end) in [(left.list, left.docs), (right.list, right.docs)] {
-                let size = if end - list.docs <= WHOLE_LIST { end - list.docs } else { 1 + list.blocks() * (list.width.to_u64() + 1) }
+                let size = if end - list.docs <= WHOLE_LIST { end - list.docs } else { list.skips() }
                 reads.push(Read { piece: i, start: base + list.docs, end: base + list.docs + size })
             }
         }
+        if asked.len() != before { reads.append_copy(forms) }
     }
     st.step(mut reads, mut a)
     if !pairs || !a.cold { return true }
-    let found: Vec<Pair> = []
-    for p in mut asked {
-        let d = s.segment(p.piece).dictionary()
-        if p.left.skips(d.bytes, p.ends.0) && p.right.skips(d.bytes, p.ends.1) { found.push(p) }
-    }
-    for p in found {
+    for p in asked {
         if stop() { return false }
         let seg = s.segment(p.piece)
         let base = seg.layout.words
         let (few, many) = if p.left.df < p.right.df { (p.left, p.right) } else { (p.right, p.left) }
         if many.df <= POSTING_BLOCK || few.df > s.many { continue }
-        many.near(seg.words(), few) { block =>
-            let (from, to) = many.block_bytes(seg.words(), block)
-            reads.push(Read { piece: p.piece, start: base + from, end: base + to })
-        }
+        many.near(seg.words(), few, 0, std.u32.MAX) { from, to => reads.push(Read { piece: p.piece, start: base + from, end: base + to }) }
     }
     st.step(mut reads, mut a)
-    for p in found {
+    for p in asked {
         if stop() { return false }
         let seg = s.segment(p.piece)
         if std.num.min(p.left.df, p.right.df) > s.many { continue }
         let seen = [std.u64.MAX, std.u64.MAX]
-        seg.common(p.left.cursor(p.piece), p.right.cursor(p.piece)) { a, b =>
+        let _ = seg.common(p.left.cursor(p.piece), p.right.cursor(p.piece), 0, std.u32.MAX, { => stop() }) { a, b =>
             for (i, block, list) in [(0u64, a.block, a.c.list), (1, b.block, b.c.list)] {
                 if block == seen[i] { continue }
                 seen[i] = block
                 let (start, end) = list.block_places(seg.words(), block - 1)
                 reads.push(Read { piece: p.piece, start: seg.layout.words + start, end: seg.layout.words + end })
             }
-            !stop()
+            true
         }
     }
     st.step(mut reads, mut a)
     let rows: Vec<RowHint> = []
     let steps: Vec<u32> = []
-    for p in found {
+    for p in asked {
         if stop() { return false }
         let seg = s.segment(p.piece)
         if std.num.min(p.left.df, p.right.df) > s.many { continue }
-        seg.common(p.left.cursor(p.piece), p.right.cursor(p.piece)) { a, b =>
+        let _ = seg.common(p.left.cursor(p.piece), p.right.cursor(p.piece), 0, std.u32.MAX, { => stop() }) { a, b =>
             a.pick(seg.words())
             b.pick(seg.words())
             steps.clear()
@@ -797,7 +801,7 @@ priv fn Snapshot.ask_for_spellings(s: Snapshot, words: [ReadWord], pairs: bool, 
                 if i < steps.len() && steps[i] + 1 == y { last = y }
             }
             if last != 0 { rows.push(RowHint { piece: p.piece, local: b.c.row, last }) }
-            !stop()
+            true
         }
     }
     st.prefetch_rows(mut rows, .Ends, mut a)
@@ -806,17 +810,19 @@ priv fn Snapshot.ask_for_spellings(s: Snapshot, words: [ReadWord], pairs: bool, 
 
 const WHOLE_LIST: u64 = 65536
 
-// The blocks that can have a row of a shorter list.
-priv fn List.near(l: List, b: [u8], few: List, emit: (u64) -> ()) {
-    let rows = BlockRows { c: few.cursor(0) }
-    let target = 0u32
+// Where the blocks are that can have a row of a shorter list, of its rows from `from` to before `end`.
+fn List.near(l: List, b: [u8], few: List, from: u32, end: u32, emit: (u64, u64) -> ()) {
+    let (rows, list) = (BlockRows { c: few.cursor(0) }, l)
+    let target = from
     let block = 0u64
     while rows.seek(b, target) {
         let row = rows.ids[rows.index]
-        block = l.jump(b, block, row)
-        if block == l.blocks() { return }
-        emit(block)
-        target = std.num.max(row, std.bytes.load_u32_le(b, l.docs + block * l.width.to_u64())) + 1
+        if row >= end { return }
+        block = list.jump(b, block, row)
+        if block == list.blocks() { return }
+        let (start, stop) = list.block_bytes(b, block)
+        emit(start, stop)
+        target = std.num.max(row, list.last_row(b, block)) + 1
     }
 }
 
@@ -896,10 +902,15 @@ fn Generation.find_places(st: Generation, keys: [str], origin: u64, looked: u64,
     places
 }
 
-/// Like [[Generation.lookup_many]], but finds nothing in damaged keys. The writer looks again and gets the error.
+/// Like [[Generation.lookup_many]], but finds nothing where a key's own search meets damage. The writer looks again and gets the error.
 fn Generation.sound_places(st: Generation, keys: [str], origin: u64) -> Vec<Option<Place>> {
-    if (try st.trust_keys(keys, origin)) is .Err(_) { return Vec.filled<Option<Place>>(keys.len(), .None) }
-    st.lookup_many(keys, origin)
+    match move (try st.sound_many(keys, origin)) { .Ok(places) => places, .Err(_) => st.places_apart(keys, origin) }
+}
+
+// The damage may be where only other keys lead. A key without a place here must be one whose own search fails for the writer too, or its
+// document would count as new.
+priv fn Generation.places_apart(st: Generation, keys: [str], origin: u64) -> Vec<Option<Place>> {
+    [(try st.sound_lookup(key, origin)).ok() ?? .None for key in keys]
 }
 
 fn Generation.fetch(st: Generation, i: u64, mut wanted: Wanted) needs { std.sys.Fs } {
@@ -920,10 +931,10 @@ fn Generation.fetch(st: Generation, i: u64, mut wanted: Wanted) needs { std.sys.
 }
 
 // Adds bytes to read. Many rows in order have theirs on the same page or the next one, and those are one read.
-fn add_read(mut reads: Vec<Read>, piece: u64, start: u64, end: u64) {
+fn add_read(mut reads: Vec<Read>, piece: u64, start: u64, end: u64, gap: u64 = 4096) {
     if reads.len() > 0 {
         let last = reads.len() - 1
-        if reads[last].piece == piece && start >= reads[last].start && start <= reads[last].end + 4096 {
+        if reads[last].piece == piece && start >= reads[last].start && start <= reads[last].end + gap {
             reads[last].end = std.num.max(reads[last].end, end)
             return
         }
@@ -934,18 +945,25 @@ fn add_read(mut reads: Vec<Read>, piece: u64, start: u64, end: u64) {
 // Records and counts have the same packed length table. Start every
 // segment before following the offsets into the next layer. In columns,
 // how many words a field has isn't where the fields end. Few searches need it.
-fn Generation.prefetch_rows(st: Generation, mut rows: Vec<RowHint>, wanted: RowPart, mut a: Ahead) needs { std.sys.Fs } {
+fn Generation.prefetch_rows(st: Generation, mut rows: Vec<RowHint>, wanted: RowPart, mut a: Ahead, until: u64 = 0) needs { std.sys.Fs } {
     let counts = !(wanted is .Records)
     rows.sort_unstable_by { a, b => if a.piece == b.piece { a.local.cmp(b.local) } else { a.piece.cmp(b.piece) } }
     for part in [RecordPart.Spans, RecordPart.Header, RecordPart.Lengths, RecordPart.Data] {
         if !counts && part is .Spans { continue }
-        let reads = st.row_reads(rows, part, wanted)
-        st.step(mut reads, mut a, if !counts && part is .Data { 16384 } else { 4096 })
+        // A cross-window replay may expire before it gets to the last rows. Don't bridge gaps
+        // or read large records on its behalf. Ordinary replay can still ask for them on demand.
+        if until != 0 && std.perf.now_ns() >= until { return }
+        let reads = st.row_reads(rows, part, wanted, until != 0)
+        if until != 0 {
+            if std.perf.now_ns() >= until { return }
+            a.most = std.num.min(a.most, 1 << 20)
+        }
+        st.step(mut reads, mut a, if until != 0 { 0 } else if !counts && part is .Data { 16384 } else { 4096 })
     }
 }
 
 // What of one layer these rows need, which are in order.
-fn Generation.row_reads(st: Generation, rows: [RowHint], part: RecordPart, wanted: RowPart) -> Vec<Read> {
+fn Generation.row_reads(st: Generation, rows: [RowHint], part: RecordPart, wanted: RowPart, sparse: bool = false) -> Vec<Read> {
     let counts = !(wanted is .Records)
     let reads: Vec<Read> = []
     let at = 0u64
@@ -1010,7 +1028,8 @@ fn Generation.row_reads(st: Generation, rows: [RowHint], part: RecordPart, wante
                     }
                 },
             }
-            add_read(mut reads, i, base + from, base + to)
+            if sparse && part is .Data && to - from > 65536 { continue }
+            add_read(mut reads, i, base + from, base + to, if sparse { 0 } else { 4096 })
         }
         reads.append_copy(others)
     }

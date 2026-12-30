@@ -26,6 +26,27 @@ test "sums find the block with a changed byte however the bytes came" (seed: u64
     assert first_damaged(bad, out, std.num.min(size, block_end(at + 1)), size) is .None
 }
 
+test "sums that several threads make are the same, wherever the last block was left" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let body = std.bytes.Bytes.new()
+    for _ in 0..500_000 { body.push_u64_le(r.next()) }
+    let (one, many) = (Sums {}, Sums {})
+    let at = 0u64
+    provide { std.tasks.PoolTasks } {
+        while at < body.len() {
+            let n = std.num.min(body.len() - at, [r.below(100), r.below(20_000), 16384 * r.below(100), r.below(3_000_000)][r.below(4)])
+            one.add(body.view_range(at, at + n))
+            many.add_shared(body.view_range(at, at + n))
+            at += n
+            assert one.size == many.size
+        }
+    }
+    let (a, b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    one.finish(mut a)
+    many.finish(mut b)
+    assert std.bytes.eq(a, b)
+}
+
 /// The file with sums that fit what's in it, as if it had been written like that.
 fn summed_anew(file: std.bytes.Bytes) -> std.bytes.Bytes {
     let end = body_end(file)
@@ -425,6 +446,61 @@ test "a few documents are found without comparing all keys, but no damaged one" 
     }
 }
 
+test "many text keys are found in tables that weren't compared as a whole, or damage is told" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let begin = "k".repeat(200)
+        let keys: Vec<str> = ["$begin${(i * 7919 + 13) % 100003}-" for i in 0..16000]
+        let wanted: Vec<str> = [if r.below(9) == 0 { "$begin${r.below(100003)}+" } else { keys[r.below(keys.len())].clone() } for _ in 0..100 + r.below(50)]
+        let (blocks, places) = (Vec<u64>.new(), Vec<Option<Place>>.new())
+        let (id, all, first) = (0u64, 0u64, 0u64)
+        {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            let b = Batch.new()
+            for key in keys { b.put("{\"id\":\"$key\",\"text\":\"cobalt\"}") }
+            let _ = store.write(b, 256 << 20)?
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            id = s.state.info.pieces[0].id
+            all = s.segment(0).docs_start() / SUMMED
+            first = (s.segment(0).docs_start() - keys.len() * 4) / SUMMED + 1
+            assert s.segments() == 1 && first < all
+            // Which blocks finding them reads.
+            let order: Vec<u64> = [i for i in 0..wanted.len()]
+            order.sort_by { i, j => std.bytes.cmp(wanted[i], wanted[j]) }
+            s.segment(0).string_rows(wanted, order, { from, to =>
+                for x in from / SUMMED..(to - 1) / SUMMED + 1 { if !blocks.contains(x) { blocks.push(x) } }
+                true
+            }) { _, _ => }
+            places = [s.state.lookup(key) for key in wanted]
+        }
+        let name = "db/$id.seg"
+        let whole = std.sys.Fs.read(name)?
+        for _ in 0..12 {
+            let file = whole.clone()
+            // Every other time a block of the rows in the order of their keys, which then name others.
+            let sorted = r.below(2) == 0
+            let block = if sorted { r.range_u64(first, all) } else { r.below(all) }
+            if sorted { for i in 0..SUMMED / 4 { file[block * SUMMED + i * 4] ^= 1 } }
+            else { file[block * SUMMED + r.below(SUMMED)] ^= 1u8 << r.below(8).to_u8() }
+            std.sys.Fs.write(name, file)?
+            let store = match try Store.open("db") { .Ok(x) => move x, .Err(e) => { assert e.message.contains("segment $id at byte"); continue } }
+            defer Store.close(move store)
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert !s.state.has_tables(0)
+            match move (try s.state.compared_many(wanted, 1)) {
+                .Err(e) => assert e.message.contains("segment $id at byte ${block * SUMMED}") && blocks.contains(block),
+                .Ok(found) => {
+                    assert !blocks.contains(block)
+                    for i in 0..wanted.len() { assert match (found[i], places[i]) { (.Some(p), .Some(q)) => p.local == q.local, (.None, .None) => true, _ => false } }
+                },
+            }
+        }
+    }
+}
+
 test "whatever damaged tables say of a key or a number is right once compared, or an error" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed)
@@ -449,6 +525,9 @@ test "whatever damaged tables say of a key or a number is right once compared, o
                 for key in keys { if part == 0 || r.below(4) != 0 { b.put("{\"id\":\"$key\",\"part\":$part}") } }
                 let _ = store.write(b, 64 << 20)?
             }
+            let gone = Batch.new()
+            for key in keys { if r.below(8) == 0 { gone.delete(key) } }
+            let _ = store.write(gone, 64 << 20)?
             let s = store.snapshot()?
             defer Snapshot.close(move s)
             // A batch may leave more than one.
@@ -460,9 +539,10 @@ test "whatever damaged tables say of a key or a number is right once compared, o
         }
         let name = "db/$id.seg"
         let whole = std.sys.Fs.read(name)?
-        for _ in 0..4 {
+        for turn in 0..4 {
             let bad = whole.clone()
-            {
+            // Nothing is damaged the first time.
+            if turn != 0 {
                 let store = Store.open("db")?
                 defer Store.close(move store)
                 let s = store.snapshot()?
@@ -480,6 +560,9 @@ test "whatever damaged tables say of a key or a number is right once compared, o
             defer Snapshot.close(move s)
             let (right, failed) = (0u64, 0u64)
             for _ in 0..500 {
+                let k = r.below(n)
+                if (try s.state.sound_lookup(keys[k], last + 1)) is .Ok(p) { assert one(p) == found[k] }
+                if (try s.state.sound_lookup("$begin${order[k] * gap + 1}$end", last + 1)) is .Ok(p) { assert p is .None }
                 let i = r.below(n)
                 if (try s.state.trust_search(keys[i], last + 1)) is .Err(_) { failed += 1 } else {
                     assert one(s.state.lookup(keys[i])) == found[i]

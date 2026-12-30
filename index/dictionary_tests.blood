@@ -4,6 +4,7 @@ fn replace_segment(dir: str, i: u64, bytes: [u8]) needs { std.sys.Fs } fails { E
     let m = Manifest.read(dir)?
     write_part(segment_path(dir, m.pieces[i].id), bytes)?
     m.pieces[i].bytes = bytes.len()
+    m.pieces[i].hash = std.bytes.load_u64_le(bytes, bytes.len() - FOOTER - 8)
     assert m.save(dir)? is .None
 }
 
@@ -14,7 +15,7 @@ fn segment_bytes(dir: str, i: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails
     out
 }
 
-priv fn opens(dir: str) -> bool needs { std.sys.Fs } {
+fn opens(dir: str) -> bool needs { std.sys.Fs } {
     match try Store.open(dir) {
         .Err(_) => false,
         .Ok(store) => { Store.close(move store); true },
@@ -67,11 +68,7 @@ priv fn check_spellings(s: Snapshot, words: [str], uses: [Vec<Use>], seed: u64) 
         for word in words {
             let want = match there.find_index({ w => w >= word }) {
                 .Some(i) => match d.find(there[i]) {
-                    .Some(list) => {
-                        // A range includes the form byte before the first skip.
-                        let prefix = if list.df > POSTING_BLOCK { 1u64 } else { 0u64 }
-                        (list.docs - prefix, list.places)
-                    },
+                    .Some(list) => (list.docs, list.places),
                     .None => (0u64, 0u64),
                 },
                 .None => (d.positions, d.entries),
@@ -153,6 +150,74 @@ test "dictionaries hold the same words and lists before and after joining" (seed
     }
 }
 
+// So many lengths of at least one byte that add up to `total`.
+priv fn some_sizes(mut r: std.rand.Rng, n: u64, total: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let rest = total
+    for i in 0..n {
+        let left = n - i
+        let size = if left == 1 { rest } else { 1 + r.below(2 * (rest - left) / left + 1) }
+        size = std.num.min(size, rest - (left - 1))
+        out.push(size)
+        rest -= size
+    }
+    out
+}
+
+// The heads only name where lists and groups start, so no list needs to be there for this.
+test "the heads keep every offset when a part of the words passes four gigabytes" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let words = some_words(mut r, 40 + r.below(400))
+    let edge: u64 = 1 << 32
+    let small = words.len() * 2000
+    // The bytes of the lists, of the places and of the groups that have left memory before the first one here.
+    for (docs, places, gone) in [
+        (small, small, 0u64), (edge - 1, edge - 1, 0), (edge, small, 0), (small, edge, 0), (small, small, edge),
+        (edge + r.below(edge << 6), edge + r.below(edge << 6), edge + r.below(edge << 6)),
+    ] {
+        let listed = some_sizes(mut r, words.len(), docs)
+        let placed = some_sizes(mut r, words.len(), places)
+        let start = 1 + r.below(edge << 6)
+        let l = Lexicon { spilled: gone }
+        let want: Vec<[u64; 3]> = []
+        let (at, place) = (0u64, 0u64)
+        for i in 0..words.len() {
+            if i % HEAD_WORDS == 0 {
+                l.close()
+                want.push([start + docs + places + gone + l.entries.len(), start + at, start + docs + place])
+            }
+            l.add(std.bytes.of_str(words[i]), at, place, 1, listed[i], placed[i], false)
+            at += listed[i]
+            place += placed[i]
+        }
+        l.close()
+        let entries = l.entries.len()
+        let out = std.bytes.Bytes.new()
+        l.finish_spilled(start - 1, start, start + docs, start + docs + places, mut out)
+        let d = dictionary(out.view_of())
+        assert d.wide == (docs >= edge || places >= edge || gone + entries >= edge)
+        assert d.heads == start + docs + places + gone + entries
+        // Of the section only what follows the groups is here.
+        let size = d.directory - d.heads
+        d.heads = 0
+        d.directory = size
+        d.anchors = out.view_range(size, out.len() - WORD_FOOTER)
+        assert d.valid_anchors()
+        assert d.blocks() == want.len()
+        for block in 0..want.len() {
+            assert d.offsets(block) == want[block]
+            assert std.bytes.eq(d.head(block), std.bytes.of_str(words[block * HEAD_WORDS]))
+        }
+        for i in 0..words.len() {
+            let word = std.bytes.of_str(words[i])
+            let block = i / HEAD_WORDS
+            assert d.floor(word) == block
+            let t = SpellingTest.new(word, letters(words[i]).len(), false, 1)
+            assert t.allows(d, block) && t.next(d, block, block + 1) == block
+        }
+    }
+}
+
 test "a damaged dictionary is refused, or ends early without lists from elsewhere" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed)
@@ -192,7 +257,7 @@ test "a damaged dictionary is refused, or ends early without lists from elsewher
             let v = Spelling {}
             v.seek(dict, [])
             while v.i < dict.count {
-                if v.read(dict) { check_list(dict, v.list) }
+                if v.header(dict) { check_list(dict, v.list) }
                 v.next(dict)
             }
             for _ in 0..20 {
@@ -227,6 +292,141 @@ priv fn check_list(d: Dictionary, list: List) {
     assert list.docs >= d.docs && list.docs < d.positions
     assert list.places >= d.positions && list.places < d.entries
     assert list.df != 0 && list.df <= (d.positions - list.docs) * POSTING_BLOCK
+}
+
+// The uses of a word that each row has so often that fewer than 50 blocks take about `size` bytes without their skips.
+priv fn many_places(mut r: std.rand.Rng, size: u64, plan: PrefixPlan) -> Vec<u64> {
+    let times = 75 + r.below(50)
+    let rows = (size - 400) * 8 / (times + 10)
+    let (uses, row) = (Vec.new<u64>(), 0u64)
+    for _ in 0..rows {
+        row += 1 + r.below(1024)
+        for place in 0..times { uses.push((row << 32) | place) }
+    }
+    let w = WordWriter.new()
+    w.add(b"w", uses, plan)
+    let have = w.docs.bytes.len() - 1 - 9 * ((rows + POSTING_BLOCK - 1) / POSTING_BLOCK)
+    // One more place in the last row takes a bit.
+    for place in times..times + 8 * (size - have) { uses.push((row << 32) | place) }
+    uses
+}
+
+// Whether these are the uses that a list with several blocks has.
+priv fn has_uses(b: [u8], l: List, uses: [u64]) -> bool {
+    let (rows, steps): ([u32; 128], [u32; 128]) = ([0; 128], [0; 128])
+    let (c, k) = (l.cursor(0), 0u64)
+    for block in 0..l.blocks() {
+        let n = c.read_rows(b, block, mut rows)
+        let (at, row, first, place) = (c.positions, 0u64, 0u64, 0u32)
+        while first < c.steps {
+            let m = std.num.min(POSTING_BLOCK, c.steps - first)
+            read_range(b, at, m, 0, m, mut steps)
+            for i in 0..m {
+                place += steps[i]
+                if k == uses.len || uses[k] != (rows[row].to_u64() << 32) | place.to_u64() { return false }
+                k += 1
+                let j = first + i
+                if c.ends == 0 || b[c.ends + (j >> 3)] & (1u8 << (j & 7).to_u8()) != 0 { row += 1; place = 0 }
+            }
+            skip_steps(b, mut at, m)
+            first += m
+        }
+        if row != n { return false }
+    }
+    k == uses.len
+}
+
+test "how wide the skips of a list are follows from the sizes in the dictionary" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    // Mostly near the sizes from which on an offset takes more bytes.
+    for _ in 0..2000 {
+        let edge = [65535u64, 0xffff_ffff][r.below(2)]
+        let n = 2 + r.below(1u64 << (1 + r.below(24)))
+        let near = (edge + r.below(50 * n)).saturating_sub(25 * n)
+        let size = std.num.max(n, if r.below(4) == 0 { n * (1 + r.below(300)) } else { near })
+        let positions = [1 + r.below(1000), edge - 2 + r.below(5), 1 + r.below(2 * edge)][r.below(3)]
+        let width = skip_width(size, positions).to_u64() + 1
+        assert skip_bytes(1 + n * width + size, positions, n) == width
+    }
+    let (w, plan, lists) = (WordWriter.new(), PrefixPlan {}, Vec.new<Vec<u64>>())
+    plan.stats.norms = Vec.filled<u8>(4_000_000, 0)
+    // Then lists as they're written: one with rows that take 64 KB give or take a few blocks, one with such positions, and any other.
+    for (blocks, gap, places) in [(1004 + r.below(9), 16u64, 4u64), (253 + r.below(5), 3, 65536), (2 + r.below(30), 1 + r.below(300), 1 + r.below(300))] {
+        let (uses, row) = (Vec.new<u64>(), 0u64)
+        for _ in 0..blocks * POSTING_BLOCK - r.below(POSTING_BLOCK) {
+            row += 1 + r.below(gap)
+            uses.push((row << 32) | r.below(places))
+        }
+        lists.push(move uses)
+    }
+    // With few blocks another width changes the size of a list so little that it can still look right.
+    for _ in 0..6 { lists.push(many_places(mut r, 65335 + r.below(250), plan)) }
+    for i in 0..lists.len() { w.add("w$i", lists[i], plan) }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(w.docs.bytes)
+    let positions = bytes.len()
+    bytes.push_bytes(w.positions.bytes)
+    w.lexicon.finish(0, 0, 0, positions, mut bytes)
+    let d = dictionary(bytes)
+    for i in 0..lists.len() {
+        let list = d.find("w$i") ?? fail damaged("word")
+        assert i < 3 || list.blocks() < 50
+        // As the byte in front of the skips has it.
+        assert list.width == 0 && list.open(bytes) && list.width == list.reckoned
+        assert has_uses(bytes, list, lists[i])
+        // One that isn't where it should be can't be opened, and then no block has any row.
+        list.docs += 1 + r.below(1000)
+        let form = bytes.byte(list.docs - 1)
+        assert list.open(bytes) == (form >= 8 && form <= 10)
+        if !list.open(bytes) { assert list.jump(bytes, 0, r.below(1000).to_u32()) == list.blocks() }
+    }
+}
+
+test "a changed bit in the size of a list only hides the words behind it" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(3)
+        let times: Vec<u64> = [1 + r.below(90) for _ in 0..7500]
+        {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            let b = Batch.new()
+            b.settings = .Some(Settings { searchable: ["text"] })
+            for i in 0..times.len() { b.put("{\"id\":$i,\"text\":\"${"aaa ".repeat(times[i])}${if i % 50 == 0 { "aab " } else { "" }}${"bbb ".repeat(times[i])}${"ccc ".repeat(times[i])}z$i\"}") }
+            let _ = store.write(b, 1 << 30)?
+        }
+        let whole = segment_bytes("db", 0)?
+        let (base, end) = (std.bytes.load_u64_le(whole, whole.len() - FOOTER + 16), std.bytes.load_u64_le(whole, whole.len() - FOOTER + 24))
+        // The first list seems to have 64 KB more or less, but is where it was. The third seems to begin two bytes away from where it does.
+        // Opening the store notices neither.
+        for (changed, byte, bit, word, found) in [("aaa", 2u64, 4u8, "aaa", true), ("aab", 0, 2, "bbb", false)] {
+            let at = {
+                let d = dictionary(whole.view_range(base, end))
+                let x = Spelling {}
+                x.seek(d, changed)
+                while x.listed < x.i { x.read_list(d.bytes) }
+                let _ = read_var(d.bytes, mut x.at)
+                base + x.at + byte
+            }
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_bytes(whole)
+            bytes.set(at, bytes.byte(at) ^ bit)
+            replace_segment("db", 0, bytes)?
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            let p = s.postings(word)
+            let rows = 0u64
+            for x in p.bitmap(s, Window.new(0)) { rows += x.popcount() }
+            assert rows == (if found { times.len() } else { 0 })
+            assert (p.seek(s, 0) is .Some(_)) == found
+            for n in [1u64, times.len()] { assert s.reaches(word, n) == found }
+            for i in 0..times.len() {
+                let doc = s.number("$i") ?? fail damaged("document")
+                assert s.positions(word, doc).len() == (if found { times[i] } else { 0 })
+            }
+        }
+    }
 }
 
 test "segment ranking refuses damaged offsets and reference lengths" (seed: u64) {

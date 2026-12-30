@@ -6,6 +6,10 @@ linear struct Shelf {
     /// Where searches leave word of what they're about to read.
     priv hints: std.sync.Sink<sic.index.Upcoming>
     priv held: Vec<Held>
+    /// What new columns of all of them take in memory until a manifest names them.
+    priv holding: Shared<Mutex<sic.index.Holding>>
+    /// What searches in all of them lay out together.
+    priv room: Shared<Mutex<sic.index.Holding>>
     /// Counts uses, to know which index wasn't used for the longest time.
     priv clock: u64 = 0
     /// The one that's being written, which stays open. Opened again it would miss what isn't in the log yet.
@@ -19,9 +23,15 @@ linear struct Shelf {
     priv failed: Set<u32>
     /// Counts openings, for the worker to know if there's one it hasn't seen.
     opened: u64 = 0
+    /// How many openings the last pass over small indexes saw, and when it ended.
+    last_whole: Option<(u64, u64)> = .None
     asleep: bool = false
-    /// Whether there's one that not everybody may open now.
-    shut: bool = false
+    /// How many openings the worker's last pass over the open indexes saw, if there was one.
+    looked: Option<u64> = .None
+    /// Whether an opening rings for the worker. Only during its long sleep, or searches in many indexes in turns would keep it busy.
+    listens: bool = false
+    /// The directories that not everybody may open now.
+    shut: Vec<u32> = []
 }
 
 priv linear struct Held {
@@ -30,6 +40,9 @@ priv linear struct Held {
     /// When that was.
     at: u64
     store: sic.index.Store
+    /// Until the catalog changes, readers still take the pool with the old settings.
+    before: Option<sic.index.Store> = .None
+    version: u64 = 0
     /// What was last counted of its vectors.
     counted: Vec<Counted> = []
 }
@@ -39,21 +52,45 @@ priv const OPEN: u64 = 64
 /// The most bytes of document models kept in memory, of all indexes together, and never more than a sixteenth of what an index may
 /// use while it's written. One of 10 million papers has 27 MB.
 const MODELS: u64 = 256 << 20
+/// The most bytes of new columns kept in memory, of all indexes together, and never more than a sixteenth of the same. Three number
+/// fields of 2 million products have about 30 MB, and while a batch replaces them there are two or three of each.
+const COLUMNS: u64 = 256 << 20
 /// An index that was used in the last 10 seconds doesn't give up its models for another. Else searches in many
 /// large ones in turns would copy one each time.
 priv const IN_USE: u64 = 10_000_000_000
 
-fn Shelf.new(dir: str, move hints: std.sync.Sink<sic.index.Upcoming>) -> Shelf { Shelf { dir: dir.clone(), hints: move hints, held: [], used_up: Map.new(), failed: Set.new<u32>() } }
+fn Shelf.new(dir: str, move hints: std.sync.Sink<sic.index.Upcoming>, columns: u64 = COLUMNS, room: u64 = sic.index.COMMONS) -> Shelf { Shelf { dir: dir.clone(), hints: move hints, held: [], holding: sic.index.Holding.new(columns), room: sic.index.Holding.new(room), used_up: Map.new(), failed: Set.new<u32>() } }
 
-fn Shelf.close(move s: Shelf) {
-    let Shelf { held, hints, .. } = move s
+fn Shelf.close(move s: Shelf) needs { std.sys.Fs } {
+    let Shelf { held, hints, holding, room, .. } = move s
     std.sync.Sink.release(move hints)
     held.drain_with { move h => Held.close(move h) }
+    Shared.release_mutex(move holding)
+    Shared.release_mutex(move room)
 }
 
-priv fn Held.close(move h: Held) {
-    let Held { store, .. } = move h
+priv fn Held.close(move h: Held) needs { std.sys.Fs } {
+    let Held { store, before, .. } = move h
+    if move before is .Some(old) { sic.index.Store.close(move old) }
     sic.index.Store.close(move store)
+}
+
+/// Only the worker changes the catalog's index version. It won't change again until this batch counts.
+fn Shelf.changing(mut s: Shelf, number: u32, version: u64) -> sic.index.Store needs { std.sys.Fs } fails { Error } {
+    for i in 0..s.held.len() {
+        if s.held[i].number != number { continue }
+        let .Ok(h) = try s.held.swap_remove(i) else { break }
+        let previous = h.store.separate()
+        std.mem.swap(mut h.store, mut previous)
+        h.version = version
+        let old: Option<sic.index.Store> = .Some(move previous)
+        std.mem.swap(mut h.before, mut old)
+        if move old is .Some(store) { sic.index.Store.close(move store) }
+        let out = h.store.share()
+        s.held.push_linear(move h)
+        return move out
+    }
+    fail internal("The index being written is no longer open.")
 }
 
 fn Shelf.path(s: Shelf, number: u32) -> str { "${s.dir}/$number" }
@@ -63,6 +100,12 @@ fn Shelf.path(s: Shelf, number: u32) -> str { "${s.dir}/$number" }
 fn Shelf.fall_asleep(mut s: Shelf, seen: u64) -> bool {
     s.asleep = s.opened == seen
     s.asleep
+}
+
+/// Has the next opening ring for the worker, unless there was one since its last pass began, and tells whether it will.
+fn Shelf.listen(mut s: Shelf) -> bool {
+    s.listens = match s.looked { .Some(n) => n == s.opened, .None => true }
+    s.listens
 }
 
 /// Whether the worker sleeps and no sync has failed that wasn't made up for.
@@ -123,7 +166,7 @@ fn Shelf.make_room(s: Shelf, dir: str, most: u64, rest_for: u64 = IN_USE) -> boo
 
 /// A handle on an index, which is opened, or made, if it has to be. `commits` gives those that the log has, and whether it's sure
 /// to keep them.
-fn Shelf.take(mut s: Shelf, number: u32, written: bool, commits: || -> (Vec<std.bytes.Bytes>, bool) fails E) -> sic.index.Store needs { std.sys.Fs } fails { Error, E } {
+fn Shelf.take(mut s: Shelf, number: u32, written: bool, version: Option<u64>, commits: || -> (Vec<std.bytes.Bytes>, bool) fails E) -> sic.index.Store needs { std.sys.Fs } fails { Error, E } {
     s.clock += 1
     if written { s.written = .Some(number) }
     for i in 0..s.held.len() {
@@ -135,11 +178,12 @@ fn Shelf.take(mut s: Shelf, number: u32, written: bool, commits: || -> (Vec<std.
             }
             s.held[i].used = s.clock
             s.held[i].at = std.perf.now_ns()
+            if version == .Some(s.held[i].version) && s.held[i].before is .Some(old) { return old.share() }
             return s.held[i].store.share()
         }
     }
     let (logged, sure): (Vec<std.bytes.Bytes>, bool) = commits()?
-    let opened = sic.index.Store.open_logged(s.path(number), logged, s.failed.contains(number), s.used_up.lookup(number), sure) catch { e => fail from_index(e) }
+    let opened = sic.index.Store.open_logged(s.path(number), logged, s.failed.contains(number), s.used_up.lookup(number), sure, s.holding.share(), s.room.share()) catch { e => fail from_index(e) }
     let store = sic.index.Store.hinting(move opened, s.hints.share())
     // From now on the store knows it.
     let _ = s.failed.remove(number)
@@ -156,7 +200,7 @@ fn Shelf.take(mut s: Shelf, number: u32, written: bool, commits: || -> (Vec<std.
 }
 
 /// Closes an index. Whoever opens it again finds it as it was.
-fn Shelf.remove(mut s: Shelf, i: u64) {
+fn Shelf.remove(mut s: Shelf, i: u64) needs { std.sys.Fs } {
     if s.held[i].store.has_failed() { let _ = s.failed.insert(s.held[i].number) }
     if (try s.held.remove(i)) is .Ok(h) { Held.close(move h) }
 }
@@ -168,16 +212,16 @@ fn Shelf.swap_counted(mut s: Shelf, number: u32, move counted: Vec<Counted>) -> 
 }
 
 /// Closes an index that will be opened as the log has it.
-priv fn Shelf.give_up(mut s: Shelf, i: u64) {
+priv fn Shelf.give_up(mut s: Shelf, i: u64) needs { std.sys.Fs } {
     s.used_up.insert(s.held[i].number, s.held[i].store.marks())
     s.remove(i)
 }
 
 /// Closes an index if it has something of a batch that doesn't count, and tells whether it had.
-fn Shelf.take_back(mut s: Shelf, number: u32) -> bool {
+fn Shelf.take_back(mut s: Shelf, number: u32) -> bool needs { std.sys.Fs } {
     for i in 0..s.held.len() {
         if s.held[i].number != number { continue }
-        if !s.held[i].store.is_uncounted() { return false }
+        if !s.held[i].store.is_uncounted() && s.held[i].before.is_none() { return false }
         s.give_up(i)
         return true
     }
@@ -188,16 +232,31 @@ fn Shelf.take_back(mut s: Shelf, number: u32) -> bool {
 fn Shelf.is_uncounted(s: Shelf, number: u32) -> bool { s.held.any({ h => h.number == number && h.store.is_uncounted() }) }
 
 /// Closes an index that has something the log didn't take, but could do without.
-fn Shelf.let_go(mut s: Shelf, number: u32) { if s.held.find_index({ h => h.number == number }) is .Some(i) { s.give_up(i) } }
+fn Shelf.let_go(mut s: Shelf, number: u32) needs { std.sys.Fs } { if s.held.find_index({ h => h.number == number }) is .Some(i) { s.give_up(i) } }
 
-/// Notes that the log has the batch that was written to an index.
-fn Shelf.accept(s: Shelf, number: u32) { for h in s.held { if h.number == number { h.store.accept() } } }
+/// Notes that the log has the batch and hands back the old pool to close outside the lock.
+fn Shelf.accept(mut s: Shelf, number: u32) -> Option<sic.index.Store> {
+    for i in 0..s.held.len() {
+        if s.held[i].number != number { continue }
+        s.held[i].store.accept()
+        if s.held[i].before is .None { return .None }
+        let .Ok(h) = try s.held.swap_remove(i) else { break }
+        let old: Option<sic.index.Store> = .None
+        std.mem.swap(mut h.before, mut old)
+        s.held.push_linear(move h)
+        return move old
+    }
+    .None
+}
 
 /// Whether an index that's open holds files on the disk that it doesn't need anymore, or has to make up for a sync that failed.
 fn Shelf.is_large(s: Shelf, number: u32) -> bool { s.held.any({ h => h.number == number && h.store.is_large() }) }
 
+/// How many bytes of new columns an index has only in memory.
+fn Shelf.held_bytes(s: Shelf, number: u32) -> u64 { if s.held.find_index({ h => h.number == number }) is .Some(i) { s.held[i].store.held_bytes() } else { 0 } }
+
 /// Closes an index whose directory is about to go.
-fn Shelf.drop(mut s: Shelf, number: u32) {
+fn Shelf.drop(mut s: Shelf, number: u32) needs { std.sys.Fs } {
     if s.held.find_index({ h => h.number == number }) is .Some(i) { s.remove(i) }
     let _ = s.used_up.remove(number)
     let _ = s.failed.remove(number)

@@ -57,14 +57,18 @@ pub fn Snapshot.reaches(s: Snapshot, word: str, n: u64) -> bool {
     let (least, most) = (0u64, 0u64)
     let lists: Vec<(u64, List)> = []
     for piece in 0..s.segments() {
-        let segment = s.segment(piece)
-        let .Some(i) = segment.dictionary().find(word) else { continue }
-        least += std.u64.saturating_sub(i.df, segment.removed_rows.to_u64())
+        let .Some(i) = s.segment(piece).dictionary().find(word) else { continue }
         most += i.df
         lists.push((piece, i))
     }
-    if least >= n { return true }
     if most < n { return false }
+    // A list that can't be opened has no documents. The first ones are often enough, and then no other is read.
+    for x in mut lists {
+        if least >= n { return true }
+        let segment = s.segment(x.0)
+        if x.1.open(segment.words()) { least += std.u64.saturating_sub(x.1.df, segment.removed_rows.to_u64()) }
+    }
+    if least >= n { return true }
     let count: u64 = 0
     for (piece, i) in lists {
         let segment = s.segment(piece)
@@ -124,6 +128,8 @@ linear struct Openings {
     laid: Vec<Shared<Opened>> = []
     groups: Vec<Shared<Opened>> = []
     visits: Vec<Visits> = []
+    // The segments and beginnings whose words the disk was asked for.
+    asked: Vec<(u64, str)> = []
 }
 
 // How many more visits a prefix needs in a segment before its lists are grouped.
@@ -135,19 +141,23 @@ priv const MOST_GROUPS: u64 = 2
 struct Opened {
     piece: u64
     prefix: str
-    // Lists of at most one block, and how many rows they hold between them.
+    // Whether all searches share it. What only one has gets no list more once it holds `MOST_HELD` rows.
+    common: bool = false
+    // Lists that are laid out, and how many rows they hold between them. What only one search has is of at most one block.
     short: Vec<List> = []
     held: u64 = 0
     long: Vec<List> = []
-    // Those rows, each above its list and its place there, by pages of 65,536
+    // Those rows, each above its list and in `PLACE_BITS` its place there, by pages of 65,536
     // rows, and where every page ends. Empty until a few rows are wanted.
     uses: Vec<u64> = []
     ends: Vec<u64> = []
-    // Where they are put together.
-    all: Vec<u64> = []
 }
 
-// The most rows to keep of one prefix in one segment, eight bytes each.
+/// So many bits of what's laid out tell the place of a row in its list, so no list may have more than `MOST_LAID` rows.
+const PLACE_BITS: u64 = 9
+const MOST_LAID: u64 = 1 << PLACE_BITS
+
+// The most rows of one prefix in one segment that a search keeps for itself, eight bytes each.
 priv const MOST_HELD: u64 = 1 << 20
 
 // A word's list in one segment. A union reports the tag with what it finds there.
@@ -237,13 +247,22 @@ fn Postings.covering(p: Postings, s: Snapshot, start: u32, end: u64) -> [Listed]
 }
 
 /// Whether the broad part of this prefix has stored membership.
-/// Small leftover lists are read normally.
+/// The lists of segments without it are read normally, up to half as many rows as are stored for the others.
 pub fn Postings.summarized(p: Postings) -> bool {
+    let stored = 0u64
+    for a in p.summaries { stored += a.docs }
+    p.stored_but(std.num.max(4096, stored / 2))
+}
+
+/// Like summarized, but only with at most 4,096 rows in those lists. To look at a few documents they're all gone through each time.
+pub fn Postings.nearly_stored(p: Postings) -> bool { p.stored_but(4096) }
+
+priv fn Postings.stored_but(p: Postings, most: u64) -> bool {
     if p.summaries.is_empty() { return false }
-    let remaining: u64 = 0
+    let rows = 0u64
     for c in p.lists {
-        if c.tag == 1 { remaining += c.list.df }
-        if remaining > 4096 { return false }
+        if c.tag == 1 { rows += c.list.df }
+        if rows > most { return false }
     }
     true
 }
@@ -267,7 +286,7 @@ pub fn Postings.select(mut p: Postings, tag: u32) {
     p.lists.retain { c => c.tag == tag }
     p.cursors.retain { c => c.tag == tag }
     if tag != 1 { p.summaries.clear() }
-    p.pages = tag == 1 && !p.prefix.is_empty() && p.summaries.is_empty() && p.many()
+    p.pages = tag == 1 && !p.prefix.is_empty() && p.many()
     // Unless it's been forgotten.
     if p.id != 0 { p.identify() }
     if p.started { p.heapify() }
@@ -282,8 +301,11 @@ pub fn Postings.bitmap(p: Postings, s: Snapshot, w: Window) -> Vec<u64> {
 /// Whether a scan can avoid reopening a large number of lists in the next window.
 pub fn Postings.many(p: Postings, minimum: u64 = 1024) -> bool { p.lists.len() >= minimum }
 
+/// Whether reading a few places means going through a large number of lists, also those behind what's stored about a letter.
+pub fn Postings.spread(p: Postings) -> bool { p.many() || !p.summaries.is_empty() }
+
 /// Whether a large snapshot has enough ordinary extension lists to read in batches.
-pub fn Postings.broad(p: Postings) -> bool { p.pages }
+pub fn Postings.broad(p: Postings) -> bool { p.pages && p.summaries.is_empty() }
 
 /// Whether the words of a letter are in so many documents that keeping away from their lists pays, even once they're open.
 pub fn Postings.long(p: Postings, s: Snapshot) -> bool { p.df() >= s.long }
@@ -305,17 +327,16 @@ priv fn Postings.rows(p: Postings, s: Snapshot, w: Window, whole: bool, stop: ()
     let end = std.num.min(END_DOC, w.end)
     if end <= base { return [] }
     let result = Vec.filled<u64>((end - base + 63) / 64, 0)
-    if p.pages && !whole {
-        if p.grouped(s, w.start, end) is .Some(open) {
-            if stop() { Shared.release(move open); return [] }
-            s.mark_laid(move open, w.start, end, mut result)
-            return result
-        }
+    let group: Option<Shared<Opened>> = if whole { .None } else { p.grouped(s, w.start, end, stop) }
+    if move group is .Some(open) {
+        if stop() { Shared.release(move open); return [] }
+        s.mark_laid(move open, w.start, end, mut result)
+    } else {
+        let rows: [u32; 128] = [0; 128]
+        let done = if p.crowded(s, w.start, end) is .Some(piece) { p.struck(s, piece, w.start, end, whole, stop, mut result) }
+            else { p.lists_in(s, w.start, end, { => stop() }) { c, x => c.list.bitmap(x, base, mut rows, mut result, whole) } }
+        if !done { return [] }
     }
-    let rows: [u32; 128] = [0; 128]
-    let done = if p.crowded(s, w.start, end) is .Some(piece) { p.struck(s, piece, w.start, end, whole, stop, mut result) }
-        else { p.lists_in(s, w.start, end, { => stop() }) { c, x => c.list.bitmap(x, base, mut rows, mut result, whole) } }
-    if !done { return [] }
     for a in p.summaries {
         if stop() { return [] }
         a.bitmap(s.segment(a.piece), w.start, end, 0, mut result)
@@ -329,7 +350,7 @@ priv fn Postings.rows(p: Postings, s: Snapshot, w: Window, whole: bool, stop: ()
 priv fn Postings.struck(p: Postings, s: Snapshot, piece: u64, start: u32, end: u64, whole: bool, stop: () -> bool, mut result: [u64]) -> bool {
     let (base, lists, n) = (start.to_u64(), p.covering(s, start, end), 0u64)
     let x = s.segment(piece).extent(start, end)
-    x.dead = []
+    x.all = true
     let rows: [u32; 128] = [0; 128]
     while n < lists.len && lists[n].piece == piece {
         lists[n].list.bitmap(x, base, mut rows, mut result, whole)
@@ -343,7 +364,7 @@ priv fn Postings.struck(p: Postings, s: Snapshot, piece: u64, start: u32, end: u
 /// The first segment with lists there, if these are quicker read with its removed rows.
 priv fn Postings.crowded(p: Postings, s: Snapshot, start: u32, end: u64) -> Option<u64> {
     let lists = p.covering(s, start, end)
-    if lists.is_empty() || s.pieces()[lists[0].piece].dead.is_empty() { return .None }
+    if lists.is_empty() || s.pieces()[lists[0].piece].removed == 0 { return .None }
     let piece = lists[0].piece
     let x = s.segment(piece).extent(start, end)
     if x.is_empty() { return .None }
@@ -414,6 +435,19 @@ pub fn Postings.counted(p: Postings, s: Snapshot, w: Window, bits: [u64], emit: 
     let _ = p.chosen(s, w, bits, .Words, { => false }, emit)
 }
 
+/// Whether the lists behind a stored prefix cost less than reading this many
+/// records when the selection can be covered in a single pass over two windows.
+pub fn Postings.short_page(p: Postings, s: Snapshot, n: u64) -> bool {
+    if s.windows() != 2 || n > 2 * MOST_RECORDS || !p.nearly_stored() { return false }
+    // A single short text is cheaper to split again for the price
+    // finalists than to open all spellings across both windows.
+    if s.state.info.mean() <= 128 && s.settings().searchable.len() == 1 { return false }
+    // A row usually takes two or three bytes. More per document means
+    // many spellings can repeat the same work on the selected rows.
+    let bytes = s.beginning(p.prefix).1
+    bytes < n * RECORD_ROWS && bytes <= 3 * p.df()
+}
+
 /// Like counted, but with tag 0 the count only says whether the word is alone in its field: it's 1 or not. With other tags it says
 /// nothing. That's mostly known without reading how many words there are.
 pub fn Postings.alone(p: Postings, s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16, u32) -> ()) {
@@ -433,27 +467,51 @@ priv fn Window.covered(w: Window, bits: [u64]) -> Option<Window> {
     .Some(Window { start: start.to_u32(), end })
 }
 
+priv const REPLAY_LIMIT: u64 = 256
+
 priv fn Postings.chosen(p: Postings, s: Snapshot, w: Window, bits: [u64], counted: FieldSize, stop: () -> bool, emit: (u32, u32, u16, u16, u32) -> ()) -> bool {
     let .Some(range) = w.covered(bits) else { return true }
-    let expand = !p.summaries.is_empty() && !p.replay(s, w.start, range.end, bits, 256, emit)
+    // For a page ranked on one word the selected rows are already its matches. In one
+    // window even a few such records can cost more than all the lists.
+    let most = if counted is .Alone && !p.summaries.is_empty() && s.windows() == 1 {
+        std.num.min(REPLAY_LIMIT, s.beginning(p.prefix).1 / RECORD_ROWS)
+    } else { REPLAY_LIMIT }
+    // One page spanning both windows can be scored with a single walk.
+    let both = counted is .Alone && w.end - w.start.to_u64() > 65536 && s.windows() == 2
+    let expand = !p.summaries.is_empty() && (both || !p.replay(s, w.start, range.end, bits, most, emit))
     let steps = Steps {}
     p.scan_until(s, range.start, range.end, expand, w.start.to_u64(), bits, stop, if counted is .Words { .Counts } else { .Ends }) { c, segment =>
         steps.read(c, segment, counted) { field, at, count => emit(c.doc.to_u32(), c.tag, field, at, count) }
     }
 }
 
+// The most records to read for a window, and about how many bytes of rows in lists take as long to go through as one of them.
+priv const MOST_RECORDS: u64 = 64
+priv const RECORD_ROWS: u64 = 10240
+
 // For a selection of at most `most` in each window, read the matching records instead of
 // opening thousands of lists, unless that's done already and they're short. The literal and unsummarized pieces still use their lists.
 priv fn Postings.replay(p: Postings, s: Snapshot, start: u32, end: u64, bits: [u64], most: u64,
     emit: (u32, u32, u16, u16, u32) -> ()) -> bool {
+    let docs: Vec<u32> = []
+    let .Some(budget) = p.replay_rows(s, start, end, bits, most, mut docs) else { return false }
+    if docs.is_empty() { return true }
+    let read = try s.replay(docs, p.prefix, true, budget) { id, tag, field, at, count =>
+        if tag != 0 { emit(id, tag, field, at, count) }
+    }
+    read is .Ok(true)
+}
+
+// Append the records of this window, returning its byte budget. None means to open the lists.
+priv fn Postings.replay_rows(p: Postings, s: Snapshot, start: u32, end: u64, bits: [u64], most: u64, mut docs: Vec<u32>) -> Option<u64> {
     let ready = Shared.with_mutex(s.opened) { mut all => all.laid.any({ open => Shared.with(open, { o => o.prefix == p.prefix }) }) }
-    if ready && !p.long(s) { return false }
+    if ready && !p.long(s) { return .None }
     let n = (end - start.to_u64() + 63) >> 6
     let windows = (n + 1023) >> 10
     let selected = 0u64
     for i in 0..n {
         selected += bits[i].popcount()
-        if selected > most * windows { return false }
+        if selected > most * windows { return .None }
     }
     let mask = Vec.filled<u64>(n, 0)
     for a in p.summaries { a.bitmap(s.segment(a.piece), start, end, 0, mut mask) }
@@ -461,13 +519,52 @@ priv fn Postings.replay(p: Postings, s: Snapshot, start: u32, end: u64, bits: [u
     for i in 0..n {
         mask[i] &= bits[i]
         hits += mask[i].popcount()
-        if hits > 16 * windows { return false }
+        if hits > MOST_RECORDS * windows { return .None }
     }
-    if hits == 0 { return true }
+    if hits == 0 { return .Some(0) }
+    // More than a few only pay if they cost less than what these windows have of the lists.
+    if hits > 16 * windows && (!p.long(s) || hits * RECORD_ROWS * s.windows() > s.beginning(p.prefix).1 * windows) { return .None }
     // Reading one record costs about as much as going through this many rows of open lists, and opening the lists about three times that again.
-    if p.long(s) && hits * 65536 > p.df() * if ready { 1u64 } else { 4u64 } { return false }
+    if p.long(s) && hits * 65536 > p.df() * if ready { 1u64 } else { 4u64 } { return .None }
+    for i in 0..mask.len() {
+        let bits = mask[i]
+        while bits != 0 {
+            docs.push(start + ((i << 6) + bits.trailing_zeros()).to_u32())
+            bits &= bits - 1
+        }
+    }
     // The lists have to be gone through again for each window, so a few long records are worth more bytes the longer the lists are.
-    (try s.extensions(start, mask, p.prefix, std.num.max(65536, p.df() / 8) * windows, emit)) is .Ok(true)
+    .Some(std.num.max(65536, p.df() / 8) * windows)
+}
+
+/// Ask together for records that filtered will read one window at a time. The numbers are in order.
+/// For a trailing prefix, keep only the documents which still need it.
+pub fn Postings.expect_replay(p: Postings, s: Snapshot, selected: [u32], until: u64, keep: (u32) -> bool) {
+    if p.summaries.is_empty() || selected.len < 2 || !s.missed() || !s.uncapped(p.prefix) { return }
+    // One page of document numbers at most, even if the search expires during the first window.
+    let ids = selected[..std.num.min(selected.len, 1024)]
+    if ids[0] >> 16 == ids[ids.len - 1] >> 16 { return }
+    let docs: Vec<u32> = []
+    let at = 0u64
+    while at < ids.len {
+        if std.perf.now_ns() >= until { return }
+        let w = Window.new(ids[at].to_u64() >> 16)
+        let first = at
+        while at < ids.len && ids[at].to_u64() < w.end { at += 1 }
+        // A partial window could pass a limit that the complete one fails.
+        if at < selected.len && selected[at].to_u64() < w.end { break }
+        let start = ids[first] & ~63u32
+        let end = ids[at - 1].to_u64() + 1
+        let bits = Vec.filled<u64>((end - start.to_u64() + 63) >> 6, 0)
+        for id in ids[first..at] {
+            if !keep(id) { continue }
+            let bit = (id - start).to_u64()
+            bits[bit >> 6] |= 1u64 << (bit & 63)
+        }
+        let _ = p.replay_rows(s, start, end, bits, REPLAY_LIMIT, mut docs)
+    }
+    // A miss is already known. Sampling records here would wait for the very pages we intend to ask for.
+    if docs.len() > 1 { s.leave_word([], docs, false, .Records, until) }
 }
 
 // These probes visit one spelling at a time, avoiding a merge of large unions.
@@ -482,15 +579,14 @@ priv fn Postings.scan_until(p: Postings, s: Snapshot, start: u32, end: u64, expa
     // Making these costs about as much as going past the empty words for a few lists. Lists of one block never do that.
     let filled: Vec<u64> = if p.lists.len() >= WALKED_LISTS { filled_words(bits) } else { [] }
     if !bits.is_empty() && s.ahead().cold && !s.rows_asked() { p.expect_places(s, start, end, base, bits, fields) }
-    if p.pages {
-        if p.grouped(s, start, end) is .Some(open) {
-            if stop() { Shared.release(move open); return false }
-            return s.scan_laid(move open, start, end, base, bits, filled, mut rows, stop, hit)
+    let done = if p.grouped(s, start, end, stop) is .Some(open) {
+        if stop() { Shared.release(move open); return false }
+        s.scan_laid(move open, start, end, base, bits, filled, mut rows, stop, hit)
+    } else {
+        p.lists_in(s, start, end, { => stop() }) { list, x =>
+            let c = list.list.cursor(list.piece, list.tag)
+            c.scan(x, base, bits, filled, mut rows, hit)
         }
-    }
-    let done = p.lists_in(s, start, end, { => stop() }) { list, x =>
-        let c = list.list.cursor(list.piece, list.tag)
-        c.scan(x, base, bits, filled, mut rows, hit)
     }
     if !done || !expand { return done }
     for a in p.summaries { if stop() || !p.scan_extensions(s, a.piece, start, end, base, bits, mut filled, mut rows, stop, hit) { return false } }
@@ -545,20 +641,27 @@ priv fn Snapshot.laid(s: Snapshot, piece: u64, prefix: str) -> Option<Shared<Ope
 // would take them just as long. None too if it was stopped.
 priv fn Snapshot.laid_out(s: Snapshot, piece: u64, prefix: str, rows: u64, stop: () -> bool) -> Option<Shared<Opened>> {
     if s.laid(piece, prefix) is .Some(open) { return .Some(move open) }
-    Shared.with_mutex(s.opening) { mut _ =>
-        if s.laid(piece, prefix) is .Some(open) { return .Some(move open) }
-        let seg = s.segment(piece)
-        let open = s.take_opened(piece, prefix) ?? (seg.open(s, piece, prefix, s.closed(), { => stop() }) ?? return .None)
-        let work: [u32; 128] = [0; 128]
-        if !open.pays(seg, rows) || !open.lay_out(seg, mut work, { => stop() }) {
-            Shared.with_mutex(s.opened) { mut all => all.letters.push(move open) }
-            return .None
-        }
-        let whole = Shared.new(move open)
-        let own = whole.share()
-        Shared.with_mutex(s.opened) { mut all => all.laid.push_linear(move whole) }
-        .Some(move own)
+    Shared.with_mutex(s.opening) { mut _ => s.first_laid(piece, prefix, rows, stop) }
+}
+
+priv fn Snapshot.first_laid(s: Snapshot, piece: u64, prefix: str, rows: u64, stop: () -> bool) -> Option<Shared<Opened>> {
+    if s.laid(piece, prefix) is .Some(open) { return .Some(move open) }
+    let seg = s.segment(piece)
+    let known = s.take_opened(piece, prefix)
+    let paid = match known { .Some(own) => pays(own.short.len(), own.held, seg, rows), .None => true }
+    if paid && seg.dictionary().many(prefix) * std.mem.size_of<List>() > s.alone {
+        if s.common(piece, prefix, rows, stop) is .Some(open) { return .Some(move open) }
     }
+    let open = match move known { .Some(own) => move own, .None => seg.open(s, piece, prefix, s.closed(), stop) ?? return .None }
+    let work: [u32; 128] = [0; 128]
+    if !pays(open.short.len(), open.held, seg, rows) || !open.lay_out(seg, mut work, stop) {
+        Shared.with_mutex(s.opened) { mut all => all.letters.push(move open) }
+        return .None
+    }
+    let whole = Shared.new(move open)
+    let own = whole.share()
+    Shared.with_mutex(s.opened) { mut all => all.laid.push_linear(move whole) }
+    .Some(move own)
 }
 
 // Taken out while in use, so that what a hit leads to can read the same prefix.
@@ -571,6 +674,11 @@ priv fn Snapshot.take_opened(s: Snapshot, piece: u64, prefix: str) -> Option<Ope
         }
         .None
     }
+}
+
+// From now on no visit is enough.
+priv fn Snapshot.visit_no_more(s: Snapshot, piece: u64, prefix: str) {
+    Shared.with_mutex(s.opened) { mut all => for v in mut all.visits { if v.piece == piece && v.prefix == prefix { v.left = std.u64.MAX } } }
 }
 
 // Counts a visit to a prefix in a segment. True once there were as many as `needed`.
@@ -607,8 +715,9 @@ priv fn Snapshot.keep_group(s: Snapshot, move open: Opened) -> Shared<Opened> {
     own
 }
 
+@inline
 fn Opened.hold(mut out: Opened, list: List) -> bool {
-    if list.df > POSTING_BLOCK || out.held >= MOST_HELD { return false }
+    if list.df > POSTING_BLOCK || out.held >= MOST_HELD && !out.common { return false }
     out.short.push(list)
     out.held += list.df
     true
@@ -625,27 +734,23 @@ fn Segment.open(s: Segment, disk: Snapshot, piece: u64, prefix: str, move out: O
     out.ends.clear()
     let d = s.dictionary()
     let cold = disk.ahead().cold && d.count != 0
-    if cold {
-        disk.expect_stretches(piece, d.words_with(prefix))
-    }
-    let ends: Vec<u64> = []
+    disk.expect_words(piece, prefix)
     let parts: Vec<(u64, u64)> = []
-    if !out.take_lists(d, prefix, cold, mut ends, mut parts, stop) { return .None }
+    if !out.take_lists(d, prefix, cold, mut parts, stop) { return .None }
     disk.expect_stretches(piece, move parts)
-    if !out.find_skips(d, ends, stop) { return .None }
     .Some(move out)
 }
 
-// Takes the lists of all longer words, which end there. The stretches that every search reads of them are only put together if
+// Takes the lists of all longer words. The stretches that every search reads of them are only put together if
 // they're `wanted`. False if time runs out.
-priv fn Opened.take_lists(mut out: Opened, d: Dictionary, prefix: str, wanted: bool, mut ends: Vec<u64>, mut parts: Vec<(u64, u64)>, stop: () -> bool) -> bool {
+priv fn Opened.take_lists(mut out: Opened, d: Dictionary, prefix: str, wanted: bool, mut parts: Vec<(u64, u64)>, stop: () -> bool) -> bool {
     let (n, late, from, upto) = (0u64, false, 0u64, 0u64)
     d.prefix_headers(prefix) { list, end, same =>
         n += 1
         late = n % LISTS_A_LOOK == 0 && stop()
         if !late && !same {
             if wanted {
-                let size = if list.df <= POSTING_BLOCK { 2 * list.df + 4 } else { 1 + list.blocks() * (list.width.to_u64() + 1) }
+                let size = if list.df <= POSTING_BLOCK { 2 * list.df + 4 } else { list.skips() }
                 let to = std.num.min(end, list.docs + size)
                 // Most lie next to each other.
                 if upto != 0 && list.docs >= from && list.docs <= upto + 4096 { upto = std.num.max(upto, to) } else {
@@ -654,23 +759,12 @@ priv fn Opened.take_lists(mut out: Opened, d: Dictionary, prefix: str, wanted: b
                     upto = to
                 }
             }
-            if !out.hold(list) { out.long.push(list); ends.push(end) }
+            if !out.hold(list) { out.long.push(list) }
         }
         !late
     }
     if upto != 0 { parts.push((from, upto)) }
     !late
-}
-
-// Finds where the blocks of the long lists are, which end there. False if time runs out.
-priv fn Opened.find_skips(mut out: Opened, d: Dictionary, ends: [u64], stop: () -> bool) -> bool {
-    for i in 0..ends.len {
-        if i % LISTS_A_LOOK == 0 && stop() { return false }
-        let list = out.long[i]
-        if !list.skips(d.bytes, ends[i]) { out.long.truncate(i); return true }
-        out.long[i] = list
-    }
-    true
 }
 
 // How many visits to one window it takes to save more list lookups than
@@ -682,34 +776,41 @@ priv fn visits(lists: [Listed], docs: u64) -> u64 {
         if c.list.df <= POSTING_BLOCK { short += 1; held += c.list.df }
     }
     let pages = (docs + 65535) >> 16
-    if 16 * held + std.mem.size_of<List>() * lists.len + 8 * (pages + 1) > MOST_OPENED { return std.u64.MAX }
     let read = (2 * held + pages - 1) / pages
     if read >= short { return std.u64.MAX }
     held / (short - read)
 }
 
-priv fn Postings.grouped(p: Postings, s: Snapshot, start: u32, end: u64) -> Option<Shared<Opened>> {
-    if end > start.to_u64() + 65536 { return .None }
+// The lists of the only segment there that has no stored set for the prefix, laid out once that pays. None too if it was stopped.
+priv fn Postings.grouped(p: Postings, s: Snapshot, start: u32, end: u64, stop: () -> bool) -> Option<Shared<Opened>> {
+    if !p.pages || end > start.to_u64() + 65536 { return .None }
     let lists = p.covering(s, start, end)
     if lists.len < 512 || lists[0].piece != lists[lists.len - 1].piece { return .None }
     let piece = lists[0].piece
     let seg = s.segment(piece)
     if seg.docs.to_u64() <= s.group_after { return .None }
     if s.laid(piece, p.prefix) is .Some(open) { return .Some(move open) }
-    if !s.often_visited(piece, p.prefix, { => visits(lists, seg.docs.to_u64()) }) { return .None }
-    Shared.with_mutex(s.opening) { mut _ =>
-        if s.laid(piece, p.prefix) is .Some(open) { return .Some(move open) }
-        let open = Opened { piece, prefix: p.prefix.clone() }
-        // Reserve from empty buffers so the limit includes spare capacity.
-        let short = 0u64
-        for c in lists { if c.list.df <= POSTING_BLOCK { short += 1 } }
-        open.short.reserve(short)
-        open.long.reserve(lists.len - short)
-        for c in lists { if !open.hold(c.list) { open.long.push(c.list) } }
-        let work: [u32; 128] = [0; 128]
-        let _ = open.lay_out(seg, mut work) { => false }
-        .Some(s.keep_group(move open))
+    if !s.has_common(piece, p.prefix) && !s.often_visited(piece, p.prefix, { => visits(lists, seg.docs.to_u64()) }) { return .None }
+    Shared.with_mutex(s.opening) { mut _ => p.first_grouped(s, seg, lists, stop) }
+}
+
+priv fn Postings.first_grouped(p: Postings, s: Snapshot, seg: Segment, lists: [Listed], stop: () -> bool) -> Option<Shared<Opened>> {
+    let piece = lists[0].piece
+    if s.laid(piece, p.prefix) is .Some(open) { return .Some(move open) }
+    let size = Size { lists: lists.len, pages: seg.pages() }
+    for c in lists { size.add(c.list) }
+    if size.bytes() > s.alone {
+        if s.common(piece, p.prefix, 0, stop) is .Some(open) { return .Some(move open) }
+        s.visit_no_more(piece, p.prefix)
+        return .None
     }
+    let open = Opened.sized(size)
+    open.piece = piece
+    open.prefix = p.prefix.clone()
+    for c in lists { if !open.hold(c.list) { open.long.push(c.list) } }
+    let work: [u32; 128] = [0; 128]
+    if !open.lay_out(seg, mut work, stop) { return .None }
+    .Some(s.keep_group(move open))
 }
 
 fn Opened.pages(open: Opened, first: u64, last: u64) -> [u64] from { open } {
@@ -732,7 +833,7 @@ priv fn Opened.bitmap(open: Opened, s: Segment, start: u32, end: u64, mut result
         for list in open.long { rows += list.df }
         late = rows >= x.plenty()
     }
-    if late { x.dead = [] }
+    if late { x.all = true }
     let rows: [u32; 128] = [0; 128]
     for list in open.long { list.bitmap(x, start.to_u64(), mut rows, mut result, false) }
     if late { x.strike(start.to_u64(), mut result) }
@@ -752,7 +853,7 @@ priv fn Opened.expect(open: Opened, disk: Snapshot, s: Segment, first: u32, limi
     for use in open.pages((first >> 16).to_u64(), ((limit - 1) >> 16).to_u64()) {
         let row = (use >> 32).to_u32()
         if row < first || row >= limit { continue }
-        if selected(bits, s.global(row).to_u64() - base) { used.push((use & 0xffff_ffff) >> 7) }
+        if selected(bits, s.global(row).to_u64() - base) { used.push((use & 0xffff_ffff) >> PLACE_BITS) }
     }
     used.sort_unstable()
     used.dedup()
@@ -776,16 +877,16 @@ priv fn selected_rows(s: Segment, start: u32, end: u64, bits: [u64]) -> u64 {
     rows
 }
 
-// Whether so few rows are wanted that it pays to have the lists laid out. Decoding a block again for each hit has to cost less than
-// looking into every list.
-priv fn Opened.pays(open: Opened, s: Segment, rows: u64) -> bool { open.held * rows < 4 * open.short.len() * s.docs.to_u64() }
+// Whether so few rows are wanted that it pays to have lists that hold so many laid out. Decoding a block again for each hit has to cost
+// less than looking into every list.
+fn pays(lists: u64, held: u64, s: Segment, rows: u64) -> bool { held * rows < 4 * lists * s.docs.to_u64() }
 
 priv fn Opened.scan(open: Opened, disk: Snapshot, s: Segment, start: u32, end: u64, base: u64, bits: [u64], filled: [u64],
     mut work: [u32; 128], stop: () -> bool, hit: (Cursor, Segment) -> ()) -> bool {
     let x = s.extent(start, end)
     if x.is_empty() { return true }
     let (first, limit) = (x.first, x.limit)
-    if !open.ends.is_empty() && open.pays(s, selected_rows(s, start, end, bits)) {
+    if !open.ends.is_empty() && pays(open.short.len(), open.held, s, selected_rows(s, start, end, bits)) {
         if bits.len() != 0 && disk.ahead().cold { open.expect(disk, s, first, limit, base, bits) }
         let hits = 0u64
         for use in open.pages((first >> 16).to_u64(), ((limit - 1) >> 16).to_u64()) {
@@ -817,55 +918,79 @@ priv fn Opened.scan(open: Opened, disk: Snapshot, s: Segment, start: u32, end: u
 // False if it was stopped, and then nothing is laid out.
 fn Opened.lay_out(mut open: Opened, s: Segment, mut gaps: [u32; 128], stop: () -> bool) -> bool {
     let b = s.words()
-    let all = std.mem.take(mut open.all)
-    all.clear()
-    all.reserve(open.held)
+    let uses = std.mem.take(mut open.uses)
+    uses.clear()
+    uses.reserve(open.held)
     for i in 0..open.short.len() {
-        if i % LISTS_A_LOOK == 0 && stop() { open.all = move all; return false }
+        if i % LISTS_A_LOOK == 0 && stop() { open.uses = move uses; return false }
+        if !open.short[i].open(b) { continue }
         let c = open.short[i].cursor(open.piece)
-        let list = i << 7
         if c.list.single {
             let at = c.list.docs
-            all.push((read_var(b, mut at) << 32) | list)
+            uses.push((read_var(b, mut at) << 32) | (i << PLACE_BITS))
             continue
         }
-        let bytes = c.block(b, false)
-        let row = c.row.to_u64()
-        if c.width == DENSE {
-            let at = c.at
-            let n = 0u64
-            while bytes != 0 {
-                let word = chunk(b, mut at, mut bytes)
-                while word != 0 {
-                    all.push(((row + word.trailing_zeros()) << 32) | list | n)
-                    n += 1
-                    word &= word - 1
+        for block in 0..c.list.blocks() {
+            c.next = block * POSTING_BLOCK
+            let (first, count) = ((i << PLACE_BITS) | c.next, std.num.min(c.list.df - c.next, POSTING_BLOCK))
+            let bytes = c.block(b, false)
+            let row = c.row.to_u64()
+            if c.width == DENSE {
+                let at = c.at
+                let n = 0u64
+                while bytes != 0 {
+                    let word = chunk(b, mut at, mut bytes)
+                    while word != 0 {
+                        uses.push(((row + word.trailing_zeros()) << 32) | (first + n))
+                        n += 1
+                        word &= word - 1
+                    }
+                    row += 64
                 }
-                row += 64
+                continue
             }
-            continue
-        }
-        read_low(b, c.at, c.width.to_u64(), c.list.df, 0, c.list.df, mut gaps)
-        for n in 0..c.list.df {
-            if n != 0 { row += 1 }
-            row += gaps[n].to_u64()
-            all.push((row << 32) | list | n)
+            read_low(b, c.at, c.width.to_u64(), count, 0, count, mut gaps)
+            for n in 0..count {
+                if n != 0 { row += 1 }
+                row += gaps[n].to_u64()
+                uses.push((row << 32) | (first + n))
+            }
         }
     }
-    // Starts of the pages first, which filling them turns into their ends.
-    let ends = Vec.filled<u64>(((s.docs.to_u64() + 65535) >> 16) + 1, 0)
-    for use in all { ends[(use >> 48) + 1] += 1 }
-    for i in 1..ends.len() { ends[i] += ends[i - 1] }
-    open.uses.truncate(all.len())
-    open.uses.reserve(all.len() - open.uses.len())
-    while open.uses.len() < all.len() { open.uses.push(0) }
-    for use in all {
-        open.uses[ends[use >> 48]] = use
-        ends[use >> 48] += 1
-    }
-    open.ends = move ends
-    open.all = move all
+    open.ends = sort_by_page(mut uses, s.pages() + 1)
+    open.uses = move uses
     true
+}
+
+// Puts rows in the order of their pages, in any order within a page, and tells where each page ends. There can be so many rows that a
+// second place for them would be most of what a search takes in memory.
+priv fn sort_by_page(mut uses: [u64], pages: u64) -> Vec<u64> {
+    // How many each page has, and then where its next one goes.
+    let next = Vec.filled<u64>(pages, 0)
+    for use in uses { next[use >> 48] += 1 }
+    let (ends, sum) = (Vec.with_capacity<u64>(pages), 0u64)
+    for page in 0..pages {
+        let n = next[page]
+        next[page] = sum
+        sum += n
+        ends.push(sum)
+    }
+    for page in 0..pages {
+        while next[page] < ends[page] {
+            let use = uses[next[page]]
+            // Each step puts one where it belongs and takes up the one that was there.
+            while use >> 48 != page {
+                let to = use >> 48
+                let other = uses[next[to]]
+                uses[next[to]] = use
+                next[to] += 1
+                use = other
+            }
+            uses[next[page]] = use
+            next[page] += 1
+        }
+    }
+    ends
 }
 
 /// Whether a match could start field in this window. False rules out
@@ -1028,11 +1153,11 @@ priv fn Cursor.fills(c: Cursor, s: Segment, field: Option<u16>, at: Option<u64>,
     let (inside, placed, whole) = (field is .None, at is .None, false)
     // Where a single match is takes less to find than how many words its field has, and mostly settles it.
     if c.end == c.first + 1 {
-        c.each(s) { f, position =>
-            if field == .Some(f) { inside = true }
-            if at == .Some(position.to_u64()) { placed = true }
-            if !together || inside && placed { whole = s.word_count(c.row, f).to_u64() == count }
-        }
+        let p = FieldPosition {}
+        let position = p.locate(s, c.row, c.first_step(s.words()), false)
+        if field == .Some(p.field) { inside = true }
+        if at == .Some(position.to_u64()) { placed = true }
+        if !together || inside && placed { whole = p.words(s, c.row).to_u64() == count }
         return (inside, placed, whole)
     }
     if !sized && together && !s.layout.single && s.layout.columns == 0 {
@@ -1185,7 +1310,7 @@ pub fn Postings.earliest(p: Postings, s: Snapshot, w: Window, limits: [u16], bit
 
 // Whether it pays to look at every row of a word's long lists for those in the first field: with few rows asked for it doesn't.
 priv fn Postings.by_blocks(p: Postings, s: Snapshot, start: u32, end: u64, field: u16, bits: [u64]) -> bool {
-    if p.pages { return false }
+    if p.broad() { return false }
     let lists = p.covering(s, start, end)
     if lists.is_empty() { return false }
     let (piece, segment, any) = (lists[0].piece, s.segment(lists[0].piece), false)
@@ -1574,7 +1699,7 @@ pub fn Postings.mark_ids(p: Postings, s: Snapshot, ids: [u32], mut keep: Vec<u64
     let last = ids[ids.len - 1]
     // Across many spellings one scan is cheaper than seeking every list
     // for each candidate. Keep the mask small even across distant pieces.
-    if ids.len >= 256 && (p.pages || p.summaries.any({ a => a.code(s.segment(a.piece), 0) & BY_WINDOW != 0 })) {
+    if ids.len >= 256 && (p.broad() || p.summaries.any({ a => a.code(s.segment(a.piece), 0) & BY_WINDOW != 0 })) {
         let i = 0u64
         while i < ids.len {
             let first = ids[i]
@@ -1697,33 +1822,35 @@ pub fn Postings.followed(left: Postings, s: Snapshot, right: Postings, start: u3
     }
 }
 
-// Each row that the lists share, until emit returns false.
+// Each row from `first` to before `end` that the lists share, until emit returns false. It's only false once stop says so, which is
+// asked however few rows they share.
 @inline
-fn Segment.common(s: Segment, a: Cursor, b: Cursor, emit: (mut BlockRows, mut BlockRows) -> bool) {
+fn Segment.common(s: Segment, a: Cursor, b: Cursor, first: u32, end: u32, stop: () -> bool, emit: (mut BlockRows, mut BlockRows) -> bool) -> bool {
     let left = BlockRows { c: a }
     let right = BlockRows { c: b }
     let src = s.words()
-    let target = 0u32
-    while left.seek(src, target) {
+    let target = first
+    let seen = 0u64
+    while target < end && left.seek(src, target) {
+        seen += 1
+        if seen % 64 == 0 && stop() { return false }
         let row = left.ids[left.index]
-        if !right.seek(src, row) { return }
+        if row >= end || !right.seek(src, row) { return true }
         target = right.ids[right.index]
         if target != row { continue }
-        if s.alive(row) && !emit(mut left, mut right) { return }
+        if s.alive(row) && !emit(mut left, mut right) { return true }
         left.index += 1
         right.index += 1
     }
+    true
 }
 
 // Before it goes on from row `first` it calls `reach`, which gives the next such row.
 priv fn Segment.pairs(s: Segment, a: Cursor, b: Cursor, together: Option<Vec<u16>>, limit: u64, mut steps: Vec<u32>, stop: () -> bool, first: u32, reach: (u32) -> u32) -> u64 {
     let next = if first == 0 { reach(0) } else { first }
     let count = 0u64
-    let seen = 0u64
     let src = s.words()
-    s.common(a, b) { left, right =>
-        seen += 1
-        if seen % 64 == 0 && stop() { return false }
+    let _ = s.common(a, b, 0, std.u32.MAX, { => stop() }) { left, right =>
         if left.ids[left.index] >= next { next = reach(left.ids[left.index]) }
         left.pick(src)
         right.pick(src)

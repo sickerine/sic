@@ -36,7 +36,7 @@ fn starts_again(exit: std.sys.Exit, ready: bool, stopping: bool, quick: u64) -> 
 fn ended_at_once(before: u64, took: u64, asked: bool) -> u64 { if took < SOON && !asked { before + 1 } else { 0 } }
 
 /// Runs the server with these arguments until it ends for good. Passes on the signals that end one.
-fn keep(args: [str]) needs { std.sys.Process, std.sys.Fs, std.sys.Signals, std.sys.Threads, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+fn keep(args: [str]) needs { std.sys.Process, std.sys.Fs, std.sys.Signals, std.sys.Threads, std.sys.Clock, std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
     let command = std.sys.command(std.sys.Process.self_path()?)
     command.args = [KEEPER]
     for a in args { command.args.push(a.clone()) }
@@ -82,8 +82,19 @@ fn ignores_hup() -> Option<bool> needs { std.sys.Fs } {
     .None
 }
 
+// In a PID namespace the keeper can inherit the encoder when a server is killed.
+// Peek before reaping. Only IoChild.wait may collect the current server's exit.
+priv fn reap_orphans(server: u32) needs { std.sys.ProcSys } {
+    while true {
+        let .Ok(.Some(dead)) = try std.sys.wait_no_reap(std.sys.P_ALL, 0, true) else { return }
+        if dead.pid == server.to_i32() { return }
+        let info = std.sys.WaitSigInfo.zero()
+        if (try std.sys.ProcSys.waitid(std.sys.P_PID, dead.pid.to_u32(), mut info, std.sys.WEXITED | std.sys.WNOHANG)) is .Err(_) { return }
+    }
+}
+
 /// Starts the server, again and again while that makes sense, and gives the exit code of the last.
-priv fn Bond.restart(b: Bond, command: std.sys.Command) -> u8 needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+priv fn Bond.restart(b: Bond, command: std.sys.Command) -> u8 needs { std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
     let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true }
     let quick: u64 = 0
     let next = command.clone()
@@ -95,9 +106,19 @@ priv fn Bond.restart(b: Bond, command: std.sys.Command) -> u8 needs { std.sys.Pr
         // A signal may have come while there was no child to pass it to.
         let missed = b.stopping.load(.SeqCst)
         if missed != 0 { std.sys.Process.kill(child.pid().to_u64(), missed.to_i32()) ?? () }
-        // Waiting for the end of the output needs no looking now and then whether the child still runs.
+        // Only PID 1 after a restart can have an adopted encoder still running.
         let word = std.bytes.Bytes.new()
-        while (child.read_stdout_some(mut word) ?? 0) > 0 { b.ready.store(true, .SeqCst) }
+        let adopting = next.args[0] == AGAIN && std.sys.Process.pid() == 1
+        while true {
+            if adopting {
+                reap_orphans(child.pid())
+                match try child.read_stdout_within(mut word, 1_000_000_000) {
+                    .Err(e) => { if e.kind is .TimedOut { continue }; break }
+                    .Ok(n) => if n == 0 { break }
+                }
+            } else if (child.read_stdout_some(mut word) ?? 0) == 0 { break }
+            b.ready.store(true, .SeqCst)
+        }
         let exit = std.sys.IoChild.wait(move child)?
         b.child.store(0, .SeqCst)
         quick = ended_at_once(quick, std.sys.Clock.now() - began, word.len() > READY.len())
@@ -121,7 +142,7 @@ priv fn Bond.hear(b: Bond, s: std.sys.Signal) needs { std.sys.Process } {
 struct Ending {
     /// Whether the server is open, so that there's something to end in order.
     up: std.sync.Atomic<bool>
-    signals: std.sync.Channel<std.sys.Signal>
+    signals: std.sync.Channel<sic.embedders.Notice>
 }
 
 /// How long a server has to end in order, in nanoseconds.
@@ -137,11 +158,15 @@ fn code_after(s: std.sys.Signal) -> u8 { if s == .Term { 0 } else { (128 + std.s
 /// Waits for a signal and gives the exit code once the server has to end at once. It waits from the very start: a dump may take
 /// an hour to open, and somebody who doesn't want to wait for that would have to kill the server. An open server ends in order,
 /// unless that takes too long or there's a second signal. Nothing is lost either way, for what was promised is on the disk.
-fn wait_for_end(watcher: std.sys.SignalWatcher, ending: std.sync.Shared<Ending>) -> u8 needs { std.sys.Signals, std.sys.Clock } {
+fn wait_for_end(watcher: std.sys.SignalWatcher, ending: std.sync.Shared<Ending>) -> u8 needs { std.sys.Signals, std.sys.Clock, std.sys.Fs } {
     while true {
         let s = match try std.sys.Signals.wait(watcher, .None) { .Ok(.Some(s)) => s, .Ok(.None) => continue, .Err(_) => return 1 }
         if std.sync.Shared.with(ending, { e => e.up.load(.SeqCst) }) {
-            std.sync.Shared.with(ending) { e => e.signals.send(s) }
+            std.sync.Shared.with(ending) { e =>
+                let sink = e.signals.sink()
+                sic.embedders.post(sink, .Stop { signal: s })
+                std.sync.Sink.release(move sink)
+            }
             let until = std.sys.Clock.now() + SAME
             while std.sys.Clock.now() < until { let _ = try std.sys.Signals.wait(watcher, .Some(until.saturating_sub(std.sys.Clock.now()))) }
             let _ = try std.sys.Signals.wait(watcher, .Some(LAST))
@@ -151,9 +176,9 @@ fn wait_for_end(watcher: std.sys.SignalWatcher, ending: std.sync.Shared<Ending>)
     1
 }
 
-fn Ending.close(move e: Ending) {
+fn Ending.close(move e: Ending) needs { std.sys.Fs } {
     let Ending { signals, .. } = move e
-    std.sync.Channel.release(move signals)
+    std.sync.Channel.close_drain(move signals) { move n => sic.embedders.Notice.drop(move n) }
 }
 
 /// What the parent hears first: the server can answer. If it breaks down from here on it's started again.
