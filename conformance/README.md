@@ -6,7 +6,7 @@ Four ways to find out how close a program is to Meilisearch 1.60.1. All take the
 |---|---|---|
 | `./run.sh BINARY [FILTER]` | Meilisearch's integration tests, and the tests of its search library, over HTTP | 1179 of 1179, 2 minutes |
 | `./js.py BINARY [FILTER]` | the tests of the JavaScript SDK | 1765 of 1765, 1 minute |
-| `./clients.py BINARY [CLIENT ...]` | the tests of the other SDKs and of integrations | [the README's table](../README.md#clients-that-work-unchanged), an hour |
+| `./clients.py BINARY [CLIENT ...]` | the tests of the other SDKs and of integrations | [the README's table](../README.md#client-test-results), an hour |
 | `./compare.py BINARY` | the same random questions to Meilisearch and the program | no new differences |
 
 They need Python 3.9, git, and `cargo` (for `run.sh`), Node and `pnpm` (for `js.py`) or Docker (for `clients.py`: Docker Desktop, or Docker on Linux). The first run fetches the tests and builds them, which takes several minutes and 10 GB for `run.sh`. It does so again after a change in `official/`, in a new folder; old ones can be deleted.
