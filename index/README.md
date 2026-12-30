@@ -219,11 +219,10 @@ live documents containing the two words in order one position apart. In attribut
 it only requires both words to occur in one field. Counting stops at `limit`.
 
 A short beginning can have so many words that looking into each of their lists takes most of a search. In a segment where those are
-more than 3 MB they're laid out by document once for all searches that run at the moment ([commons.blood](commons.blood)). The first one that
-needs them does it, and the last one lets go of them. All indexes together have an eighth of `--max-indexing-memory` for that,
-and no more than 128 MB. What takes more than a quarter of it is laid out in a compact form ([compact.blood](compact.blood)), where a hit has
-to read a little again. If that's still too much, the lists of up to 256 rows are laid out alone, or of up to 128 and so on, and searches look
-into the others for every window. Where not even the shortest have room each search goes on by itself.
+more than 3 MB they're laid out by document once for all searches that run at the moment ([commons.blood](commons.blood),
+[compact.blood](compact.blood)). The first one that needs them does it, and the last one lets go of them. All indexes together have an eighth of
+`--max-indexing-memory` for that, and no more than 128 MB. If there's no room for all lists, those of up to 256 rows are laid out alone, or of up
+to 128 and so on, and searches look into the others for every window. Where not even the shortest have room each search goes on by itself.
 
 Typo expansion excludes zero edits. Its maximum is 0, 1 or 2 as decided by the caller.
 A change to the first character costs an additional edit. At most 150 one-edit and 50 two-edit
