@@ -1195,6 +1195,123 @@ test "a dump has all documents that are left, in their order" (seed: u64) {
     }
 }
 
+/// How many segments an index has, and how many files with models or new columns.
+priv fn pieces_of(e: Engine, uid: str) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    let r = e.read(uid)?
+    defer Reader.close(move r)
+    let dir = (e.entry(uid) ?? fail index_missing(uid)).dir
+    (r.snapshot.segments(), names_of("${e.options.dir}/indexes/$dir")?.filter({ x => x.ends_with(".part") }).len())
+}
+
+test "a dump and a snapshot have the prices that only the log and memory have yet, in the documents and for filters" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        std.sys.Fs.make_dir_all("/dev/shm")?
+        // With most prices the same, a load writes them in layers.
+        let uneven = rng.below(2) == 0
+        let prices: Vec<u64> = [if !uneven { i % 40 } else if i % 8 == 0 { i / 8 % 40 } else { 1 } for i in 0..20_000u64]
+        let (few, many) = (0u64, 0u64)
+        {
+            let e = Engine.open(Options { dir: "/from/db", dumps: "/files", snapshots: "/files" })?
+            defer Engine.close(move e)
+            let _ = e.enqueue(.Configure { index: "films", settings: parsed("{\"searchableAttributes\":[\"text\"],\"filterableAttributes\":[\"price\"],\"sortableAttributes\":[\"price\"]}"), reset: false, new_index: true }, .None)?
+            send_lines(e, ["{\"id\":$i,\"text\":\"red\",\"price\":${prices[i]}}" for i in 0..prices.len()])?
+            while e.step()? { }
+            e.settle_index((e.entry("films") ?? fail index_missing("films")).dir)?
+            let files = pieces_of(e, "films")?.1
+            // One or two documents go with a small segment at first, and later into the column as many do.
+            for turn in 0..30 {
+                let n = if turn % 10 == 9 { 1000u64 } else { 1 + rng.below(2) }
+                let lines: Vec<str> = []
+                for _ in 0..n {
+                    let i = rng.below(prices.len())
+                    prices[i] = (prices[i] + 1 + rng.below(39)) % 40
+                    lines.push("{\"id\":$i,\"price\":${prices[i]}}")
+                }
+                let before = pieces_of(e, "films")?.0
+                send_lines(e, lines, true)?
+                while e.step()? { }
+                let (after, now) = pieces_of(e, "films")?
+                assert now == files
+                if after == before { if n > 2 { many += 1 } else { few += 1 } }
+            }
+            for work in [Work.Dump, Work.Snapshot] {
+                let _ = e.enqueue(work, .None)?
+                while e.step()? { }
+            }
+            // Nothing has made the index safe meanwhile.
+            assert pieces_of(e, "films")?.1 == files
+        }
+        assert few > 0 && many > 0
+        for name in names_of("/files")? {
+            let from: Option<str> = .Some("/files/$name")
+            let e = Engine.open(if name.ends_with(".dump") { Options { dir: "/to/dump", dump: from } } else { Options { dir: "/to/snapshot", snapshot: from } })?
+            defer Engine.close(move e)
+            while e.step()? { }
+            assert has_prices(e, prices)?
+        }
+        assert names_of("/files")?.len() == 2
+    }
+}
+
+/// Whether all films have these prices, in their documents, for filters and for sorting.
+priv fn has_prices(e: Engine, prices: [u64]) -> bool needs { std.sys.Fs } fails { Error } {
+    if all_texts(e, "films")? != ["{\"id\":$i,\"text\":\"red\",\"price\":${prices[i]}}" for i in 0..prices.len] { return false }
+    let different = prices.to_vec()
+    different.sort_unstable()
+    different.dedup()
+    for price in different {
+        let want = ["$i" for i in 0..prices.len if prices[i] == price]
+        want.sort_by { a, b => a.cmp(b) }
+        if filtered_keys(e, "price = $price")? != want { return false }
+    }
+    let r = e.read("films")?
+    defer Reader.close(move r)
+    let s: view sic.index.Snapshot = r.snapshot
+    let sort = sic.filter.Sort.prepare(s, ["price:asc"])
+    // Each with one far from it, which may be in another segment.
+    for i in 0..prices.len {
+        let j = (i * 7 + 20_011) % prices.len
+        if sort.order(s, "price:asc", s.number("$i") ?? 0, s.number("$j") ?? 0) != prices[i].cmp(prices[j]) { return false }
+    }
+    true
+}
+
+test "prices that are swapped in two segments by one batch are in the one where they belong" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        std.sys.Fs.make_dir_all("/dev/shm")?
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        let _ = e.enqueue(.Configure { index: "films", settings: parsed("{\"searchableAttributes\":[\"text\"],\"filterableAttributes\":[\"price\"],\"sortableAttributes\":[\"price\"]}"), reset: false, new_index: true }, .None)?
+        // Each segment has forty prices of its own.
+        let half: u64 = 20_000
+        let prices: Vec<u64> = [i / half * 100 + i % 40 for i in 0..2 * half]
+        for k in 0..2u64 {
+            send_lines(e, ["{\"id\":$i,\"text\":\"red\",\"price\":${prices[i]}}" for i in k * half..(k + 1) * half])?
+            while e.step()? { }
+        }
+        assert pieces_of(e, "films")?.0 == 2
+        let mixed: Vec<u64> = [0, 0]
+        for _ in 0..40 {
+            // Twelve are worth a new column at once. One or two get into it when such documents have taken as much.
+            let (many, some): (u64, Vec<u64>) = (rng.below(2), [])
+            for k in 0..2u64 { for _ in 0..if k == many { 12u64 } else { 1 + rng.below(2) } { some.push(k * half + rng.below(half)) } }
+            rng.shuffle(mut some)
+            let lines: Vec<str> = []
+            for i in some {
+                prices[i] = i / half * 100 + (prices[i] % 100 + 1 + rng.below(39)) % 40
+                lines.push("{\"id\":$i,\"price\":${prices[i]}}")
+            }
+            let before = pieces_of(e, "films")?.0
+            send_lines(e, lines, true)?
+            while e.step()? { }
+            if pieces_of(e, "films")?.0 == before { mixed[many] += 1 }
+        }
+        assert mixed[0] > 0 && mixed[1] > 0 && has_prices(e, prices)?
+    }
+}
+
 /// Sends tasks as `send_some` does, but goes on when the disk fails, as the server does.
 priv fn keep_sending(options: Options, rng_seed: u64, mut told: Vec<str>, mut uids: Vec<u32>) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
     let rng = std.rand.seeded(rng_seed)
@@ -1666,10 +1783,10 @@ test "a refused upload leaves the nested fields of the one before it alone" (see
     }
 }
 
-priv fn send_lines(e: Engine, lines: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn send_lines(e: Engine, lines: Vec<str>, partial: bool = false) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let file = e.new_file()
     std.sys.Fs.write_atomic(file, std.bytes.of_str(std.text.join(lines, "\n"))) catch { x => fail from_io(x) }
-    let _ = e.enqueue(.Add { index: "films", file, count: lines.len(), primary: .None, partial: false, create: true, new_index: true }, .None)?
+    let _ = e.enqueue(.Add { index: "films", file, count: lines.len(), primary: .None, partial, create: true, new_index: true }, .None)?
 }
 
 priv fn filtered_keys(e: Engine, filter: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {

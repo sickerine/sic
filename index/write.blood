@@ -55,6 +55,10 @@ linear struct Writer {
     renews: bool = false
     renewals: Renewals = Renewals {}
     renewing: Renewing
+    // What `Carried` has, and how many documents of each segment `write_few` adds to that.
+    spent: Vec<Spent> = []
+    few: Vec<u64> = []
+    swaps: Vec<Swap> = []
     // How many keys it has looked for.
     looked: u64 = 0
     // Whether records are missing in memory, and whether they have been requested for all that's still to come.
@@ -478,7 +482,8 @@ priv fn Writer.renew(mut w: Writer, number: u32, p: Place, move x: (Vec<(u16, Ne
 // Those that wait take memory. Once there are that many, documents are written as others are.
 priv fn Writer.can_renew(w: Writer) -> bool { w.renews && w.renewals.list.len() < w.budget / 128 }
 
-// Documents are written anew after all if that costs less than new columns for the fields that they change.
+// Documents are written anew after all if that costs less than new columns for the fields that they change. Once such documents have
+// taken as much as the columns would, the columns get the numbers in memory, and reach the disk when the log is cleared.
 priv fn Writer.write_few(mut w: Writer, mut st: Generation, store: Store, ops: [Operation],
     complete: [Pending] -> Result<Vec<Option<str>>, Error>) needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let fields: Vec<Vec<u16>> = [[] for _ in 0..w.origin]
@@ -495,14 +500,19 @@ priv fn Writer.write_few(mut w: Writer, mut st: Generation, store: Store, ops: [
         changed.push(bits)
         if bits != 0 { changes[piece].insert(bits, (changes[piece].get_cloned(bits) ?? 0) + 1) }
     }
+    let touched = 0u64
+    for x in changes { if x.len() > 0 { touched += 1 } }
     let stays: Vec<u64> = []
     for i in 0..w.origin {
         let all: Vec<(u64, u64)> = [(bits, n) for (bits, n) in changes[i].entries()]
         if all.is_empty() || fields[i].len() > 63 { stays.push(0); continue }
         let s = st.segment(i)
         let columns: Vec<u64> = [if s.column_bytes(f) is .Some(b) { renewal_work(b) } else { 0 } for f in fields[i]]
-        stays.push(worth_it(columns, rewriting_work(s.record_size() / s.docs.to_u64()), all))
+        let document = rewriting_work(s.record_size() / s.docs.to_u64())
+        let best = worth_it(columns, document, all)
+        stays.push(best | st.swap_few(i, w.renewals, FewChanges { fields: fields[i], changed, all, best, document, share: SEGMENT_WORK / touched }, spent_on(w.spent, st.info.pieces[i].id), store.holding, mut w.swaps))
     }
+    w.few = Vec.filled<u64>(w.origin, 0)
     for i in 0..w.renewals.list.len() {
         let p = w.renewals.list[i].place
         if changed[i] & ~stays[p.piece] == 0 { continue }
@@ -510,11 +520,28 @@ priv fn Writer.write_few(mut w: Writer, mut st: Generation, store: Store, ops: [
         let text = w.renewals.merged(i, w.fields, st.info, s.record(p.local, st.model_for(p.piece)?)?)?
         let (key, number) = (s.key(p.local), s.global(p.local))
         w.renewals.drop(i)
+        w.few[p.piece] += 1
         let names = st.names(p, w.fields)?
         st.retire(p, .Some(names), (try st.trust_counts(p)) is .Ok(_))
         w.remember(Assignment { number, pending: .None, disk: .Some(p), live: true }, move key, move text)
         if w.full() { w.flush(mut st, store, ops, complete, true)? }
     }
+}
+
+// What the batch leaves in `Carried`. Its new segments may have other documents too, so these count by their share.
+priv fn Writer.spend(w: Writer, st: Generation, new: [NewNumbers]) -> Vec<Spent> {
+    let (bytes, docs) = (0u64, 0u64)
+    for p in st.info.pieces[w.origin..] { bytes += on_disk(p.bytes, st.unsynced.contains(p.id)); docs += p.docs.to_u64() }
+    let out: Vec<Spent> = []
+    for i in 0..w.origin {
+        let id = st.info.pieces[i].id
+        if new.any({ x => x.piece == id }) { continue }
+        let few = if i < w.few.len() { w.few[i] } else { 0 }
+        let before = w.spent.find_index({ x => x.piece == id })
+        if before is .Some(k) { out.push(Spent { piece: id, bytes: w.spent[k].bytes + few * bytes / std.num.max(docs, 1), docs: w.spent[k].docs + few }) }
+        else if few != 0 { out.push(Spent { piece: id, bytes: few * bytes / std.num.max(docs, 1), docs: few }) }
+    }
+    out
 }
 
 // Embedding a chunk is part of the transaction. An error cancels the entire
@@ -1677,8 +1704,10 @@ priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch, 
     w.write_few(mut st, store, b.operations, complete)?
     w.flush(mut st, store, b.operations, complete, true)?
     w.sync_files()?
-    let new = w.renewals.by_field(st)
-    st.put_numbers(store.dir, new, memory, [], store.holding, { st, some, mut out => st.new_columns(some, mut out) }, { mut s, bytes => s.add_shared(bytes) })?
+    let new = w.renewals.by_field(st) { _ => true }
+    w.spent = w.spend(st, new)
+    let swaps = std.mem.replace(mut w.swaps, [])
+    st.put_numbers(store.dir, new, memory, [], store.holding, { st, some, mut out => st.new_columns(some, mut swaps, mut out) }, { mut s, bytes => s.add_shared(bytes) })?
     st.renewed.append_move(move new)
     st.info.free = std.num.min(st.info.free, w.hole)
     if !accepted {
@@ -1720,12 +1749,12 @@ priv fn Store.commit(s: Store, batch: Batch, memory: u64, fill: bool, mut last: 
         fill
         fields: Fields.new(st.info.names), pending: Run.new(sic.documents.Written.new())
         change: Change { generation: 0, documents: 0, outcomes: [] }
-        budget: run_budget(memory), stops, renews: s.logged, renewing: Renewing { room: join_limit(memory) / 2 }
+        budget: run_budget(memory), stops, renews: s.logged, spent: st.with_joins(last), renewing: Renewing { room: join_limit(memory) / 2 }
         ahead: if cold { Ahead { cold: true } } else { Ahead.for_files() }
     }
     let before = if cold { fetched() } else { Option<u64>.None }
     let result = try w.apply(mut st, s, batch, memory, complete)
-    let Writer { change, files, ahead, cleared, .. } = move w
+    let Writer { change, files, ahead, cleared, spent, .. } = move w
     // Until a batch needs nothing from the disk.
     last.cold = ahead.cold && (!cold || (before is .Some(n) && fetched() != .Some(n)))
     Vec.drain_with(move files) { move fd => std.sys.Fs.close_quiet(move fd) }
@@ -1734,8 +1763,11 @@ priv fn Store.commit(s: Store, batch: Batch, memory: u64, fill: bool, mut last: 
         fail e
     }
     let gone = cleared || st.info.pieces.is_empty()
+    let known = [p.id for p in st.info.pieces]
     change.durability = s.save(move st, true)?
     if gone { s.forget() }
+    last.spent = move spent
+    last.known = move known
     change
 }
 
