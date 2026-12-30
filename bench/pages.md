@@ -18,7 +18,7 @@ No timed rounds yet.
 
 ## Requests
 
-Elasticsearch has one shard without replicas, merged into one segment, 2 GiB of heap and its default codec for stored fields. With whole records we also measure `best_compression`, which keeps more of them in the same memory but has to unpack more to return one. We refresh the index before asking, with periodic refresh off and no writes during the run. We use GET on the source by ID and POST on multi-get with source filtering and `realtime=false`. The nearest-neighbour search asks for the same fields, without a total or the request cache.
+Elasticsearch has one shard without replicas, merged into one segment, 2 GiB of heap and its default codec for stored fields. With whole records we also measure an index with `best_compression`. That one is made for size: more of it fits in the same memory, but returning one record takes more unpacking. We refresh the index before asking, with periodic refresh off and no writes during the run. We use GET on the source by ID and POST on multi-get with source filtering and `realtime=false`. The nearest-neighbour search asks for the same fields, without a total or the request cache.
 
 sic and Meilisearch use `GET /indexes/docs/documents/{id}`, `POST /indexes/docs/documents/fetch` with `ids`, `fields` and the full list length, and `POST /indexes/docs/search` with `semanticRatio` set to 1.
 
