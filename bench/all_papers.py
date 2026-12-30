@@ -273,7 +273,7 @@ def main():
                     return
                 yield from arrived(i)
 
-        left, waits, free = [set(group) for group in names], [], 0.0
+        left, waits, free, deleting = [set(group) for group in names], [], 0.0, None
 
         def note(what, **more):
             run.note(what, starts=state["starts"], idle_seconds=round(sum(waits), 1), longest_idle=round(max(waits, default=0), 1), **in_manifest(store), **more)
@@ -281,7 +281,7 @@ def main():
 
         def done(name):
             """Notes each group that sic has all of. By then it works on the next one."""
-            nonlocal free
+            nonlocal free, deleting
             waits.append(max(0, moment(tasks[name]["enqueuedAt"]) - free))
             free = max(free, moment(tasks[name]["finishedAt"]))
             left[int(name.split("-")[0])].remove(name)
@@ -292,8 +292,11 @@ def main():
                     state["loaded"], state["files"] = i + 1, state["files"] + len(names[i])
                     state["packed"] += sum(f.stat().st_size for f in here.iterdir())
                     run.save()
-                # It has several gigabytes.
-                threading.Thread(target=shutil.rmtree, args=(here.rename(here.with_suffix(".gone")),)).start()
+                # It has several gigabytes. Only one is deleted at a time, or there could be more at once than were reckoned with.
+                if deleting:
+                    deleting.join()
+                deleting = threading.Thread(target=shutil.rmtree, args=(here.rename(here.with_suffix(".gone")),))
+                deleting.start()
                 so_far = [f for g in whole[:i + 1] for f in g]
                 note(f"{packed(so_far) / 1e9:.1f} GB of files", of_all=share(so_far))
                 # Then sic packs all that comes like what it knows, until it's started anew.
