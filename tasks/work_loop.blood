@@ -114,8 +114,8 @@ fn Engine.sleep(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool, quiet: 
         if frees { e.free_columns(bell) }
         if !enough && !bell.is_set() { return quiet }
     }
-    // Without room there's another try in a while.
-    if rung || bell.is_set() || e.crowded() || e.lacks_room() { return .Some(std.sys.Clock.now()) }
+    // Without room there's another try in a while, also for one whose minute has ended since.
+    if rung || bell.is_set() || e.crowded() || !(Shared.with_mutex(e.busy) { mut b => b.no_room.all.is_empty() }) { return .Some(std.sys.Clock.now()) }
     let now = std.sys.Clock.now()
     Shared.with_mutex(e.shelf) { mut s => s.last_whole = .Some((opened, now)) }
     .None
@@ -174,9 +174,21 @@ fn Engine.crowded(e: Engine) -> bool needs { std.sys.Clock } {
 struct Waits { all: Vec<(u32, u64)> = [] }
 
 /// Whether one of them still waits, or any.
-priv fn Waits.has(mut w: Waits, dir: Option<u32>, now: u64) -> bool {
+priv fn Waits.has(w: Waits, dir: Option<u32>, now: u64) -> bool { w.all.any({ x => now < x.1 && (dir is .None || dir == .Some(x.0)) }) }
+
+priv fn Waits.put(mut w: Waits, dir: u32, until: u64) {
+    w.all.retain { x => x.0 != dir }
+    w.all.push((dir, until))
+}
+
+/// How long it is until the first of them is due, if there are any. One that's due already, as something else took so long, is told
+/// that once and then forgotten.
+priv fn Waits.first(mut w: Waits, now: u64) -> Option<u64> {
+    let first: Option<u64> = .None
+    for x in w.all { first = .Some(std.num.min(first ?? x.1, x.1)) }
     w.all.retain { x => now < x.1 }
-    w.all.any({ x => dir is .None || dir == .Some(x.0) })
+    let .Some(at) = first else { return .None }
+    .Some(at.saturating_sub(now))
 }
 
 /// The same for an index that there was no room for, or any. Others may need less.
@@ -342,7 +354,7 @@ priv fn are_many(store: sic.index.Store, memory: u64) -> bool needs { std.sys.Fs
 @derive(Copy, Eq)
 enum Until { Done, Once, Few }
 
-/// Merges segments until there's nothing more to merge, no room for it, or something else to do. Asking for room may take
+/// Merges segments until there's nothing more to merge, no room for any of it, or something else to do. Asking for room may take
 /// a model that's learned anew, so after a no there's a pause. Nothing that's merged waits for a model that can't be learned.
 /// While `more` large batches come each record is copied as seldom as possible.
 priv fn Engine.merge(e: Engine, store: sic.index.Store, dir: u32, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, chore: Chore, more: bool = false, until: Until = .Done)
@@ -357,8 +369,24 @@ priv fn Engine.merge(e: Engine, store: sic.index.Store, dir: u32, memory: u64, b
         // What isn't in the log yet isn't merged at all.
         let learns: bool = !store.is_uncounted() && e.learns(store, dir, chore, memory, more)
         let files = sic.index.Abandoned.new()
-        let result = try store.join_for(memory, bell, { bytes => e.asks(dir, bytes, room, learns) }, mut files, e.options.broke_down, chore != .Little, more, e.may_learn(dir, chore, more), chore == .Whole, { => false })
+        // The last answer is yes if a smaller merge than the first has room. `lacking` is the most that there was none for.
+        let (fits, lacking, last): (Option<bool>, u64, u64) = (.None, 0, 0)
+        let result = try store.join_for(memory, bell, { bytes =>
+            let yes = e.asks(bytes, room)
+            fits = .Some(yes)
+            last = bytes
+            if !yes { lacking = std.num.max(lacking, bytes) }
+            yes
+        }, mut files, e.options.broke_down, chore != .Little, more, e.may_learn(dir, chore, more), chore == .Whole, { => false })
         if !files.is_empty() { e.leave_files(move files) }
+        // Somebody else may take the room after a yes. To begin again at once would only fill the disk once more.
+        if !learns && fits == .Some(true) && result is .Err(x) && x.code == FULL {
+            e.put_off(dir, std.num.max(lacking, last), std.sys.Clock.now() + AGAIN)
+            return
+        }
+        // If a task has come there may be smaller ones that it wasn't asked for yet.
+        if !learns && fits == .Some(false) && !bell.is_set() { e.put_off(dir, lacking, e.lacks_until()) }
+        if !learns && fits == .Some(true) && lacking == 0 { Shared.with_mutex(e.busy) { mut b => b.crammed.retain { x => x.0 != dir } } }
         let ran: u64 = std.sys.Clock.now().saturating_sub(began)
         // Many indexes may be due at once, an hour after a start say. Between batches learning takes at most a tenth of a busy server's time.
         if learns && chore == .Little { Shared.with_mutex(e.busy) { mut b => b.rested = began + ran + ran * SELDOM } }
@@ -378,7 +406,7 @@ priv fn Engine.merge(e: Engine, store: sic.index.Store, dir: u32, memory: u64, b
             break
         }
         let t: u64 = began + ran
-        Shared.with_mutex(e.busy) { mut b => b.unlearned.all.push((dir, t + std.num.max(AGAIN, ran * SELDOM))) }
+        Shared.with_mutex(e.busy) { mut b => b.unlearned.put(dir, t + std.num.max(AGAIN, ran * SELDOM)) }
         if until == .Once { break }
     }
 }
@@ -410,27 +438,29 @@ fn Engine.clear_abandoned(e: Engine) needs { std.sys.Fs } {
     }
 }
 
-/// Whether there's room to merge segments of an index, or for a model if it `learns`. If there's none to merge, that's tried again in a
-/// while, but only told again once more or less is needed, or after there was room.
-fn Engine.asks(e: Engine, dir: u32, bytes: u64, room: (u64) -> bool, learns: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.Log } {
+/// Whether there's room for so many bytes, if need be without files that nobody needs any more.
+fn Engine.asks(e: Engine, bytes: u64, room: (u64) -> bool) -> bool needs { std.sys.Fs } {
     // The files still occupy space. If the first reservation fails, finish removing them before putting the join off.
     let waiting = e.has_abandoned()
-    let fits = room(bytes) || e.ledger.drop_old() && room(bytes)
-    if !fits && waiting {
-        e.clear_abandoned()
-        fits = room(bytes)
+    if room(bytes) { return true }
+    if e.ledger.drop_old() {
+        e.forget_room()
+        if room(bytes) { return true }
     }
-    if learns { return fits }
-    if fits {
-        Shared.with_mutex(e.busy) { mut b => b.crammed.retain { x => x.0 != dir } }
-        return true
-    }
-    let t: u64 = std.sys.Clock.now()
+    if !waiting { return false }
+    e.clear_abandoned()
+    e.forget_room()
+    room(bytes)
+}
+
+/// Notes that there's no room to merge any segments of an index, of which the next need so many bytes. That's tried again after `until`,
+/// but only told again once more or less is needed, or after there was room.
+priv fn Engine.put_off(e: Engine, dir: u32, bytes: u64, until: u64) needs { std.Log } {
     let uid = ""
     Shared.with_mutex(e.ledger.catalog) { mut c => for x in c.indexes.values() { if x.dir == dir { uid = x.uid.clone() } } }
-    let line = "Merging index \"$uid\" needs ${size_in_words(bytes + LEFT)} free on the disk that holds ${sic.text.quoted(e.options.dir)}.\nYou can still search this index. sic will try again in ${AGAIN / 1_000_000_000} seconds."
+    let line = "Merging index \"$uid\" needs ${size_in_words(bytes + LEFT)} free on the disk that holds ${sic.text.quoted(e.options.dir)}.\nYou can still search this index. sic will try again within ${AGAIN / 1_000_000_000} seconds."
     let new: bool = Shared.with_mutex(e.busy) { mut b =>
-        b.no_room.all.push((dir, t + AGAIN))
+        b.no_room.put(dir, until)
         let known = b.crammed.any({ x => x.0 == dir && x.1 == line })
         if !known {
             b.crammed.retain { x => x.0 != dir }
@@ -439,7 +469,6 @@ fn Engine.asks(e: Engine, dir: u32, bytes: u64, room: (u64) -> bool, learns: boo
         !known
     }
     if new { std.Log.error(line) }
-    false
 }
 
 /// Notes that the disk has refused something that can be tried again in a while.
@@ -580,6 +609,7 @@ priv fn Engine.is_too_much(e: Engine, x: Error) -> bool { x.code == FULL && (Sha
 /// Does the next batch, if there is one.
 fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
     e.desk.wipe()
+    e.forget_room()
     // The process before this one may have been killed before it made the directory of a new index safe.
     if !(Shared.with_mutex(e.busy) { mut b => b.named }) {
         // Even an idle worker could save a manifest ahead of a batch found at startup.
@@ -659,9 +689,12 @@ priv fn Engine.worth_settling(e: Engine) -> Vec<u32> {
 }
 
 /// How long the worker sleeps if nothing comes, and whether it gives the memory of new columns back then. What the disk
-/// refused is tried again sooner than that.
+/// refused and what was put off is tried again sooner than that.
 fn Engine.rests_for(e: Engine, long: u64 = LONG_REST) -> (u64, bool) needs { std.sys.Clock } {
-    if e.crowded() || e.lacks_room() || e.puts_learning_off() { return (AGAIN, false) }
+    if e.crowded() { return (AGAIN, false) }
+    let t: u64 = std.sys.Clock.now()
+    let (room, learning) = Shared.with_mutex(e.busy) { mut b => (b.no_room.first(t), b.unlearned.first(t)) }
+    if room.is_some() || learning.is_some() { return (std.num.min(room ?? std.u64.MAX, learning ?? std.u64.MAX), false) }
     if e.with_columns().is_empty() { (3_600_000_000_000, false) } else { (long, true) }
 }
 
@@ -709,7 +742,7 @@ fn Engine.shorten_log(e: Engine, bell: std.sync.WaitFlag) needs { std.sys.Fs, st
 priv fn Engine.leave_the_log(e: Engine, x: Error) needs { std.sys.Fs, std.sys.Clock, std.Log } {
     std.Log.error("Writing the log anew: ${x.message}")
     let t: u64 = std.sys.Clock.now()
-    Shared.with_mutex(e.busy) { mut b => b.no_room.all.push((THE_LOG, t + AGAIN)) }
+    Shared.with_mutex(e.busy) { mut b => b.no_room.put(THE_LOG, t + AGAIN) }
 }
 
 /// The directories of the indexes that go, while they're still in the catalog.
