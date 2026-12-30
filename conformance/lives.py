@@ -63,7 +63,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "tasks"))
 import both
 import cases
 import keys
-from compare import PANIC, Endings, ask_less, describe, differences, is_question, known, shrink, signature, untie
+from compare import PANIC, Endings, ask_less, changed, describe, differences, is_question, known, search_ids, shrink, signature, untie
 from engine import breakdown
 from score import WORK, program
 
@@ -391,9 +391,10 @@ class Life:
 
     def about(self, what):
         """What a question about tasks or batches asks."""
-        query = dict(part.split("=") for part in both.query(self.random, 40).split("&"))
+        query = dict(part.split("=") for part in both.query(self.random, 40, not self.loaded).split("&"))
         # Meilisearch forgets who canceled a task in a dump, and leaves batches out by the number of a task.
-        query.pop("canceledBy", None)
+        if self.loaded:
+            query.pop("canceledBy", None)
         if what == "batches":
             query.pop("indexUids", None)
         return query
@@ -471,6 +472,8 @@ class Side(both.Server):
             # Lone surrogates stand for single bytes.
             body = step["text"].encode("utf-8", "surrogateescape")
         headers = {"Authorization": f"Bearer {step.get('bearer', both.KEY)}"}
+        if step.get("metadata"):
+            headers["Meili-Include-Metadata"] = "true"
         if body is not None and step.get("type", "json"):
             headers["Content-Type"] = step.get("type", "application/json")
         if "packed" in step and body is not None:
@@ -518,7 +521,7 @@ class Side(both.Server):
         for name, inner in value.items():
             if name in ABSENT:
                 continue
-            if name in HIDDEN:
+            if name in HIDDEN and not (name == "requestUid" and isinstance(inner, int)):
                 inner = inner if inner is None and name != "progress" else "<hidden>"
             elif name in TIMES:
                 # Meilisearch gives no duration if the clock was set back meanwhile.
@@ -572,6 +575,8 @@ class Side(both.Server):
         else:
             answer = self.send(step)
         body = answer.get("body")
+        if step["path"] == "/multi-search" and isinstance(body, dict):
+            search_ids(body)
         task = body.get("taskUid") if isinstance(body, dict) and answer["status"] in (200, 202) else None
         answer = self.view(answer)
         if is_question(step) or self.held:
@@ -818,6 +823,10 @@ class Search:
         new, differed = [], False
         for place, found, real, ours in pair.run(steps):
             differed = True
+            if name := changed(pair, steps[place], found, ours):
+                with self.lock:
+                    self.known[name] = self.known.get(name, 0) + 1
+                continue
             kind = signature(steps[place], found, real)
             maybe = known(steps[: place + 1])
             if maybe or self.wants(kind):
@@ -887,7 +896,7 @@ def replay(options, folder, steps):
     pair, told, counts = Pair(options, folder), [], [0, 0]
     try:
         for place, found, real, ours in pair.run(steps):
-            name = known(steps[: place + 1], found)
+            name = changed(pair, steps[place], found, ours) or known(steps[: place + 1], found)
             counts[name is None] += 1
             told.append(describe([steps[place]], found, real, ours) + (f"\n  known: {name}" if name else ""))
     finally:

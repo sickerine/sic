@@ -13,7 +13,7 @@ namespace sic.tasks
 /// Everything between the routes and the indexes. Each thread has its own handle.
 ///
 /// Whoever holds one of the locks may take only those after it, also in what's called meanwhile, or two threads may wait
-/// for each other for good: what an index is written with, what its batch reads, busy, turn, shelf, catalog, flusher,
+/// for each other for good: what an index is written with, what its batch reads, rewriting, busy, turn, shelf, catalog, flusher,
 /// queue, crew, asked, calls. An index's own locks for readers come last, and the server's come before all of these. The
 /// tests run with `BLOOD_RT_LOCKDEP`, which fails one as soon as two locks were taken in both orders, even if nobody had to
 /// wait.
@@ -30,6 +30,8 @@ pub linear struct Engine {
     notices: Shared<std.sync.Channel<()>>
     /// What searches are about to read.
     hints: Shared<std.sync.Channel<sic.index.Upcoming>>
+    // A writer short of space waits for the disk worker here, without holding the queue or shelf.
+    clearing: Shared<Mutex<()>>
     /// Numbers the files of documents.
     priv files: Shared<std.sync.Atomic<u64>>
     priv marks: Shared<Mutex<Marks>>
@@ -41,6 +43,10 @@ pub linear struct Engine {
 
 /// What the engine is at.
 struct Busy {
+    abandoned: Vec<sic.index.Abandoned> = []
+    removing: bool = false
+    /// How many are writing the log anew. Meanwhile nobody may note how long it is, since the new one may be shorter.
+    rewrites: u64 = 0
     dir: Option<u32> = .None
     /// The current batch is to be given up.
     called_off: bool = false
@@ -48,8 +54,8 @@ struct Busy {
     over: bool = false
     /// How many documents the last batch wrote.
     written: u64 = 0
-    /// Whether at least half as many came to its index as it wrote.
-    grew: bool = false
+    /// Whether its index may hold up the next batch to learn: at least half as many came to it as were written, or it's `overdue`.
+    may_learn: bool = false
     /// The batch that was done last, if that couldn't be written down.
     unfinished: Option<Done> = .None
     /// The names of the directories of all indexes are safe.
@@ -60,10 +66,16 @@ struct Busy {
     no_room: Waits = Waits {}
     /// Those that couldn't learn a model, for want of room or as the disk refused it. Their segments are merged without.
     unlearned: Waits = Waits {}
+    /// The indexes that are due to learn, and since when, or when they were last given a turn between batches for that.
+    due: Vec<(u32, u64)> = []
+    /// Until when none of them holds up a batch for that, as one has.
+    rested: u64 = 0
     /// How many bytes the log had when it was last written anew that aren't of tasks, batches or commits.
     others: u64 = 0
+    /// How often in a row the log wasn't written anew in a pause because a task came.
+    gave_way: u64 = 0
     /// How many nanoseconds were spent on each of the chores of a pause that a new task cut off, since none was left to do.
-    wasted: [u64; 3] = [0, 0, 0]
+    wasted: [u64; 4] = [0, 0, 0, 0]
     /// How many were only waited, for an index that's about to learn, until a new task came.
     in_vain: u64 = 0
     /// What the server has died with, and what it's at.
@@ -84,12 +96,17 @@ pub fn Engine.open(options: Options) -> Engine needs { std.sys.Fs, http.Client, 
     let filled: bool = options.start()?
     let indexes: str = "${options.dir}/indexes"
     // A manifest is only written for what the log has said. Without either, the index was never part of anything.
-    let folders: Vec<(u32, bool)> = folders_in(indexes).map({ n => (n, is_there("$indexes/$n/known") || is_there("$indexes/$n/manifest")) })
-    let last: Attempt = options.last_attempt()
+    let folders: Vec<(u32, bool)> = []
+    for n in folders_in(indexes)? { folders.push((n, is_there("$indexes/$n/known")? || is_there("$indexes/$n/manifest")?)) }
+    let last: Attempt = options.last_attempt()?
     let ledger = Ledger.open("${options.dir}/log", folders, last.safe, new_mark()?)?
-    let _ = try remove_staged(options.dir, ["log.moved", "importing"])
-    let e = assembled(options, move ledger)
+    let marks = Marks.new("${options.dir}/reading", options.threads) catch { x => {
+        Ledger.close(move ledger)
+        fail x
+    } }
+    let e = assembled(options, move ledger, move marks)
     errdefer Engine.close(move e)
+    remove_staged(options.dir, ["log.moved", "importing"])?
     if last.stopped != e.ledger.size().0 {
         let dirs: Vec<u32> = Shared.with_mutex(e.ledger.queue) { mut q => q.commits.logged.keys() }
         Shared.with_mutex(e.shelf) { mut s => s.doubt_files(dirs) }
@@ -106,37 +123,38 @@ pub fn Engine.open(options: Options) -> Engine needs { std.sys.Fs, http.Client, 
     // nothing is removed before the log is safe. If the disk refuses that, everything stays, and the start goes on: what's there
     // can be searched, and changes are refused as long as the disk is like that.
     let found = try e.ledger.settle_found()
-    e.sweep(found.is_ok())
+    e.sweep(found.is_ok())?
     if found is .Err(x) { Shared.with_mutex(e.busy) { mut b => b.unswept = .Some(x.message.clone()) } }
-    e.look_back()
+    e.look_back(move last)
     move e
 }
 
-priv fn assembled(options: Options, move ledger: Ledger) -> Engine needs { std.sys.Env, std.sys.Fs } {
-    let marks = Shared.new_mutex(Marks.new("${options.dir}/reading", options.threads))
+priv fn assembled(options: Options, move ledger: Ledger, move previous: Marks) -> Engine needs { std.sys.Env, std.sys.Fs } {
+    let marks = Shared.new_mutex(move previous)
     let desk = Shared.with_mutex(marks) { mut m => m.desk() }
     let hints = std.sync.Channel.new<sic.index.Upcoming>(16)
     Engine {
-        options: options.clone(), ledger: move ledger, shelf: Shared.new_mutex(Shelf.new("${options.dir}/indexes", hints.sink())), busy: Shared.new_mutex(Busy {})
-        asked: Shared.new_mutex(sic.embedders.Tally.new()), calls: Shared.new_mutex(Calls {}), notices: Shared.new(std.sync.Channel.new<()>(CALLERS)), hints: Shared.new(move hints)
+        options: options.clone(), ledger: move ledger, shelf: Shared.new_mutex(Shelf.new("${options.dir}/indexes", hints.sink(), std.num.min(COLUMNS, options.memory / 16))), busy: Shared.new_mutex(Busy {})
+        asked: Shared.new_mutex(sic.embedders.Tally.new()), calls: Shared.new_mutex(Calls {}), notices: Shared.new(std.sync.Channel.new<()>(CALLERS)), hints: Shared.new(move hints), clearing: Shared.new_mutex(())
         files: Shared.new_atomic<u64>(0), marks: move marks, desk
     }
 }
 
 pub fn Engine.share(e: Engine) -> Engine {
-    Engine { options: e.options.clone(), ledger: e.ledger.share(), shelf: e.shelf.share(), busy: e.busy.share(), asked: e.asked.share(), calls: e.calls.share(), notices: e.notices.share(), hints: e.hints.share(), files: e.files.share(), marks: e.marks.share(), desk: Shared.with_mutex(e.marks) { mut m => m.desk() } }
+    Engine { options: e.options.clone(), ledger: e.ledger.share(), shelf: e.shelf.share(), busy: e.busy.share(), asked: e.asked.share(), calls: e.calls.share(), notices: e.notices.share(), hints: e.hints.share(), clearing: e.clearing.share(), files: e.files.share(), marks: e.marks.share(), desk: Shared.with_mutex(e.marks) { mut m => m.desk() } }
 }
 
 pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
-    let Engine { ledger, shelf, busy, asked, calls, notices, hints, files, marks, desk, .. } = move e
+    let Engine { ledger, shelf, busy, asked, calls, notices, hints, clearing, files, marks, desk, .. } = move e
     Shared.with_mutex(marks) { mut m => m.give_back(desk) }
     Ledger.close(move ledger)
     Shared.release_mutex_with(move shelf) { move s => Shelf.close(move s) }
-    Shared.release_mutex_with(move busy) { move _ => () }
+    Shared.release_mutex_with(move busy) { move b => for files in move b.abandoned { files.clear() } }
     Shared.release_mutex_with(move asked) { move _ => () }
     Shared.release_mutex_with(move calls) { move _ => () }
     Shared.release_with(move notices) { move c => std.sync.Channel.release(move c) }
     Shared.release_with(move hints) { move c => std.sync.Channel.release(move c) }
+    Shared.release_mutex(move clearing)
     Shared.release(move files)
     Shared.release_mutex_with(move marks) { move m => Marks.close(move m) }
 }
@@ -147,6 +165,7 @@ pub fn Engine.read_ahead(e: Engine) needs { std.sys.Fs } {
         let useless = 0u64
         while true {
             let h: sic.index.Upcoming = c.recv() ?? return
+            if h.clears() { e.clear_abandoned(); continue }
             if move (Shared.with_mutex(e.shelf) { mut s => if h.keeps() && !s.make_room(h.dir, std.num.min(MODELS, e.options.memory / 16)) { Option<sic.index.Store>.None } else { s.store_in(h.dir) } }) is .Some(store) {
                 // The search reads the pages itself if this fails, and says what's wrong with them.
                 let _ = try store.follow(h, mut useless)
@@ -190,7 +209,7 @@ pub fn elsewhere() -> Error { Error.new(ELSEWHERE, "") }
 pub const ELSEWHERE: str = "elsewhere"
 
 /// Removes what no task and no index needs. A crash can leave such files.
-priv fn Engine.sweep(mut e: Engine, safe: bool) needs { std.sys.Fs } {
+priv fn Engine.sweep(mut e: Engine, safe: bool) needs { std.sys.Fs } fails { Error } {
     let _ = try std.sys.Fs.remove_tree("${e.options.dir}/scratch")
     let used: Map<str, bool> = Map.new()
     let sure: bool = true
@@ -208,7 +227,7 @@ priv fn Engine.sweep(mut e: Engine, safe: bool) needs { std.sys.Fs } {
         }
     }
     let files: str = "${e.options.dir}/files"
-    for x in std.sys.Fs.list(files) ?? [] {
+    for x in std.sys.Fs.list(files) catch { e => fail from_io(e) } {
         if used.contains(x.name) { continue }
         // The name of one that stays isn't given to another, for its task may come back.
         if safe && sure { let _ = try std.sys.Fs.remove("$files/${x.name}") } else { next = std.num.max(next, (std.num.parse_u64(x.name) ?? 0) + 1) }
@@ -219,14 +238,14 @@ priv fn Engine.sweep(mut e: Engine, safe: bool) needs { std.sys.Fs } {
     let dirs: Map<u32, bool> = Map.new()
     Shared.with_mutex(e.ledger.catalog) { mut c => for x in c.indexes.values() { dirs.insert(x.dir, true) } }
     let indexes: str = "${e.options.dir}/indexes"
-    for n in folders_in(indexes) { if !dirs.contains(n) { let _ = try std.sys.Fs.remove_tree("$indexes/$n") } }
-    for x in std.sys.Fs.list(e.models()) ?? [] { if !x.name.ends_with(".model") { let _ = try std.sys.Fs.remove("${e.models()}/${x.name}") } }
+    for n in folders_in(indexes)? { if !dirs.contains(n) { let _ = try std.sys.Fs.remove_tree("$indexes/$n") } }
+    for name in names_of(e.models())? { if !name.ends_with(".model") { let _ = try std.sys.Fs.remove("${e.models()}/$name") } }
 }
 
 /// The numbers of the directories that indexes have. Whatever else is there isn't ours.
-priv fn folders_in(indexes: str) -> Vec<u32> needs { std.sys.Fs } {
+priv fn folders_in(indexes: str) -> Vec<u32> needs { std.sys.Fs } fails { Error } {
     let out: Vec<u32> = []
-    for x in names_of(indexes) {
+    for x in names_of(indexes)? {
         let n: u32 = std.num.parse_u32(x) ?? continue
         if "$n" == x { out.push(n) }
     }
@@ -412,13 +431,19 @@ priv fn Queue.is_doing(q: Queue, tasks: [u32]) -> bool {
     false
 }
 
+// A start can read the end of a batch that a power cut could still take back.
+fn Queue.check_history(q: Queue) fails { Error } {
+    if !q.log.is_sure() { fail Error.new("io_error", "The disk hasn't confirmed the task log found at startup. Try again.") }
+}
+
 /// A page of tasks.
 pub fn Engine.tasks(e: Engine, query: Query, a: Access) -> str needs { std.sys.Fs } fails { Error } {
-    Shared.with_mutex(e.ledger.queue) { mut q => q.page_of_tasks(query, a)? }
+    Shared.with_mutex(e.ledger.queue) { mut q => q.check_history()?; q.page_of_tasks(query, a)? }
 }
 
 /// The task with a uid, if the request may see it.
 priv fn Queue.the_task(q: Queue, uid: u32, a: Access) -> Row fails { Error } {
+    q.check_history()?
     if q.find(uid) is .Some(i) { if q.find_tasks(Query { uids: .Some([uid]) }, a).uids.len() == 1 { return q.rows[i] } }
     fail Error.new("task_not_found", "Task `$uid` not found.")
 }
@@ -429,11 +454,12 @@ pub fn Engine.task(e: Engine, uid: u32, a: Access) -> str needs { std.sys.Fs } f
 
 /// A page of batches.
 pub fn Engine.batches(e: Engine, query: Query, a: Access) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
-    Shared.with_mutex(e.ledger.queue) { mut q => q.page_of_batches(query, a, e.present(q))? }
+    Shared.with_mutex(e.ledger.queue) { mut q => q.check_history()?; q.page_of_batches(query, a, e.present(q))? }
 }
 
 pub fn Engine.batch(e: Engine, uid: u32, a: Access) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     Shared.with_mutex(e.ledger.queue) { mut q =>
+        q.check_history()?
         if q.find_batch(uid) is .Some(i) {
             if q.find_batches(Query { batches: .Some([uid]) }, a).uids.len() == 1 { return q.show_batch(q.batches[i], e.present(q))? }
         }
@@ -496,7 +522,9 @@ fn Engine.documents_in(e: Engine, name: str, uid: u32, a: Access) -> std.bytes.B
 
 /// The batches that are over and later than `last`, of those that some tasks are in, as `changes` tells them. The
 /// earliest comes first.
-pub fn Engine.ended(e: Engine, tasks: [u32], last: i64, a: Access) -> Vec<Ended> { Shared.with_mutex(e.ledger.queue) { mut q => q.ended(tasks, last, a) } }
+pub fn Engine.ended(e: Engine, tasks: [u32], last: i64, a: Access) -> Vec<Ended> {
+    Shared.with_mutex(e.ledger.queue) { mut q => if q.log.is_sure() { q.ended(tasks, last, a) } else { [] } }
+}
 
 /// The tasks whose status changed after a point, waiting up to `wait` milliseconds for the first.
 pub fn Engine.changes(e: Engine, after: u64, wait: u64) -> Changes {

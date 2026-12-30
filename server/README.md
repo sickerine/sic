@@ -77,7 +77,7 @@ For `Content-Type`, use `application/json` for a JSON array, `application/x-ndjs
 
 Send a day's changes in one upload if they fit. Updating 100,000 of 10.3 million papers in nightly.22 wrote 0.26 GB and took 17.9 seconds of processor time. The same changes in 100 uploads, with a pause after each for merging, wrote 0.81 GB and took 29.1 seconds of processor time.
 
-The default limit is **100 MiB per request after unpacking**. For a larger file, send smaller batches to the same index. Keep whole records together. Give each JSON batch its own brackets and each CSV batch its header. Once an upload's task succeeds, send the next batch. Merging can continue in the meantime.
+The default limit is **100 MB (100,000,000 bytes) per request after unpacking**. For a larger file, send smaller batches to the same index. Keep whole records together. Give each JSON batch its own brackets and each CSV batch its header. Once an upload's task succeeds, send the next batch. Merging can continue in the meantime.
 
 ## Docker
 
@@ -101,10 +101,17 @@ messages and the exit codes. `--help` lists what each option does. These are dif
 | `--ssl-resumption`, `--ssl-tickets`, `--ssl-ocsp-path` | do nothing: each connection agrees on its encryption anew |
 | `--ssl-auth-path`, `--ssl-require-auth` | sic can't check who a client is by its certificate, and refuses to start with them |
 | `--s3-…`, `--experimental-s3-…` | aren't there yet, and sic refuses to start with them |
+| `ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` | do nothing yet: sic asks other servers directly, such as those of embedders and webhooks |
 
 What does nothing is named at the start if it was given, except `--no-analytics`, and so is every variable that begins with
 `MEILI_` and isn't known. [options.blood](options.blood) has them all,
 [config.blood](config.blood) reads the file, and [greeting.blood](greeting.blood) has the text at the start.
+
+On Linux, columns of numbers that changed, such as prices, stay in files without a name in `/dev/shm` for a while. They only go into
+the index's folder in a long pause or once the log has grown. They take at most 256 MB together, and no more than a sixteenth of
+`--max-indexing-memory`. Docker gives a container just 64 MB there, which is enough for two changing fields of about nine million
+documents, and with `--shm-size 256m` it's always enough. If there's no room, the columns go into the index's folder right away:
+nothing is lost, but the disk has more to write.
 
 The log goes to the standard error output, a line for each request and each batch of tasks, in Meilisearch's words
 ([logs.blood](logs.blood)). Threads that answer only leave the head of the request and how it went in memory. The
@@ -183,7 +190,7 @@ for each processor and at least 10 (`QUICK`), however many clients ask, and up t
 | --- | --- | --- | --- |
 | Indexing and joins | 1 GiB, a budget and no hard limit: the peak can be higher, see below | server | `--max-indexing-memory`, `working_memory` in [write.blood](../index/write.blood), `join_limit` in [merge.blood](../index/merge.blood) |
 | An upload of documents | its longest document and some MB, the rest is a file | upload | `PIECE`, `STEP` and `WINDOW` in [upload.blood](upload.blood) and [source.blood](source.blood) |
-| A packed body that has to be whole | twice the largest body, and at most 4 at a time | server | `UNPACKED` in [serve.blood](serve.blood) |
+| A Brotli body | the unpacked body plus a mapped file for large inputs, at most 4 at a time | server | `UNPACKED` in [serve.blood](serve.blood) |
 | Any other JSON body | 100 MB, **with no limit for all together** | connection | `--http-payload-size-limit` |
 | Answers that a client doesn't take | 1 MiB and one answer | connection | `MUCH` in [serve.blood](serve.blood) |
 | Rows with a word in some fields | 4 MiB | search at once | `MOST_KEPT` in [kept.blood](../index/kept.blood) |
@@ -199,7 +206,9 @@ for each processor and at least 10 (`QUICK`), however many clients ask, and up t
 | Remembered vectors of questions | none, unless asked for | embedder, 64 of them | `--experimental-embedding-cache-entries`, [recent.blood](recent.blood) |
 | Tasks | about 80 bytes each, and some 200 for each batch, for 1,000,000 tasks | server | `max_tasks` in [tasks.blood](../tasks/tasks.blood) |
 | Log lines that nobody takes | 64 MiB for the error output, 64 MiB for `/logs/stream` | server | `MOST` in [logs.blood](logs.blood) |
-| Tasks a webhook hasn't been told of | 16 MiB and one batch | webhook | `MOST_WAITING` in [calls.blood](../tasks/calls.blood) |
+| Webhook requests waiting to be sent | 16 MiB | webhook | `MOST_WAITING` in [calls.blood](../tasks/calls.blood) |
+
+Each completed batch gets a separate request with the URL and headers in use when queued. The waiting limit counts the URL, headers as JSON and uncompressed task lines. The request already being sent is separate. If the next batch would put that webhook over the limit, sic skips the whole new batch for that webhook, even if the batch alone is too large. The error log gives the number of tasks skipped and the total missed notifications across all webhooks since startup.
 
 These limits come from the code. Measured on Linux with 12 processors, nightly.14, 29 December 2026: 100 clients that search
 without a pause, in one to three common words of chosen fields, one run of 14 s a row with a million papers and 22 s with 10.3 million.
@@ -217,6 +226,11 @@ The rows were measured one after the other in the same server, so a later one in
 mean more searches at once, and more memory. What threads have freed can stay with the server, so it may hold more than it uses.
 That's also why indexing goes over its budget: a load of 10.3 million papers with the usual 1 GiB took up to 1,328 MB (nightly.12,
 16 threads, one run).
+
+Where Linux gives huge pages to all memory (`always` in `/sys/kernel/mm/transparent_hugepage/enabled`), a thread can take 2 MB more:
+its stack of 28 KB gets a whole one. With `madvise` only programs that ask get any, and sic doesn't. Set it before sic starts:
+`echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled`. That's for all programs of the machine, until it's started again
+([Linux tells more](https://docs.kernel.org/admin-guide/mm/transhuge.html)). Or take 2 MB for each thread off `--max-indexing-memory`.
 
 ## Adding things
 
