@@ -119,7 +119,7 @@ class Run:
                         self.measure()
                         if self.state["documents"] // self.every > max((m["documents"] for m in self.state["marks"]), default=0) // self.every:
                             self.mark()
-                    if turn % 40 == 0:
+                        # If this is killed, what came after this is in no sum.
                         self.save()
             except (OSError, ValueError, SystemExit):
                 pass  # The server ended, or is being started again. Whoever sends to it notices.
