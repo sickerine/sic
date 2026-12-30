@@ -183,8 +183,8 @@ def main():
     a = p.parse_args()
     if a.keep and not a.files:
         p.error("--keep needs --files")
-    if a.ahead < 1:
-        p.error("--ahead has to be 1 at least, for sic mustn't wait between two groups")
+    if a.ahead < 2:
+        p.error("--ahead has to be 2 at least: a group is only done once the next upload was sent, and that may be from the second one after it")
     if a.sorted and a.files:
         p.error("sorted papers don't need --files")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("ended from outside; the same command goes on"))
