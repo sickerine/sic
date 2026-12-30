@@ -1,4 +1,4 @@
-"""Where the parts of a segment are, as index/segment.blood, lists.blood and dictionary.blood describe."""
+"""Where the parts of a segment are, as index/segment.blood, lists.blood, dictionary.blood and spellings/table.blood describe."""
 import os, struct
 
 FORMATS = {b"SIC.S9.6", b"SIC.N9.6"}
@@ -17,7 +17,8 @@ def parts(path):
             raise SystemExit(f"{path}: another format than this script knows")
         documents, columns, words, vectors, _ = u64s(size - 40, 5)
         table = u64s(columns - 8, 1)[0]
-        inside = [words + x for x in u64s(vectors - 56, 6)]
+        inside = [words + x for x in u64s(vectors - 32, 4)]
+        inside.append(inside[3] + u64s(vectors - 64, 1)[0])
         header = u64s(inside[0], 1)[0]
         rows = header & ((1 << 63) - 1)
         prefix = u64s(inside[0] + 8, 1)[0] if rows else 0
@@ -36,7 +37,7 @@ def parts(path):
         if spans > prefix or words + prefix > ranking:
             raise SystemExit(f"{path}: invalid start of word counts")
         sums = u64s(size - 56, 1)[0]
-    names = ["count table", "lists", "positions", "spellings", "heads", "directory"]
+    names = ["count table", "lists", "positions", "spellings", "top of the spellings"]
     return [(0, "keys"), (documents, "records"), (documents + table, "record table"), (columns, "columns"),
             (words, "prefixes"), (words + prefix - spans, "field spans"),
             *([(words + ends, "field ends"), (words + rest, "word counts")] if columns_of_counts else [(words + prefix, "word counts")]),
