@@ -452,93 +452,6 @@ fn worth_it(columns: [u64], document: u64, changes: [(u64, u64)]) -> u64 {
     best
 }
 
-/// The same for a column whose values only swap places, see [[Column.swapped]]. Nearly all of it is copied, which takes time by its
-/// bytes rather than by its rows. Measured with columns of 1.4 and 2.9 MB: one document takes as long as about 1.7 MB, and ten as 3.8.
-fn swapping_work(b: [u8]) -> u64 { 3 * b.len() + 500 * std.bytes.load_u32_le(b, 4).to_u64() }
-
-/// What a small segment takes however few documents it has.
-const SEGMENT_WORK: u64 = 4_500_000
-
-/// How a batch changes a segment: the fields, those that each of the [[Renewals]] changes as bits, how many documents change the same ones,
-/// what [[worth_it]] says, the work for a document that's written anew, and this segment's share of the new one that these go into.
-struct FewChanges { fields: [u16], changed: [u64], all: [(u64, u64)], best: u64, document: u64, share: u64 }
-
-/// A column made already as far as [[Column.renumber]] goes.
-struct Swap { piece: u64, field: u16, made: Option<Renumbering> }
-
-/// What documents of a segment that few changes wrote anew took on the disk, and how many there were.
-struct Spent { piece: u64, bytes: u64, docs: u64 }
-
-fn spent_on(spent: [Spent], id: u64) -> u64 { if spent.find_index({ x => x.piece == id }) is .Some(k) { spent[k].bytes } else { 0 } }
-
-/// What a segment's file takes on the disk. The log has it once more if it isn't safe yet, in blocks that were filled with zeros before.
-fn on_disk(bytes: u64, logged: bool) -> u64 { (bytes + 4095) / 4096 * 4096 + if logged { 2 * bytes } else { 0 } }
-
-/// What was spent up to now. Joins have written such documents again since the last batch. There's no telling which ones of a segment
-/// they are, so as many count as there can be, for each segment that they come from by its share.
-fn Generation.with_joins(st: Generation, last: Carried) -> Vec<Spent> {
-    let (out, all) = (last.spent.clone(), 0u64)
-    for x in out { all += x.docs }
-    if all == 0 { return out }
-    for p in st.info.pieces {
-        if last.known.contains(p.id) || p.docs == 0 { continue }
-        let docs = p.docs.to_u64()
-        let bytes = on_disk(p.bytes, p.bytes <= SMALL_JOIN) * std.num.min(docs, all) / docs
-        for k in 0..out.len() { out[k].bytes += bytes * out[k].docs / all }
-    }
-    out
-}
-
-/// Which more fields get new columns, as bits, though it's less work to write the documents. A small segment goes to the disk with every
-/// batch, and columns in memory only once for many. So that's for columns whose values only swap places, once documents `spent` what the
-/// file will take: whether many batches follow or none, no more than about twice the least possible is written.
-fn Generation.swap_few(st: Generation, i: u64, r: Renewals, few: FewChanges, spent: u64, holding: Shared<Mutex<Holding>>, mut swaps: Vec<Swap>) -> u64 {
-    let s = st.segment(i)
-    let (old, held) = if st.files[i].renewed is .Some(k) { (st.info.assets[k].bytes, st.is_held(st.info.assets[k].id)) } else { (0u64, false) }
-    let may = std.u64.MAX
-    while true {
-        // Those that at least one document needs, which then stays as it is.
-        let (more, documents) = (0u64, 0u64)
-        for (changed, n) in few.all {
-            if changed & ~few.best != 0 && changed & ~(few.best | may) == 0 { more |= changed & ~few.best; documents += n }
-        }
-        if more == 0 { return 0 }
-        let (work, added) = (0u64, 0u64)
-        for k in 0..few.fields.len {
-            if more & (1u64 << k) == 0 { continue }
-            let b = s.column_bytes(few.fields[k]) ?? return 0
-            work += swapping_work(b)
-            if !s.is_renewed() || s.new_column(few.fields[k]) is .None { added += b.len }
-        }
-        // A file that's written in any case only gets longer.
-        if spent < added + (if held || few.best != 0 { 0 } else { old }) { return 0 }
-        if work > few.share + documents * few.document || !has_room(holding, old + added) { return 0 }
-        let (found, not): (Vec<Swap>, u64) = ([], 0)
-        for k in 0..few.fields.len {
-            if more & (1u64 << k) == 0 { continue }
-            let field = few.fields[k]
-            let (rows, numbers): (Vec<u32>, Vec<f64>) = ([], [])
-            for j in 0..r.list.len() {
-                if r.list[j].place.piece != i || few.changed[j] & ~(few.best | more) != 0 { continue }
-                for (f, x) in r.list[j].values { if f == field { rows.push(r.list[j].place.local); numbers.push(x.x) } }
-            }
-            let c = Column.open(s.column_bytes(field) ?? [])
-            let made = if (try st.trust_column(i, field)) is .Ok(_) { c.swapped(rows, numbers) } else { Option<Renumbering>.None }
-            match move made {
-                // In layers it's made anew this once, and has none afterwards.
-                .Some(x) => if c.is_flat() { found.push(Swap { piece: st.info.pieces[i].id, field, made: .Some(move x) }) },
-                .None => not |= 1u64 << k,
-            }
-        }
-        if not == 0 {
-            swaps.append_move(move found)
-            return more
-        }
-        may = more & ~not
-    }
-    0
-}
-
 /// The work of giving these fields new columns and writing the other documents anew.
 priv fn work_of(fields: u64, columns: [u64], document: u64, changes: [(u64, u64)]) -> u64 {
     let sum = 0u64
@@ -685,24 +598,15 @@ fn Generation.new_column(st: Generation, x: NewNumbers) -> std.bytes.Bytes {
 }
 
 /// Several at once, on as many threads as there are. Nearly all of the time goes into the entries of the largest, so these are made in
-/// parts, of all columns together. Takes those of `swaps` that it needs.
-fn Generation.new_columns(st: Generation, all: [NewNumbers], mut swaps: Vec<Swap>, mut out: Vec<std.bytes.Bytes>) needs { std.tasks.Tasks } {
+/// parts, of all columns together.
+fn Generation.new_columns(st: Generation, all: [NewNumbers], mut out: Vec<std.bytes.Bytes>) needs { std.tasks.Tasks } {
     let old: [[u8]] = [st.segment(st.piece_of(x) ?? 0).column_bytes(x.field) ?? [] for x in all]
     let which = [i for i in 0..all.len]
-    let kept: Vec<Option<Renumbering>> = []
-    for x in all {
-        let k = swaps.find_index({ y => y.piece == x.piece && y.field == x.field })
-        kept.push(if k is .Some(k) { swaps[k].made.take() } else { .None })
-    }
-    let others = std.tasks.par_map_dynamic(which, 1) { i =>
-        if kept[i] is .Some(_) { Option<Renumbering>.None } else { Option<Renumbering>.Some(Column.open(old[i]).renumber(all[i].rows, [n.x for n in all[i].numbers])) }
-    }
-    let begun: Vec<Renumbering> = []
-    for i in which { if kept[i].take() is .Some(x) { begun.push(move x) } else if others[i].take() is .Some(x) { begun.push(move x) } }
+    let begun = std.tasks.par_map_dynamic(which, 1) { i => Column.open(old[i]).renumber(all[i].rows, [n.x for n in all[i].numbers]) }
     let parts: Vec<(u64, u64, u64)> = []
     let starts: Vec<u64> = [0]
     for i in which {
-        for (from, to) in Column.open(old[i]).renumber_parts(begun[i]) { parts.push((i, from, to)) }
+        for (from, to) in Column.open(old[i]).renumber_parts() { parts.push((i, from, to)) }
         starts.push(parts.len())
     }
     let made = std.tasks.par_map_dynamic(parts, 1) { p => Column.open(old[p.0]).renumbered(begun[p.0], p.1, p.2) }
