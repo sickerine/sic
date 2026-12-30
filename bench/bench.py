@@ -107,7 +107,8 @@ def end_with(parent):
 
 
 def start(server, folder, *options, tied=False):
-    """Starts a server and waits until it answers. One that's `tied` ends with this script, also if that is killed. That needs Linux."""
+    """Starts a server and waits until it answers. One that's `tied` ends with this script, also if that is killed. That needs Linux, and it has to
+    be started from the main thread, for it ends with the thread that did it."""
     us = os.getpid()
     port = free_port()
     began = clock()
