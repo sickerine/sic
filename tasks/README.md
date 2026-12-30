@@ -21,7 +21,7 @@ defer sic.tasks.Engine.close(move e)
 - `e.work(room: (u64) -> bool)` does the tasks and returns after `e.stop()`. Call it once, on a thread of its own with its
   own handle. It needs `Net` and `std.Log` as well. `room` tells whether the disk has room for so many bytes, for which there's
   `e.has_room(bytes)`. If there's none for a merge, a smaller one is made, and if there's none for any, it's tried again every minute.
-  The log says so once, and again when another size is needed.
+  So is one that ran out of room because somebody else took it meanwhile. The log says so once, and again when another size is needed.
 - `e.stop()` gives up the current batch, which is done again after the next start.
 
 No call waits for a task, and none but `work` and `Engine.open` needs `Tasks`. Reads take a lock only long
