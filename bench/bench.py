@@ -7,11 +7,12 @@ SERVER is a Meilisearch or sic binary, SET one of the names in SETS, DATA the fo
 The database goes in a temporary folder, or in DIR, where a database that's already there is only searched.
 --answers also puts what was found in FILE, with scores, to compare two servers. The sets of shapes.py have to be written first.
 """
-import argparse, collections, glob, gzip, hashlib, http.client, itertools, json, os, random, re, resource, shutil, subprocess, sys, tempfile, time
+import argparse, collections, ctypes, glob, gzip, hashlib, http.client, itertools, json, os, random, re, resource, shutil, signal, subprocess, sys, tempfile, time
 
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "conformance"))
 from engine import free_port
 
+LIBC = ctypes.CDLL(None)
 SETS = {
     "movies": {
         "files": "movies.json", "text": "title",
@@ -98,14 +99,21 @@ def create(client, settings, name="docs"):
     client.wait(client.ask("PATCH", f"/indexes/{name}/settings", json.dumps(settings))["taskUid"])
 
 
-def start(server, folder, *options, born=lambda pid: None):
-    """Starts a server and waits until it answers. `born` hears its number as soon as it has one."""
+def end_with(parent):
+    """Has Linux kill this process once the thread that began it ends, however that comes. `parent` is the number of that thread's process."""
+    LIBC.prctl(1, signal.SIGKILL)
+    if os.getppid() != parent:
+        os._exit(1)
+
+
+def start(server, folder, *options, tied=False):
+    """Starts a server and waits until it answers. One that's `tied` ends with this script, also if that is killed. That needs Linux."""
+    us = os.getpid()
     port = free_port()
     began = clock()
     process = subprocess.Popen([server, "--db-path", folder + "/data", "--http-addr", f"127.0.0.1:{port}", "--no-analytics",
                                 "--http-payload-size-limit", "100GiB", *options], cwd=folder, stdout=subprocess.DEVNULL,
-                               stderr=open(folder + "/log", "w"))
-    born(process.pid)
+                               stderr=open(folder + "/log", "w"), preexec_fn=(lambda: end_with(us)) if tied else None)
     client = Client(port)
     while True:
         try:

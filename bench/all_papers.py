@@ -41,7 +41,7 @@ from pathlib import Path
 
 # A process that's started from here also has the folder conformance in its path, with another large.py.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from bench import clock, disk, start, stop, to_merge
+from bench import clock, disk, end_with, start, stop, to_merge
 from grow import Run, load, numbered, taken, write
 from large import NEW, OPENALEX, configure, program, short, tied, told_load, written
 from openalex import PLACE, chosen, dealt, rules
@@ -116,9 +116,7 @@ def fetch(todo, papers, processes, ahead, kept, keep, sample, arranged):
     """Fills the folder `papers` with one folder for each group, never more than `ahead` besides the one that's being loaded, and `sample` with some of each,
     unless they're sorted: sort.py keeps some of them itself."""
     os.setsid()
-    # Whoever started this ends it by its group, which it only has from now on.
-    if not multiprocessing.parent_process().is_alive():
-        return
+    end_with(multiprocessing.parent_process().pid)
     os.nice(10)
     for i, group in todo:
         place, coming = papers / f"{i:04}", papers / f"{i:04}.new"
@@ -227,7 +225,8 @@ def main():
             shutil.copy(file, sample)
         todo = [(i, group) for i, group in enumerate(whole) if i >= state["loaded"] and not (papers / f"{i:04}").exists()]
         fetching = NEW.Process(target=fetch, args=(todo, papers, a.fetchers, a.ahead, a.files and str(a.files.resolve()), a.keep, sample, a.sorted and str(a.sorted.resolve())))
-        guards = []
+        # Besides itself it ends what it began, for which it has a group of its own.
+        guard = None
 
         def arrived(i):
             """The files of a group, once it's here."""
@@ -280,7 +279,7 @@ def main():
 
         try:
             fetching.start()
-            guards.append(tied(-fetching.pid))
+            guard = tied(-fetching.pid)
             # Whenever sic has nothing to do it joins what it has, however much that is, and learns from it. So it only starts once nothing keeps it waiting:
             # of the first group little may be left to send.
             began = clock()
@@ -289,7 +288,7 @@ def main():
             gathered = round(clock() - began, 1)
             # After a stop two uploads may be waiting. As one batch they would count as one upload with the papers of both.
             process, client, _ = start(server, str(store), "--max-indexing-memory", a.memory, "--max-indexing-threads", str(cores),
-                                       "--experimental-max-number-of-batched-tasks", "1", born=lambda pid: guards.append(tied(pid)))
+                                       "--experimental-max-number-of-batched-tasks", "1", tied=True)
             free = time.time()
             try:
                 configure(client, OPENALEX)
@@ -323,11 +322,9 @@ def main():
                 for name, n in written(process).items():
                     state[name] = state.get(name, 0) + n
                 run.save()
-                guard = guards.pop()
-                guard.kill(), guard.communicate()
                 stop(process)
         finally:
-            for guard in guards:
+            if guard:
                 guard.communicate()
             if fetching.pid:
                 fetching.kill()
