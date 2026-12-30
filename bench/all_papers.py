@@ -12,8 +12,7 @@ files say little about all of them. With 5 it's 93 million papers with the same 
 Files of the snapshot that are in the FOLDER of --files aren't downloaded; with --keep those that are stay there. It has to be on the disk of WORK/papers.
 
 --sorted loads the papers as subject_order/sort.py left them in a FOLDER, in the order it gave them, and downloads nothing. That has to be done with the same --every.
-For the full snapshot it sends adjacent files together up to 300 MB packed, at most two at a time. A larger file is split at
-the boundaries of its sorted parts where possible. A sample keeps the sorter's file sizes.
+Each file is sent alone, for how many papers an upload has decides how much sic joins after it.
 
 After each group it notes how many papers are in segments of 1.5 million and more, and how many of them sic learned from: that should be all. It stops
 when sic broke down, since it doesn't learn again before it's started anew.
@@ -40,7 +39,6 @@ from large import NEW, OPENALEX, configure, program, short, tied, told_load, wri
 from openalex import PLACE, chosen, dealt
 
 GROUP = 7_500_000_000
-UPLOAD = 300_000_000
 # So much of a sorted batch is read at once.
 CHUNK = 8 << 20
 # From how many documents on a join learns how to pack them, see index/refit.blood.
@@ -65,32 +63,6 @@ def packed(files):
     return sum(f["meta"]["content_length"] for f in files)
 
 
-def uploads(group, sample):
-    """Parts of the sorted batches to send together, in order. Their actual sizes differ from the snapshot's."""
-    out, previous = [], 0
-    for file in group:
-        parts = file["pieces"]
-        size = sum(n for _, _, n in parts)
-        if sample:
-            out.append(parts)
-        elif previous and previous + size <= UPLOAD:
-            out[-1].extend(parts)
-            previous = 0
-        elif size <= UPLOAD:
-            out.append(parts.copy())
-            previous = size
-        else:
-            # A part consists of whole zstd frames and ends at a line boundary.
-            previous, filled = 0, 0
-            for part in parts:
-                if not filled or filled + part[2] > UPLOAD:
-                    out.append([])
-                    filled = 0
-                out[-1].append(part)
-                filled += part[2]
-    return out
-
-
 def check_uploads(tasks, groups):
     for group in groups:
         for name in group:
@@ -106,10 +78,10 @@ def gather(group, out, folder, readers):
     os.makedirs(out)
     files, batches = [], {}
     try:
-        for n, pieces in enumerate(group):
+        for n, given in enumerate(group):
             files.append(os.open(f"{out}/{n:04}.ndjson.zst", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
             place = 0
-            for batch, at, size in pieces:
+            for batch, at, size in given["pieces"]:
                 batches.setdefault(batch, []).append((at, size, files[-1], place))
                 place += size
 
@@ -206,10 +178,9 @@ def main():
         for file in a.sorted.glob("*.ndjson"):
             shutil.copy(file, sample)
     whole = groups(picked)
-    send = [uploads(group, a.every) for group in whole] if a.sorted else whole
     expected = counted(picked)
     names = [[f"{i:04}-{n:04}.ndjson.zst" for n in range(len(group))] if a.sorted else
-             [f"{i:04}-{n:04}.ndjson.gz" for n in range(max(1, counted(group) // 100_000))] for i, group in enumerate(send)]
+             [f"{i:04}-{n:04}.ndjson.gz" for n in range(max(1, counted(group) // 100_000))] for i, group in enumerate(whole)]
     print(f"snapshot of {listed['date']}: {sum(map(len, whole)):,} files, {sum(map(counted, whole)):,} records, "
           f"{sum(map(packed, whole)) / 1e9:.1f} GB packed, {len(whole)} groups", flush=True)
     rested = store / "at-rest.json"
@@ -227,7 +198,7 @@ def main():
         for path in papers.iterdir():
             if path.suffix == ".new" or int(path.name) < state["loaded"] or a.sorted:
                 shutil.rmtree(path)
-        todo = [(i, group) for i, group in enumerate(send) if i >= state["loaded"] and not (papers / f"{i:04}").exists()]
+        todo = [(i, group) for i, group in enumerate(whole) if i >= state["loaded"] and not (papers / f"{i:04}").exists()]
         fetching = NEW.Process(target=fetch, args=(todo, papers, a.fetchers, a.ahead, a.files and str(a.files.resolve()), a.keep, sample, a.sorted and str(a.sorted.resolve())))
         process, client, _ = start(server, str(store), "--max-indexing-memory", a.memory, "--max-indexing-threads", str(cores))
         guards = [tied(process.pid)]
@@ -252,8 +223,8 @@ def main():
                 if list(map(os.path.basename, dealt_out)) != names[i]:
                     raise SystemExit(f"group {i} has the wrong files")
                 if a.sorted:
-                    for path, pieces in zip(dealt_out, send[i]):
-                        if os.path.getsize(path) != sum(size for _, _, size in pieces):
+                    for path, given in zip(dealt_out, whole[i]):
+                        if os.path.getsize(path) != sum(size for _, _, size in given["pieces"]):
                             raise SystemExit(f"{path} doesn't match the sorted plan")
                 load(process, client, dealt_out, tasks)
                 with run.lock:
