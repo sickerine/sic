@@ -1,0 +1,83 @@
+namespace sic.embedders
+
+/// Both built-in models have this many numbers in a vector.
+pub const WIDTH: u64 = 384
+
+/// Larger texts stay in the server to bound the memory needed for each request.
+pub const MOST_BYTES: u64 = 65536
+
+/// How many texts can be in the encoder at once.
+pub const CONNECTIONS: u64 = 16
+
+/// The server's own snapshot carries a handle, never taken from the user's environment.
+pub const WORKER: str = "SIC_INTERNAL_ENCODER"
+
+/// The thread waiting for shutdown also owns the encoder. It lends one stream per text,
+/// keeping the deadline until the stream comes back, even while all callers are blocked.
+pub enum Notice {
+    Stop { signal: std.sys.Signal }
+    Ask { reply: std.sync.Sink<Option<std.os.Fd>>, budget: u64 }
+    Back { fd: std.os.Fd, good: bool }
+}
+
+/// Gives up a notice when the server is stopping.
+pub fn Notice.drop(move n: Notice) needs { std.sys.Fs } {
+    match move n {
+        .Stop { .. } => ()
+        .Ask { reply, .. } => { std.sync.Sink.close(reply); std.sync.Sink.release(move reply) }
+        .Back { fd, .. } => std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+/// Sends ownership with the notice. A closed channel may still have a sender in a worker thread.
+pub fn post(s: std.sync.Sink<Notice>, move n: Notice) needs { std.sys.Fs } {
+    match s.send(move n) {
+        .Ok(_) => ()
+        .Err(.Full(n)) => Notice.drop(move n)
+        .Err(.Closed(n)) => Notice.drop(move n)
+    }
+}
+
+priv fn stream(s: std.sync.Sink<Notice>, budget: u64) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let answer = std.sync.Channel.new<Option<std.os.Fd>>(1)
+    defer std.sync.Channel.close_drain(move answer) { move late => if move late is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
+    post(s, .Ask { reply: answer.sink(), budget })
+    match answer.recv_timeout(250_000_000) {
+        .Ok(found) => move found
+        .Err(_) => .None
+    }
+}
+
+priv fn request(fd: std.os.Fd, name: str, text: str) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    let packet = std.bytes.Bytes.with_capacity(8 + name.len() + text.len())
+    packet.push_u32_le((name.len() + text.len()).to_u32())
+    packet.push_u32_le(name.len().to_u32())
+    packet.push_str(name)
+    packet.push_str(text)
+    if (try std.sys.Fs.write_all(fd, packet)).is_err() { return .None }
+    let bytes = std.bytes.Bytes.with_capacity(WIDTH * 4)
+    while bytes.len() < WIDTH * 4 {
+        if (std.sys.Fs.read_some(fd, mut bytes) ?? 0) == 0 { return .None }
+    }
+    if bytes.len() != WIDTH * 4 { return .None }
+    .Some([std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4)) for i in 0..WIDTH])
+}
+
+// Only the short borrow of the sender is exclusive. Let simultaneous callers take turns,
+// but never wait for a missing or stale handle.
+priv fn sender(key: u64) -> Option<std.sync.Sink<Notice>> {
+    for _ in 0..32 {
+        if std.hot.try_with_box<std.sync.Sink<Notice>, std.sync.Sink<Notice>>(key, { s => s.share() }) is .Some(s) { return .Some(move s) }
+    }
+    .None
+}
+
+fn accelerated(key: u64, name: str, text: str) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if key == 0 || name.len() + text.len() > MOST_BYTES { return .None }
+    let .Some(s) = sender(key) else { return .None }
+    defer std.sync.Sink.release(move s)
+    let .Some(fd) = stream(s, if text.len() < 256 { 250_000_000 } else { 2_000_000_000 }) else { return .None }
+    let reply = request(fd, name, text)
+    post(s, .Back { fd: move fd, good: reply is .Some(_) })
+    reply
+}

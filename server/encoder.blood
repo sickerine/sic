@@ -1,0 +1,150 @@
+namespace sic.server
+
+// The thread waiting for shutdown lends the encoder's streams and checks their deadlines.
+// No process, extra thread, timer or decoded executable until a text actually needs encoding.
+priv const ENCODER_IDLE: u64 = 60_000_000_000
+priv const ENCODER_RETRY: u64 = 60_000_000_000
+priv const CHECK_EXIT: u64 = 1_000_000_000
+
+fn register_encoder(notices: std.sync.Channel<sic.embedders.Notice>) -> u64 {
+    if ENCODER == "" || !std.cpu.has_avx512_vnni() { return 0 }
+    match std.hot.try_box_new_shared(notices.sink()) {
+        .Ok(key) => key
+        .Err(s) => { std.sync.Sink.release(move s); 0 }
+    }
+}
+
+fn unregister_encoder(key: u64) {
+    if key != 0 && std.hot.try_box_into_inner<std.sync.Sink<sic.embedders.Notice>>(key) is .Some(s) { std.sync.Sink.release(move s) }
+}
+
+priv fn unpack(path: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(ENCODER), .Standard) catch { _ => return false }
+    let fd = std.sys.Fs.open(path, .CreateNew) catch { _ => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    (try std.sys.Fs.write_all(fd, bytes)).is_ok() && (try std.sys.set_file_mode(fd, 448)).is_ok()
+}
+
+// Nothing from the index, settings or environment chooses the program. Remove the executable
+// and the listening socket once all streams are connected, including on any failed start.
+priv fn launch(mut free: Vec<std.os.Fd>) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let (pid, seed) = std.sys.Fs.temp_seed("encoder")
+    let dir = "/tmp/sic-$pid-$seed"
+    if (try std.sys.Fs.create_dir_mode(dir, 448)).is_err() { return .None }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    if !unpack("$dir/encoder") { return .None }
+    let path = "$dir/socket"
+    let command = std.sys.command("$dir/encoder")
+    command.args = [path.clone()]
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, opts) catch { _ => return .None }
+    let ready = std.bytes.Bytes.new()
+    if (child.read_stdout_within(mut ready, 250_000_000) ?? 0) == 1 {
+        for _ in 0..sic.embedders.CONNECTIONS {
+            let fd = std.os.unix_connect(path) catch { _ => break }
+            free.push_linear(move fd)
+        }
+        if free.len() == sic.embedders.CONNECTIONS && (child.read_stdout_within(mut ready, 250_000_000) ?? 0) == 1 {
+            return .Some(move child)
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    .None
+}
+
+priv fn lend(move reply: std.sync.Sink<Option<std.os.Fd>>, move fd: Option<std.os.Fd>) -> bool needs { std.sys.Fs } {
+    defer std.sync.Sink.release(move reply)
+    let back = match reply.send(move fd) {
+        .Ok(_) => return true
+        .Err(.Full(x)) => move x
+        .Err(.Closed(x)) => move x
+    }
+    if move back is .Some(s) { std.sys.Fs.close_quiet(move s) }
+    false
+}
+
+priv struct Loan { socket: i32, until: u64 }
+
+priv fn offer(mut free: Vec<std.os.Fd>, mut lent: Vec<Loan>, move reply: std.sync.Sink<Option<std.os.Fd>>, budget: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    if free.is_empty() { return lend(move reply, .None) }
+    let .Ok(fd) = try free.swap_remove(free.len() - 1) else { std.sync.Sink.release(move reply); return false }
+    let socket = fd.borrow().raw_fd()
+    if !lend(move reply, .Some(move fd)) { return false }
+    lent.push(Loan { socket, until: std.sys.Clock.now() + budget })
+    true
+}
+
+priv enum End { Idle, Failed, Stop { signal: std.sys.Signal } }
+
+/// A loan owns its descriptor until it returns. Ending the process wakes even a blocked writer.
+/// A late return cannot be confused with a new loan since its descriptor is still open.
+priv fn running(notices: std.sync.Channel<sic.embedders.Notice>, move first: std.sync.Sink<Option<std.os.Fd>>, allowance: u64) -> End
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc }
+{
+    let free: Vec<std.os.Fd> = Vec.new_linear()
+    defer Vec.drain_with(move free) { move fd => std.sys.Fs.close_quiet(move fd) }
+    let .Some(child) = launch(mut free) else { let _ = lend(move first, .None); return .Failed }
+    defer std.sys.IoChild.abort(move child)
+    let lent: Vec<Loan> = []
+    let idle = std.sys.Clock.now() + ENCODER_IDLE
+    let check = std.sys.Clock.now() + CHECK_EXIT
+    if !offer(mut free, mut lent, move first, allowance) { return .Failed }
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= check {
+            if (try child.try_wait()) != .Ok(.None) { return .Failed }
+            check = now + CHECK_EXIT
+        }
+        if lent.is_empty() && now >= idle { return .Idle }
+        let until = if lent.is_empty() { std.num.min(idle, check) } else { check }
+        for l in lent {
+            if now >= l.until { return .Failed }
+            until = std.num.min(until, l.until)
+        }
+        let notice = match notices.recv_timeout(until - now) {
+            .Ok(n) => move n
+            .Err(.Timeout) => continue
+            .Err(.Closed) => return .Stop { signal: .Term }
+        }
+        match move notice {
+            .Stop { signal } => return .Stop { signal }
+            .Ask { reply, budget } => if !offer(mut free, mut lent, move reply, budget) { return .Failed }
+            .Back { fd, good } => {
+                let socket = fd.borrow().raw_fd()
+                if lent.find_index({ l => l.socket == socket }) is .Some(i) {
+                    let _ = try lent.swap_remove(i)
+                    free.push_linear(move fd)
+                    if !good { return .Failed }
+                    idle = std.sys.Clock.now() + ENCODER_IDLE
+                } else { std.sys.Fs.close_quiet(move fd) }
+            }
+        }
+    }
+    .Failed
+}
+
+fn supervise(notices: std.sync.Channel<sic.embedders.Notice>) -> std.sys.Signal
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc }
+{
+    let after = 0u64
+    while true {
+        match notices.recv() catch { _ => return .Term } {
+            .Stop { signal } => return signal
+            .Back { fd, .. } => std.sys.Fs.close_quiet(move fd)
+            .Ask { reply, budget } => {
+                if std.sys.Clock.now() < after { let _ = lend(move reply, .None); continue }
+                match running(notices, move reply, budget) {
+                    .Idle => ()
+                    .Stop { signal } => return signal
+                    .Failed => {
+                        after = std.sys.Clock.now() + ENCODER_RETRY
+                        std.os.write_stderr("The built-in encoder is unavailable. Using the server for at least a minute.\n")
+                    }
+                }
+            }
+        }
+    }
+    .Term
+}
