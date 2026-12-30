@@ -196,7 +196,7 @@ def taken(client, limit=1000000):
 
 def load(process, client, files, tasks=None, done=lambda name: None):
     """Sends what sic doesn't have yet and waits until all of it can be searched. Each file is only asked for when it's its turn, so those that follow
-    may still be on their way. `done` hears the name of each once sic has it."""
+    may still be on their way. `done` hears the name of each once sic has it, and only after another was sent, so that sic needn't wait for what it does."""
     def patiently(what, *given):
         """After a crash sic starts its worker again, which goes on with its tasks. Asks until it's there."""
         end = clock() + 600
@@ -215,7 +215,7 @@ def load(process, client, files, tasks=None, done=lambda name: None):
                 task = tasks[name] = patiently(client.ask, "GET", f"/tasks/{pending[name]}")
                 if task["status"] == "succeeded":
                     del pending[name]
-                    done(name)
+                    ended.append(name)
                 elif task["status"] not in ("processing", "enqueued"):
                     raise SystemExit(f"{name}: {task['status']} {task.get('error')}")
             if not drain and all(tasks[name]["status"] == "processing" for name in pending):
@@ -223,9 +223,13 @@ def load(process, client, files, tasks=None, done=lambda name: None):
             if pending:
                 time.sleep(0.1)
 
+    def tell():
+        while ended:
+            done(ended.pop(0))
+
     if tasks is None:
         tasks = patiently(taken, client)
-    pending, names, sent_now = {}, set(), 0
+    pending, ended, names, sent_now = {}, [], set(), 0
     for file in files:
         name = os.path.basename(file)
         if name in names:
@@ -233,7 +237,8 @@ def load(process, client, files, tasks=None, done=lambda name: None):
         names.add(name)
         task = tasks.get(name)
         if task and task["status"] == "succeeded":
-            done(name)
+            ended.append(name)
+            tell()
             continue
         if task and task["status"] not in ("failed", "canceled"):
             pending[name] = task["uid"]
@@ -258,7 +263,9 @@ def load(process, client, files, tasks=None, done=lambda name: None):
                 if process.poll() is not None or clock() > end:
                     raise
                 time.sleep(0.5)
+        tell()
     follow(True)
+    tell()
     print(f"{len(names)} files, {sent_now} of them sent now", flush=True)
 
 

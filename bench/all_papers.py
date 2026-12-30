@@ -35,7 +35,7 @@ each group as they were sent, for all_searches.py. large.py compares versions in
 
 It needs the internet, Linux and Python 3.8. All 465 million papers are 675 GB to download.
 """
-import argparse, calendar, contextlib, glob, gzip, hashlib, http.client, json, multiprocessing, os, random, shutil, signal, sys, time, urllib.request
+import argparse, calendar, contextlib, glob, gzip, hashlib, http.client, json, multiprocessing, os, random, shutil, signal, sys, threading, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -122,7 +122,7 @@ def fetch(todo, papers, processes, ahead, kept, keep, sample, arranged):
     os.nice(10)
     for i, group in todo:
         place, coming = papers / f"{i:04}", papers / f"{i:04}.new"
-        while len([p for p in papers.iterdir() if p.suffix != ".new"]) > ahead:
+        while len([p for p in papers.iterdir() if not p.suffix]) > ahead:
             time.sleep(1)
         for left in range(9, -1, -1):
             shutil.rmtree(coming, ignore_errors=True)
@@ -219,7 +219,7 @@ def main():
         run.save()
         # A power cut can leave a sorted group with all its names but only part of its contents.
         for path in papers.iterdir():
-            if path.suffix == ".new" or int(path.name) < state["loaded"] or a.sorted or begun != plan:
+            if path.suffix or int(path.name) < state["loaded"] or a.sorted or begun != plan:
                 shutil.rmtree(path)
         for file in a.sorted.glob("*.ndjson") if a.sorted else ():
             shutil.copy(file, sample)
@@ -268,7 +268,8 @@ def main():
                     state["loaded"], state["files"] = i + 1, state["files"] + len(names[i])
                     state["packed"] += sum(f.stat().st_size for f in here.iterdir())
                     run.save()
-                shutil.rmtree(here)
+                # It has several gigabytes.
+                threading.Thread(target=shutil.rmtree, args=(here.rename(here.with_suffix(".gone")),)).start()
                 so_far = [f for g in whole[:i + 1] for f in g]
                 note(f"{packed(so_far) / 1e9:.1f} GB of files", of_all=share(so_far))
                 # Then sic packs all that comes like what it knows, until it's started anew.
