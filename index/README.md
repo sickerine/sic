@@ -293,7 +293,9 @@ possible field numbers and one of field lengths in words, with bit zero
 for lengths above seven. A zero field mask means the range is unknown.
 
 On uploads and joins the writer collects the bounds while checking fields
-or packing the steps and marking repeated occurrences.
+or packing the steps and marking repeated occurrences. Joins take ranges
+directly from lists that keep all rows. A block across two input lists
+is checked again.
 Each column in row order stands for every field and length seen there,
 including when another field is missing. Once fewer than one in eight
 rows so far have the word at a block boundary, tracking ends for that list.
