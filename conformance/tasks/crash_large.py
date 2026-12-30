@@ -179,7 +179,7 @@ class Run:
     def left_over(self):
         """Files that nothing needs, once it's quiet."""
         m, folder, data = self.manifest(), self.index(), self.folder / "data"
-        named = {p["id"] for p in m["pieces"]} | {a["id"] for a in m["assets"]}
+        named = {x["id"] for x in [*m["pieces"], *m["assets"], *filter(None, [m.get("bits")])]}
         extra = [p.name for p in folder.iterdir() if p.name != "manifest" and not (p.name.split(".")[0].isdigit() and int(p.name.split(".")[0]) in named)]
         extra += [str(p.relative_to(data)) for p in (data / "files").iterdir()]
         extra += [p.name for p in data.iterdir() if p.name not in self.options.expected]
