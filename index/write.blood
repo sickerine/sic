@@ -30,6 +30,7 @@ linear struct Writer {
     fields: Fields
     // Kept from run to run, and in part from write to write, for the model rarely changes.
     symbols: sic.documents.Symbols = sic.documents.Symbols.new()
+    updating: Updating = Updating {}
     pending: Run
     change: Change
     // Whether all documents that were there before are gone.
@@ -349,6 +350,21 @@ priv fn Writer.accept(mut w: Writer, mut st: Generation, a: Assignment, move key
         if updates && p.piece < w.origin && w.can_renew() && value is .Object { doc, .. } {
             if w.renewing.read(w.fields, st, p, doc)? is .Some(x) {
                 w.renew(a.number, p, x)
+                return first
+            }
+        }
+        if updates && !w.fill && waiting.is_none() && value is .Object { doc, .. } {
+            // Laying out the symbols pays from some number of rows on.
+            if w.pending.rows.len().popcount() == 1 { w.symbols.prepare(st.model()?, w.pending.size) }
+            if w.updating.read(w.fields, st, p, doc, w.symbols, mut w.pending.written)? is .Some(x) {
+                let Updated { json, same, ids, record } = move x
+                if same {
+                    w.kept.insert(a.number, true)
+                    return first
+                }
+                st.retire(p, .Some(Outer { ids, vectors: false, dotted: false }), a.counted)
+                w.remember(a, move key, move json)
+                w.pending.rows[w.pending.rows.len() - 1].text.made(record)
                 return first
             }
         }
@@ -919,8 +935,7 @@ priv fn Writer.append_run(mut w: Writer, mut st: Generation, store: Store, mut i
         keys.push(move key)
         spans.push((at - 1 - line.len(), at - 1))
     }
-    st.trust_keys(keys, w.origin)?
-    if st.info.free + keys.len() > END_DOC || st.lookup_many(keys, w.origin).any({ p => p.is_some() }) { return 0 }
+    if st.info.free + keys.len() > END_DOC || st.sound_many(keys, w.origin)?.any({ p => p.is_some() }) { return 0 }
     let rows = Vec.with_capacity<Row>(keys.len())
     for key in move keys {
         let number = (st.info.free + rows.len()).to_u32()
@@ -988,16 +1003,21 @@ priv fn prepare(fields: Fields, st: Generation, mut doc: std.json.Doc, line: [u8
     (move key, "", [])
 }
 
-// What a partial document makes of the stored one, and whether that's the same. Nothing if the writer has to look.
-priv fn merged(fields: Fields, st: Generation, p: Place, mut doc: std.json.Doc, line: [u8])
-    -> Option<(str, Vec<u16>, bool)> fails { Error } {
+// What a partial document makes of the stored one, whether that's the same, and the number of its new record or zero if it has none yet.
+// Nothing if the writer has to look.
+priv fn merged(fields: Fields, st: Generation, p: Place, mut doc: std.json.Doc, line: [u8], mut u: Updating, symbols: sic.documents.Symbols,
+    mut written: sic.documents.Written) -> Option<(str, Vec<u16>, bool, u64)> fails { Error } {
     input_object(mut doc, line)?
     let ordered = fields.order(doc.root())?
     st.trust_record(p)?
+    if u.read(fields, st, p, doc.root(), symbols, mut written)? is .Some(x) {
+        let Updated { json, same, record, .. } = move x
+        return .Some((move json, [], same, record))
+    }
     let before = st.segment(p.piece).record(p.local, st.model_for(p.piece)?)?
     let (json, order) = fields.object(st.info, doc.root(), ordered, before)?
     let same = json == before
-    .Some((move json, move order, same))
+    .Some((move json, move order, same, 0))
 }
 
 priv fn renewal(fields: Fields, st: Generation, p: Place, mut doc: std.json.Doc, line: [u8], mut r: Renewing)
@@ -1029,6 +1049,7 @@ priv fn prepare_lines(fields: Fields, st: Generation, origin: u64, src: [u8], st
     let written = sic.documents.Written.new()
     let records = Vec.filled<u64>(lines.len(), 0)
     let encoder = sic.documents.Encoder.new()
+    let updating = Updating {}
     let renewals: Vec<Option<(Vec<(u16, NewNumber)>, bool)>> = []
     let used: u64 = 0
     for i in 0..lines.len() {
@@ -1046,13 +1067,14 @@ priv fn prepare_lines(fields: Fields, st: Generation, origin: u64, src: [u8], st
                 from = lines[i].0 - start
             }
             renewals.push(.None)
-            let found: Option<(str, Vec<u16>, bool)> = .None
+            let found: Option<(str, Vec<u16>, bool, u64)> = .None
             if used < room && next_line(src, mut from) is .Some(line) {
-                found = merged(fields, st, p, mut doc, line) catch { _ => .None }
+                found = merged(fields, st, p, mut doc, line, mut updating, symbols, mut written) catch { _ => .None }
             }
             if move found is .Some(x) {
-                let (json, order, equal) = move x
+                let (json, order, equal, record) = move x
                 used += json.len()
+                records[i] = record
                 lines[i].1 = move json
                 lines[i].2 = move order
                 same.push(.Some(equal))
@@ -1134,7 +1156,7 @@ priv fn Writer.adjust(mut w: Writer, st: Generation, mut p: Pace, round: [Prepar
     let (found, changed) = (0u64, 0u64)
     for block in round { for equal in block.same { if equal is .Some(x) { found += 1; if !x { changed += 1 } } } }
     if p.either && found >= SHOWN { p.write = changed * 2 >= found }
-    if p.write { w.symbols.prepare(st.model()?, Files.size(path)?) }
+    if p.write || p.partial && changed != 0 { w.symbols.prepare(st.model()?, Files.size(path)?) }
     p.brief = p.write
 }
 
@@ -1420,19 +1442,24 @@ fn lines_of(fields: Fields, st: Generation, origin: u64, text: [u8], from: u64, 
     let r = Renewing { room }
     let doc = std.json.Doc.new()
     let out: Vec<Line> = []
-    let at = from
+    let (at, whole) = (from, false)
     while true {
         let start = at
         let line = next_line(text[..to], mut at) ?? break
+        // Those after one that needs a new document mostly need one too.
+        if whole { out.push(Line { from: start, to: std.num.min(at, to), renewed: .None }); continue }
         // What's wrong with it is told when it's its turn.
-        let renewed = only_numbers(mut r, mut doc, fields, st, origin, line) catch { _ => .None }
+        let renewed = only_numbers(mut r, mut doc, fields, st, origin, line, mut whole) catch { _ => .None }
         out.push(Line { from: start, to: std.num.min(at, to), renewed })
     }
     out
 }
 
-priv fn only_numbers(mut r: Renewing, mut doc: std.json.Doc, fields: Fields, st: Generation, origin: u64, line: [u8]) -> Option<Renewed> fails { Error } {
+priv fn only_numbers(mut r: Renewing, mut doc: std.json.Doc, fields: Fields, st: Generation, origin: u64, line: [u8], mut whole: bool) -> Option<Renewed> fails { Error } {
     input_object(mut doc, line)?
+    // Most of the work is finding it, so not if there's a field that makes a new document necessary anyway.
+    whole = !st.info.renews(doc.root())
+    if whole { return .None }
     let place = st.sound_lookup(st.key(doc.root())?, origin)? ?? return .None
     if place.piece >= origin { return .None }
     st.trust_names(place)?
