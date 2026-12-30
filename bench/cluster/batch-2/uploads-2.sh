@@ -1,0 +1,12 @@
+#!/bin/bash
+#SBATCH --job-name=sic-uploads-2 --ntasks=1 --cpus-per-task=8 --mem=16G --time=01:25:00 --no-requeue
+# uploads-2, one of four that can run side by side.
+# Decides: what the README may say about small uploads. A case counts as won if sic needs under 90% of the other engine's instructions, or
+#   bytes written, for each paper at the same number of papers. Every case is published, lost ones too. Bytes are where we expect to lose.
+# 8 cores, 16 GB, 85 minutes at most, 8.5 SU at most. The node's disk: 15 GB at once, some 60 GB written.
+# Needs `fetch.sh 31`, and OPENALEX: the folder with 0000.ndjson.gz to 0102.ndjson.gz. No internet, no special rights.
+# Comes back: $SHARE/batch-2/results/uploads-2.txt and .json, together under 200 KB. The text ends with RIGHT or WRONG.
+JOB=uploads-2 NIGHTLY=${NIGHTLY:-31}; . "${BATCH:-${SLURM_SUBMIT_DIR:-.}}/lib/begin.sh"; export MEMORY_GB=${MEMORY_GB:-16}
+{ python3 "$BATCH/lib/uploads.py" papers papers.ndjson ${PAPERS_SENT:-100000} "$OPENALEX"/000[0-9].ndjson.* && echo "papers: $(sha256sum < papers.ndjson | cut -c1-16)" \
+  && python3 "$BATCH/lib/uploads.py" measure papers.ndjson $JOB.json work default,1,1 seen,10,8 default,100,1 default,100,8 --minutes ${MINUTES:-78}
+  python3 "$BATCH/lib/uploads.py" show $JOB.json; } 2>&1 | tee $JOB.txt
