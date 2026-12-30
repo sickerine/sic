@@ -202,8 +202,12 @@ test "a pause, a snapshot, a disk that's full and an index that's opened anew ge
                         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
                         assert did? && !e.is_joining() && !index_files()?.contains("joining")
                         assert e.tasks(Query { limit: .Some(1) }, Access {})?.contains("\"status\":\"succeeded\"")
-                        // The one that was given up is nobody's fault.
                         do_changes(e, "a", seed, 25, 26)?
+                        assert !e.is_joining()
+                        // The one that was given up is nobody's fault, so there's another once the disk may have room.
+                        std.sys.Clock.sleep(std.time.seconds(61))
+                        let i: u64 = 26
+                        while !e.is_joining() && i < 60 { do_changes(e, "a", seed, i, i + 1)?; i += 1 }
                         assert e.is_joining()
                         continue
                     },
@@ -487,5 +491,213 @@ test "a join is taken after new settings that change nothing in a segment, and w
             e.settle_index(dir)?
             assert parts(e, "a")? == 1 && index_files()?.filter({ n => n.ends_with(".seg") }).len() == 1
         }
+    }
+}
+
+/// A disk that's full for everybody while somebody asks it for room, as ext4 is before it says no. Counts what it refuses then.
+priv layer FullWhileAsked(asked: Shared<Mutex<bool>>, refused: Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        refuse_while(asked, refused)?
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        refuse_while(asked, refused)?
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+priv fn refuse_while(asked: Shared<Mutex<bool>>, refused: Shared<Mutex<u64>>) fails { std.sys.IoError } {
+    if (Shared.with_mutex(asked) { mut a => a }) {
+        Shared.with_mutex(refused) { mut n => n += 1 }
+        fail std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "" }
+    }
+}
+
+/// The thread that joins goes on while somebody asks, if it has something.
+priv fn Engine.join_while(e: Engine, asked: Shared<Mutex<bool>>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    Shared.with_mutex(asked) { mut a => a = true }
+    e.join_next()
+    Shared.with_mutex(asked) { mut a => a = false }
+}
+
+test "nobody asks the disk for room while something is joined beside the batches, of whichever index" (seed: u64) {
+    let (asked, refused) = (Shared.new_mutex(false), Shared.new_mutex(0u64))
+    defer { Shared.release_mutex(move asked); Shared.release_mutex(move refused) }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, FullWhileAsked(asked, refused) } {
+        let r = std.rand.seeded(seed)
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        let plain = Engine.open(Options { dir: "/plain" })?
+        defer Engine.close(move plain)
+        e.give_hands()
+        let bell = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move bell)
+        let (questions, joins) = (0u64, 0u64)
+        let done: Vec<u64> = [0, 0]
+        for _ in 0..170 {
+            let k = r.below(2)
+            let uid: str = ["a", "b"][k].clone()
+            let _ = e.enqueue(change(e, uid, seed + k, done[k], false)?, .None)?
+            e.end_join()
+            assert e.step()?
+            e.thin_out({ _ =>
+                questions += 1
+                e.join_while(asked)
+                true
+            })?
+            if e.is_joining() { joins += 1 }
+            match r.below(12) { 0 | 1 => e.join_next(), 2 => if r.below(5) == 0 { e.rest(bell, { _ => e.join_while(asked); true }) }, _ => {} }
+            done[k] += 1
+        }
+        assert questions > 2 && joins > 2 && Shared.with_mutex(refused) { mut n => n } == 0
+        for k in 0..2 {
+            let uid: str = ["a", "b"][k].clone()
+            do_changes(plain, uid, seed + k, 0, done[k])?
+            assert all_told(e, uid)? == all_told(plain, uid)?
+        }
+    }
+}
+
+test "a merge waits for the join of another index before it asks for room" (seed: u64) {
+    let (asked, refused) = (Shared.new_mutex(false), Shared.new_mutex(0u64))
+    defer { Shared.release_mutex(move asked); Shared.release_mutex(move refused) }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, FullWhileAsked(asked, refused) } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        e.give_hands()
+        let i: u64 = 0
+        while !e.is_joining() && i < 100 {
+            let _ = e.enqueue(change(e, "a", seed, i, false)?, .None)?
+            assert e.step()?
+            e.thin_out({ _ => true })?
+            i += 1
+        }
+        assert e.is_joining()
+        // Nobody works on it until the other index has too many segments.
+        let questions: u64 = 0
+        i = 0
+        while questions == 0 && i < 100 {
+            let _ = e.enqueue(change(e, "b", seed, i, false)?, .None)?
+            assert e.step()?
+            e.thin_out({ _ =>
+                questions += 1
+                e.join_while(asked)
+                true
+            })?
+            i += 1
+        }
+        assert questions > 0 && i > 40 && !e.is_joining() && Shared.with_mutex(refused) { mut n => n } == 0
+        assert parts(e, "a")? < 16 && parts(e, "b")? < 16
+    }
+}
+
+test "without room for what batches write meanwhile the worker joins by itself, and asks for more only once a minute" (seed: u64) {
+    let (asked, refused) = (Shared.new_mutex(false), Shared.new_mutex(0u64))
+    defer { Shared.release_mutex(move asked); Shared.release_mutex(move refused) }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, FullWhileAsked(asked, refused) } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        e.give_hands()
+        let much: u64 = 0
+        let i: u64 = 0
+        for minute in 0..2u64 {
+            for _ in 0..60 {
+                let _ = e.enqueue(change(e, "a", seed, i, false)?, .None)?
+                assert e.step()?
+                e.thin_out({ bytes =>
+                    if bytes > MEANWHILE { much += 1 }
+                    bytes < MEANWHILE
+                })?
+                i += 1
+                assert !e.is_joining() && parts(e, "a")? <= 26
+            }
+            assert much == minute + 1
+            std.sys.Clock.sleep(std.time.seconds(61))
+        }
+        // There's more now, but it's gone again before the join is through. That's no fault of the segments.
+        while !e.is_joining() && i < 200 {
+            let _ = e.enqueue(change(e, "a", seed, i, false)?, .None)?
+            assert e.step()?
+            e.thin_out({ _ => true })?
+            i += 1
+        }
+        assert e.is_joining()
+        e.join_while(asked)
+        let before: u64 = parts(e, "a")?
+        let now: str = all_told(e, "a")?
+        e.end_join()
+        // It isn't tried again at once.
+        assert Shared.with_mutex(e.aside, { mut a => a.tight }) > std.sys.Clock.now()
+        assert Shared.with_mutex(refused) { mut n => n } > 0 && !e.is_joining() && parts(e, "a")? == before && all_told(e, "a")? == now
+        std.sys.Clock.sleep(std.time.seconds(61))
+        calm(e)
+        assert parts(e, "a")? <= 2 && all_told(e, "a")? == now
+    }
+}
+
+/// A disk that refuses so many writes and then has room again.
+priv layer FullFor(left: Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        refuse_some(left)?
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        refuse_some(left)?
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+priv fn refuse_some(left: Shared<Mutex<u64>>) fails { std.sys.IoError } {
+    let refuses: bool = Shared.with_mutex(left) { mut n =>
+        let some: bool = n > 0
+        if some { n -= 1 }
+        some
+    }
+    if refuses { fail std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "" } }
+}
+
+test "a join that's given up for a batch of its own index isn't followed by the next one at once either" (seed: u64) {
+    let left = Shared.new_mutex(0u64)
+    defer Shared.release_mutex(move left)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, FullFor(left) } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        let i: u64 = begun_and_done(e, seed)?
+        let _ = e.enqueue(change(e, "a", seed, i, false)?, .None)?
+        Shared.with_mutex(left) { mut l => l = std.u64.MAX }
+        let _: Option<bool> = try e.step()
+        Shared.with_mutex(left) { mut l => l = 0 }
+        assert !e.is_joining()
+        assert Shared.with_mutex(e.aside, { mut a => a.tight }) > std.sys.Clock.now()
+    }
+}
+
+test "a pause in which an index is still being joined doesn't count as the one that puts the others into one segment" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        do_changes(e, "b", seed + 1, 0, 4)?
+        assert parts(e, "b")? > 1
+        e.give_hands()
+        let i: u64 = 0
+        while !e.is_joining() && i < 24 { do_changes(e, "a", seed, i, i + 1)?; i += 1 }
+        assert e.is_joining()
+        // Nobody has begun the join yet when the pause is long enough.
+        let bell = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move bell)
+        let since: u64 = std.sys.Clock.now()
+        std.sys.Clock.sleep(std.time.seconds(60))
+        let quiet: Option<u64> = .Some(since)
+        let (_, due, _) = e.nap(quiet)
+        // Otherwise it sleeps until the join is over, which rings.
+        if due { quiet = e.sleep(bell, { _ => true }, quiet, 1_000) }
+        e.join_next()
+        calm(e)
+        std.sys.Clock.sleep(std.time.seconds(60))
+        let (_, enough, _) = e.nap(quiet)
+        if enough { e.rest(bell, { _ => true }, .Whole) }
+        assert !e.is_joining() && parts(e, "b")? == 1
     }
 }

@@ -8,6 +8,10 @@ namespace sic.tasks
 const BESIDE_FROM: u64 = 16
 const BESIDE_MOST: u64 = 48
 
+/// How much room there has to be besides, for what batches write until such a join is over. The disk is only asked while none is out,
+/// for on ext4 a no takes all the room there is for a moment. With less room the worker joins by itself, between batches.
+const MEANWHILE: u64 = 64 << 20
+
 /// A join that's out, and what became of it.
 linear struct Aside {
     /// Whether there's a thread for it. Without one the worker joins itself.
@@ -23,6 +27,8 @@ linear struct Aside {
     failed: Option<sic.index.Error> = .None
     /// The last one was of no use, so the worker makes the next itself. Else none may ever be.
     refused: bool = false
+    /// Until when there's too little room to do anything beside the batches.
+    tight: u64 = 0
 }
 
 /// What stops a join, and what rings once nobody works on it any more.
@@ -84,10 +90,14 @@ fn Engine.is_joining(e: Engine, dir: Option<u32> = .None) -> bool { Shared.with_
 /// Begins one for an index with many small segments. False if there's nobody for it or nothing that it can do.
 priv fn Engine.begin_join(e: Engine, store: sic.index.Store, dir: u32, room: (u64) -> bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
     let free: bool = Shared.with_mutex(e.aside) { mut a => a.hands && a.dir is .None && !a.refused }
-    if !free || e.crowded() || e.lacks_room(.Some(dir)) || e.options.memory < 2 * sic.index.BESIDE { return false }
+    if !free || e.is_tight() || e.crowded() || e.lacks_room(.Some(dir)) || e.options.memory < 2 * sic.index.BESIDE { return false }
     // It stays open until the join is over.
     let .Some(opening) = Shared.with_mutex(e.shelf) { mut s => s.keep_open(dir) } else { return false }
-    let found = store.beside(sic.index.BESIDE, e.options.broke_down) { bytes => e.asks(dir, bytes, room, false) } catch { x => {
+    let found = store.beside(sic.index.BESIDE, e.options.broke_down) { bytes =>
+        let yes = e.asks(bytes + MEANWHILE, room)
+        if !yes { e.note_tight() }
+        yes
+    } catch { x => {
         Shared.with_mutex(e.shelf) { mut s => s.joined = .None }
         fail from_index(x)
     } }
@@ -125,6 +135,8 @@ fn Engine.end_join(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks
     }
     sic.index.Copying.close(move c, same)
     Shared.with_mutex(e.aside) { mut a => a.refused = !used }
+    // The worker asks for room before it joins them itself.
+    if failed is .Some(x) && from_index(x).code == FULL { return e.note_tight() }
     if failed is .Some(x) {
         e.found(dir, from_index(x))
         std.Log.error("Merging segments: ${e.not_joined(dir, x).message}")
@@ -174,6 +186,33 @@ fn Engine.give_up_join(e: Engine, dir: Option<u32> = .None) needs { std.sys.Fs }
     if e.take_joined() is .Some((c, _, same, _)) { sic.index.Copying.close(move c, same) }
 }
 
+/// Notes that there's too little room to join beside the batches, which isn't tried again for a while.
+priv fn Engine.note_tight(e: Engine) needs { std.sys.Clock } {
+    let until: u64 = std.sys.Clock.now() + AGAIN
+    Shared.with_mutex(e.aside) { mut a => a.tight = until }
+}
+
+priv fn Engine.is_tight(e: Engine) -> bool needs { std.sys.Clock } {
+    let t: u64 = std.sys.Clock.now()
+    Shared.with_mutex(e.aside) { mut a => t < a.tight }
+}
+
+/// Gives up the join that's out, of whichever index, for a batch that there was no room for.
+fn Engine.make_way(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
+    if !e.is_joining() { return }
+    e.give_up_join()
+    e.note_tight()
+}
+
+/// Lets the join that's out end, of whichever index, before the worker asks for room and joins something itself.
+fn Engine.finish_join(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    if !e.is_joining() { return }
+    // If nobody has begun it yet, it's done here.
+    e.join_next()
+    e.await_join()
+    e.end_join()
+}
+
 /// Joins small segments after a batch that mostly changed what was there. False if the worker has to do it itself. Loads leave it to the
 /// worker, which gets more memory the larger they are and copies less for it. Here a long join would make the next one longer.
 fn Engine.thin_aside(e: Engine, store: sic.index.Store, dir: u32, snap: sic.index.Snapshot, room: (u64) -> bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
@@ -182,8 +221,7 @@ fn Engine.thin_aside(e: Engine, store: sic.index.Store, dir: u32, snap: sic.inde
     if e.is_joining() {
         // Too many come for it. The batch after this one waits.
         if e.is_joining(.Some(dir)) && snap.needs_trim(sic.index.BESIDE, BESIDE_MOST) {
-            e.await_join()
-            e.end_join()
+            e.finish_join()
         }
         return e.is_joining(.Some(dir)) || !snap.needs_trim(sic.index.BESIDE, BESIDE_MOST)
     }
