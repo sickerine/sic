@@ -63,10 +63,9 @@ def bits(flags):
 
 
 class Parts:
-    """A string, and where each part of it starts. With a name it's a constant of its own."""
+    """A string, and where each part of it starts."""
 
-    def __init__(self, name=None):
-        self.name = name
+    def __init__(self):
         self.data = bytearray()
         self.places = {}
 
@@ -137,13 +136,13 @@ def show(v):
 def value(kind, p, inside=()):
     """A value of the type `kind`, with the parts of `p` as its fields and what is `inside` it."""
     fields = ", ".join(f"{k}: {show(v)}" for k, v in p.places.items()).encode()
-    data = p.name.encode() if p.name else b'"' + literal(p.data) + b'"'
+    data = b'"' + literal(p.data) + b'"'
     return kind.encode() + b" {\n" + fields + b"\n" + b"".join(k.encode() + b": " + v + b"\n" for k, v in inside) + b"data: " + data + b"\n}"
 
 
 def write(name, what, kind, value):
     text = f"namespace sic.dictionaries\n\n// Written by conformance/text/dictionaries.py.\n\n/// {what}\n".encode()
-    text += f"{'pub ' if kind != 'str' else ''}const {name.upper()}: {kind} = ".encode() + value + b"\n"
+    text += f"pub const {name.upper()}: {kind} = ".encode() + value + b"\n"
     (OUT / f"{name}.blood").write_bytes(text)
     print(f"{name}: {len(text)} bytes")
 
@@ -188,26 +187,33 @@ def chinese(folder):
 
 
 def files(folder, name):
-    """The files in an archive, by their names without folders."""
+    """The files in an archive, by their names without folders, as text but for the table of costs."""
+    def text(name, data):
+        return data if name.endswith("matrix.def") else data.decode()
+
     data = io.BytesIO(original(folder, name))
     if name.endswith(".zip"):
         with zipfile.ZipFile(data) as z:
-            return {x.rsplit("/", 1)[-1]: z.read(x).decode() for x in z.namelist() if x.endswith((".csv", ".def"))}
+            return {x.rsplit("/", 1)[-1]: text(x, z.read(x)) for x in z.namelist() if x.endswith((".csv", ".def"))}
     with tarfile.open(fileobj=data) as t:
         inside = [m for m in t.getmembers() if m.name.endswith((".csv", ".def")) and m.name.count("/") == 1]
-        return {m.name.rsplit("/", 1)[-1]: t.extractfile(m).read().decode() for m in inside}
+        return {m.name.rsplit("/", 1)[-1]: text(m.name, t.extractfile(m).read()) for m in inside}
 
 
-def costs(text):
+def costs(data):
     """matrix.def as a table with a row for each left id of a word and a column for each right id of the
     one before. The same rows and columns become one: returns the table and the class of each id."""
     import numpy as np
 
-    head, rest = text.split("\n", 1)
-    before, after = map(int, head.split())
-    x = np.array(rest.split(), np.int32).reshape(-1, 3)
+    at = data.index(b"\n") + 1
+    before, after = map(int, data[:at].split())
     table = np.zeros((after, before), np.int32)
-    table[x[:, 1], x[:, 0]] = x[:, 2]
+    # It's half a gigabyte for Japanese.
+    while at < len(data):
+        end = data.rfind(b"\n", at, at + (1 << 26)) + 1 or len(data)
+        x = np.fromstring(data[at:end], np.int32, sep=" ").reshape(-1, 3)
+        table[x[:, 1], x[:, 0]] = x[:, 2]
+        at = end
     classes = []
     for _ in range(2):
         _, at, of = np.unique(table, axis=0, return_index=True, return_inverse=True)
@@ -228,42 +234,86 @@ def check_costs(language, table):
         sys.exit(f"{language}: costs go from {low} to {high}, and text/lattice.blood can only keep those from -32768 to 32767")
 
 
-def add_costs(p, rests, table):
-    """Adds the table as a sum: one of 127 rows for each row, one of 127 columns for each column, and
-    what is left over where that isn't it."""
+def add_costs(p, table, many):
+    """Adds the table as a sum rounded towards zero, as MeCab rounded its own: one of `many` rows for each row and
+    one of as many columns for each column, in sixteenths, and what is left over where that isn't it. Returns the
+    numbers of the shared rows and columns, 18 bits each."""
     import numpy as np
-    from fit import fit
+    from fit import PARTS, fit, rounded
 
-    many = min(127, len(table) // 15)
     rows, columns, row_of, column_of = fit(table, many)
-    rows, columns = np.clip(rows, -8192, 8191), np.clip(columns, -8192, 8191)
-    rest = (table - rows[row_of] - columns[column_of].T).ravel()
-    left = rest[rest != 0]
-    values, counts = np.unique(left, return_counts=True)
+    # What all of a group's numbers have in common can be on either side: here it's where both fit into 18 bits.
+    for k in range(many):
+        middle = (rows[k].max() + rows[k].min()) // 2
+        rows[k] -= middle
+        columns[row_of == k] += middle
+    half = 1 << 17
+    rows, columns = np.clip(rows, -half, half - 1), np.clip(columns, -half, half - 1)
+    rest = table - rounded(rows[row_of] + columns[:, column_of])
+    values, counts = np.unique(rest[rest != 0], return_counts=True)
     number = np.empty(len(values), np.int64)
     number[np.argsort(-counts, kind="stable")] = np.arange(len(values))
-    of = number[np.searchsorted(values, left)]
-    rare = of >= 128
-    p.add("rows", numbers((rows + 8192).ravel().tolist(), 2))
-    p.add("columns", numbers((columns.T + 8192).ravel().tolist(), 2))
+    # What is left over in 128 columns of a row is next to each other: how many there are, where each is, and
+    # what each is, in one byte for most and two for the rare ones, which come last.
+    cells, spans, rare, width = bytearray(), [], 0, 128
+    for row in rest:
+        spans += numbers([len(cells)], 4)
+        first = len(cells)
+        for start in range(0, len(row), width):
+            spans += numbers([len(cells) - first], 2)
+            at = start + np.flatnonzero(row[start:start + width])
+            what = number[np.searchsorted(values, row[at])]
+            order = np.argsort(what >= 128, kind="stable")
+            at, what = at[order], what[order]
+            if len(at):
+                common = what[what < 128].tolist()
+                cells += numbers([len(at)] + (at % width).tolist() + common, 1) + numbers((what[len(common):] - 128).tolist(), 2)
+                rare += len(at) - len(common)
+        spans += numbers([len(cells) - first], 2)
     p.add("row_of", numbers(row_of.tolist(), 1))
     p.add("column_of", numbers(column_of.tolist(), 1))
-    p.add("others", bits((rest != 0).tolist()))
-    p.add("rare", bits(rare.tolist()))
-    rests.add("common_rest", numbers(of[~rare].tolist(), 1))
-    rests.add("rare_rest", numbers(of[rare].tolist(), 2))
-    rests.add("rests", numbers((values[np.argsort(number)] + (1 << 20)).tolist(), 3))
+    p.add("spans", bytes(spans))
+    # 32 of these are looked at at once.
+    p.add("cells", bytes(cells) + bytes(32))
+    p.add("rests", numbers((values[np.argsort(number)] + (1 << 20)).tolist(), 3))
     p.add("row_least", numbers((table.min(axis=1) + (1 << 20)).tolist(), 3))
     p.places["column_count"] = table.shape[1]
+    p.places["row_spans"] = len(spans) // len(table)
     p.places["many"] = many
-    print(f"  costs {table.shape}, {rare.size / rest.size:.1%} left over, {rare.mean():.1%} of them rare")
+    p.places["columns"] = many * table.shape[1]
+    print(f"  costs {table.shape}, {(rest != 0).mean():.2%} left over, {rare / (rest != 0).sum():.1%} of them rare")
+    return (np.concatenate([rows.ravel(), columns.ravel()]) + half).tolist()
 
 
-def words_with_costs(folder, archive, language, foreign):
+def write_numbers(name, what, values, width):
+    """Writes numbers of `width` bits, one right after the other, as an array of 64 bits each."""
+    all = sum_bits(values, width)
+    lines = [", ".join(map(str, all[i:i + 8])) for i in range(0, len(all), 8)]
+    text = f"namespace sic.dictionaries\n\n// Written by conformance/text/dictionaries.py.\n\n/// {what}\n"
+    text += f"const {name.upper()}: [u64; {len(all)}] = [\n" + ",\n".join(lines) + "\n]\n"
+    (OUT / f"{name}.blood").write_text(text, newline="\n")
+    print(f"{name}: {len(text)} bytes for {len(all) * 8}")
+
+
+def sum_bits(values, width):
+    out, have, n = [], 0, 0
+    for v in values:
+        assert 0 <= v < 1 << width
+        have |= v << n
+        n += width
+        if n >= 64:
+            out.append(have & (1 << 64) - 1)
+            have >>= 64
+            n -= 64
+    # One more, so that two can always be read.
+    return out + [have, 0]
+
+
+def words_with_costs(folder, archive, language, foreign, many):
     """Words as MeCab's dictionaries have them. `foreign` is what the names of letters start with that
     charabia never puts next to those of the language."""
     of = files(folder, archive)
-    table, left_class, right_class = costs(of["matrix.def"])
+    table, left_class, right_class = costs(of.pop("matrix.def"))
     check_costs(language, table)
     rows = []
     for name in sorted(of):
@@ -308,20 +358,35 @@ def words_with_costs(folder, archive, language, foreign):
 
     # A source file has to stay below 8 MB.
     apart = language == "japanese"
-    tree, p, sums, rests = Parts(), Parts(), Parts(), Parts(f"{language.upper()}_RESTS" if apart else None)
+    tree, p, sums = Parts(), Parts(), Parts()
     order = add_words(tree, sorted(words))
-    out = bytearray()
-    starts = []
-    for i, word in enumerate(order):
+    # Many words have the same entries. They are kept once, those of most words first.
+    lists = [tuple(((left, right), cost) for (left, right), cost in list(words[word].items())[::-1]) for word in order]
+    number = {x: i for i, (x, _) in enumerate(collections.Counter(lists).most_common())}
+    out, starts = bytearray(), []
+    for i, entries in enumerate(number):
         if i % 16 == 0:
             starts.append(len(out) // 4)
-        entries = list(words[word].items())[::-1]
         for j, ((left, right), cost) in enumerate(entries):
             out += entry(left, right, cost, j == len(entries) - 1)
     p.add("entries", bytes(out))
     p.add("starts", numbers(starts, 4))
+    # Each word's number among them: six bits in a byte, lowest first, and 64 more in the last one.
+    out, starts = bytearray(), []
+    for i, entries in enumerate(lists):
+        if i % 16 == 0:
+            starts.append(len(out))
+        x = number[entries]
+        while x >= 64:
+            out.append(x & 63)
+            x >>= 6
+        out.append(x | 64)
+    # As many as 16 words take can be looked at at once.
+    p.add("lists_of", bytes(out) + bytes(64))
+    p.add("lists_at", numbers(starts, 3))
     p.add("kinds", numbers([x for left, right, step in kinds for x in (left, right, step + 1)], 2))
-    add_costs(sums, rests, table)
+    sums.places["language"] = f".{language.capitalize()}"
+    shared = add_costs(sums, table, many)
     # Characters have categories, one or more, and unknown words are made of characters of the same one.
     names, ranges = [], []
     for line in of["char.def"].split("\n"):
@@ -331,21 +396,21 @@ def words_with_costs(folder, archive, language, foreign):
             ranges.append((int(a, 16), int(b or a, 16), x[1:]))
         elif x:
             names.append((x[0], x[1] == "1", x[2] == "1"))
-    number = {n: i for i, (n, _, _) in enumerate(names)}
-    lists = [["DEFAULT"]]
+    category = {n: i for i, (n, _, _) in enumerate(names)}
+    category_lists = [["DEFAULT"]]
     of_character = [0] * 0x10000
     for c in range(0x10000):
         have = list(dict.fromkeys(n for a, b, ns in ranges if a <= c <= b for n in ns))
         if have:
-            if have not in lists:
-                lists.append(have)
-            of_character[c] = lists.index(have)
+            if have not in category_lists:
+                category_lists.append(have)
+            of_character[c] = category_lists.index(have)
     pages = [tuple(of_character[i:i + 64]) for i in range(0, 0x10000, 64)]
     distinct = list(dict.fromkeys(pages))
     p.add("list_pages", numbers([distinct.index(x) for x in pages], 1))
     p.add("list_of", numbers([x for page in distinct for x in page], 1))
-    assert max(map(len, lists)) <= 3
-    p.add("lists", numbers([x for l in lists for x in [len(l)] + [number[n] for n in l] + [0] * (3 - len(l))], 1))
+    assert max(map(len, category_lists)) <= 3
+    p.add("lists", numbers([x for l in category_lists for x in [len(l)] + [category[n] for n in l] + [0] * (3 - len(l))], 1))
     made, categories = bytearray(), []
     for name, always, group in names:
         categories += [always | group << 1, len(made) // 4]
@@ -353,27 +418,25 @@ def words_with_costs(folder, archive, language, foreign):
             made += entry(*e, j == len(unknown[name]) - 1)
     p.add("unknown", bytes(made))
     p.add("categories", numbers(categories, 1))
-    print(f"  {len(rows)} rows, {len(out) // 4} entries, {len(kinds)} kinds")
-    for x in (tree, p, sums, rests):
+    print(f"  {len(rows)} rows, {sum(map(len, number))} entries in {len(number)} lists, {len(kinds)} kinds")
+    for x in (tree, p, sums):
         print(f"  {len(x.data)} bytes: {', '.join(x.places)}")
     what = f"the {language.capitalize()} dictionary"
+    write_numbers(f"{language}_shared", f"The rows and columns that the costs of {what} share.", shared, 18)
     if apart:
-        write(f"{language}_rests", f"What is left of the costs of {what}.", "str", b'"' + literal(rests.data) + b'"')
-    inside = [("rests", value("Rests", rests))]
-    if apart:
-        write(f"{language}_costs", f"The costs of {what}.", "Costs", value("Costs", sums, inside))
-    inside = [("words", value("Tree", tree)), ("costs", f"{language.upper()}_COSTS".encode() if apart else value("Costs", sums, inside))]
+        write(f"{language}_costs", f"The costs of {what}.", "Costs", value("Costs", sums))
+    inside = [("words", value("Tree", tree)), ("costs", f"{language.upper()}_COSTS".encode() if apart else value("Costs", sums))]
     write(language, f"The words of {what}.", "Costed", value("Costed", p, inside))
 
 
 def japanese(folder):
     foreign = ("LATIN ", "GREEK ", "CYRILLIC ", "HANGUL ", "FULLWIDTH ", "HALFWIDTH ")
-    words_with_costs(folder, "unidic-mecab-2.1.2_src.zip", "japanese", foreign)
+    words_with_costs(folder, "unidic-mecab-2.1.2_src.zip", "japanese", foreign, 127)
 
 
 def korean(folder):
     foreign = ("LATIN ", "GREEK ", "CYRILLIC ", "HIRAGANA ", "KATAKANA ", "CJK UNIFIED ", "CJK COMPATIBILITY ")
-    words_with_costs(folder, "mecab-ko-dic-2.1.1-20180720.tar.gz", "korean", foreign)
+    words_with_costs(folder, "mecab-ko-dic-2.1.1-20180720.tar.gz", "korean", foreign, 72)
 
 
 def main():
