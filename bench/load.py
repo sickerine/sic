@@ -281,7 +281,7 @@ def client(number, port, requests, count, ramp, seconds, ready, go, results):
     first, last = began + ramp, began + ramp + seconds
     while machine.now() < began:
         time.sleep(0.001)
-    times, refused, broken, short, waiting, used = [], 0, 0, 0, [], None
+    times, refused, broken, waiting, used = [], 0, 0, [], None
 
     def ask(s):
         nonlocal at
@@ -312,7 +312,6 @@ def client(number, port, requests, count, ramp, seconds, ready, go, results):
             if status == 200:
                 if now >= first:
                     times.append(now - sent)
-                    short += b'"degraded":true' in data
                 ask(s)
             else:
                 refused += now >= first
@@ -323,14 +322,38 @@ def client(number, port, requests, count, ramp, seconds, ready, go, results):
         if used is None and now >= first:
             used = time.process_time(), now
     busy = (time.process_time() - used[0]) / (machine.now() - used[1]) if used else 0
-    results.put({"times": times, "refused": refused, "broken": broken, "cut short": short, "busy": busy})
+    results.put({"times": times, "refused": refused, "broken": broken, "busy": busy})
+
+
+def cuts(engine):
+    """How many searches ran out of time since the start, or None if the server doesn't tell. No answer says that it was cut. Meilisearch
+    has the same metric, but only for chats."""
+    if not isinstance(engine, ENGINES["meilisearch"]):
+        return None
+    engine.http.ask("PATCH", "/experimental-features", {"metrics": True})
+    text = engine.http.ask("GET", "/metrics")
+    engine.http.ask("PATCH", "/experimental-features", {"metrics": False})
+    n = re.search(rb"^meilisearch_degraded_search_requests (\d+)", text, re.M)
+    return int(n[1]) if n else None
+
+
+def cut_one(engine):
+    """Has a search cut: the metric is only there from the first one on."""
+    if isinstance(engine, ENGINES["meilisearch"]):
+        path = "/indexes/docs/settings/search-cutoff-ms"
+        usual = engine.http.ask("GET", path)
+        engine.wait(engine.http.ask("PUT", path, "0"))
+        engine.http.ask(*request(engine, "typos", asked(40)[0]))
+        engine.wait(engine.http.ask("PUT", path, usual))
 
 
 def crowd(engine, requests, count, ramp, seconds):
-    """`count` clients at once, spread over a process for each processor they have."""
+    """`count` clients at once, spread over a process for each processor they have. "cut short" is among all searches, those before and
+    after the time measured too."""
     ready, go, results = (multiprocessing.Queue() for _ in range(3))
     n = min(count, len(ASKERS))
     clients = [multiprocessing.Process(target=client, args=(i, engine.port, requests, (count + n - 1 - i) // n, ramp, seconds, ready, go, results)) for i in range(n)]
+    before = cuts(engine)
     [c.start() for c in clients]
     [ready.get(timeout=60) for _ in clients]
     began = machine.now() + 0.2
@@ -341,10 +364,11 @@ def crowd(engine, requests, count, ramp, seconds):
     cores = (engine.group.cpu() - cpu) / (machine.now() - then)
     said = [results.get(timeout=60) for _ in clients]
     [c.join() for c in clients]
+    short = "not known" if before is None else cuts(engine) - before
     times = sorted(t * 1000 for r in said for t in r["times"])
     at = lambda share: round(times[min(len(times) - 1, int(len(times) * share))], 3) if times else None
-    return {"a second": round(len(times) / seconds, 1), "typical": at(.5), "slow": at(.95), "longest": at(1), **{k: sum(r[k] for r in said) for k in ("refused", "broken", "cut short")},
-            "cores": round(cores, 2), "memory": engine.group.peak, "clients busy": round(max(r["busy"] for r in said), 2)}
+    return {"a second": round(len(times) / seconds, 1), "typical": at(.5), "slow": at(.95), "longest": at(1), **{k: sum(r[k] for r in said) for k in ("refused", "broken")},
+            "cut short": short, "cores": round(cores, 2), "memory": engine.group.peak, "clients busy": round(max(r["busy"] for r in said), 2)}
 
 
 def many(a):
@@ -352,6 +376,7 @@ def many(a):
     try:
         for e in all.values():
             e.start()
+            cut_one(e)
         for way, levels in LEVELS.items():
             for e in all.values():
                 arrange(e, way)
@@ -431,6 +456,8 @@ def middle(rows):
     """The median of each number over rows of the same shape."""
     if isinstance(rows[0], dict):
         return {k: middle([r[k] for r in rows]) for k in rows[0]}
+    if "not known" in rows:
+        return "not known"
     return round(statistics.median(rows), 3)
 
 

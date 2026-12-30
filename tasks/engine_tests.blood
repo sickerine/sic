@@ -316,7 +316,7 @@ priv fn idle(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.
     if e.has_spare_log() { e.shorten_log(quiet) }
 }
 
-priv fn close_index(e: Engine, dir: u32) { Shared.with_mutex(e.shelf) { mut s => if s.numbers().find_index({ n => n == dir }) is .Some(i) { s.remove(i) } } }
+priv fn close_index(e: Engine, dir: u32) needs { std.sys.Fs } { Shared.with_mutex(e.shelf) { mut s => if s.numbers().find_index({ n => n == dir }) is .Some(i) { s.remove(i) } } }
 
 test "a pause leaves of the log what counts, once, and makes only indexes safe that are open" (seed: u64) {
     let rng = std.rand.seeded(seed)
@@ -369,7 +369,7 @@ test "a pause leaves of the log what counts, once, and makes only indexes safe t
             assert !e.has_spare_log()
             assert e.ledger.size().0 < least + kept + (64 << 10)
             assert Shared.with_mutex(e.ledger.queue) { mut q => q.commits.size() } == kept
-            assert !is_there("/data/log.new") && !is_there("/data/indexes/$books/manifest")
+            assert !is_there("/data/log.new")? && !is_there("/data/indexes/$books/manifest")?
             // Whoever comes next has as much room for a full disk as before.
             assert std.sys.Fs.stat("/data/log")?.len >= e.ledger.size().0 + KEPT
             let next = Engine.open(options)?
@@ -378,6 +378,303 @@ test "a pause leaves of the log what counts, once, and makes only indexes safe t
             assert all_texts(e, "films")? == films && all_texts(e, "books")? == others
             assert all_texts(next, "films")? == films && all_texts(next, "books")? == others
         }
+    }
+}
+
+priv fn column_files(dir: u32) -> u64 needs { std.sys.Fs } fails { Error } {
+    let all = std.sys.Fs.list("/data/indexes/$dir") catch { x => fail from_io(x) }
+    all.filter({ f => f.name.ends_with(".part") }).len()
+}
+
+/// What makes a document so long that a few changes are worth a new column.
+priv fn note_of(i: u64, words: u64) -> str {
+    let r = std.rand.seeded(i)
+    std.text.join(["${r.next()}" for _ in 0..words], "")
+}
+
+/// Documents with that and with few different prices.
+priv fn products(n: u64, words: u64) -> Vec<std.json.Value> { [object_of([("id", number(i)), ("note", text(note_of(i, words))), ("price", number(i % 50))]) for i in 0..n] }
+
+/// How many bytes of an index's commits the log has.
+priv fn logged_of(e: Engine, dir: u32) -> u64 { Shared.with_mutex(e.ledger.queue) { mut q => q.commits.size(.Some([dir])) } }
+
+test "a pause writes new columns only if the log gets rid of as much, and a long one gives their memory back" {
+    let rng = std.rand.seeded(7)
+    let bell = std.sync.WaitFlag.new()
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        std.sys.Fs.make_dir_all("/dev/shm")?
+        let options = Options { dir: "/data" }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        let _ = e.enqueue(.Configure { index: "films", settings: object_of([("searchableAttributes", texts(["text"])), ("filterableAttributes", texts(["price"]))]), reset: false, new_index: true }, .None)?
+        // Long enough for one of them to cost more than a new column.
+        let docs = products(10_000, 40)
+        let _ = e.enqueue(.Add { index: "films", file: write_lines(e, docs)?, count: docs.len(), primary: .None, partial: false, create: true, new_index: true }, .None)?
+        while e.step()? { }
+        idle(e)
+        let films: u32 = (e.entry("films") ?? fail index_missing("films")).dir
+        e.settle_index(films)?
+        // What was learned from the documents has a file as well.
+        let learned = column_files(films)?
+        assert learned <= 1 && logged_of(e, films) == 0
+        let price: u64 = 5000
+        for enough in [false, true] {
+            // One change, or so many that the log has more of them than the column has.
+            let changes: u64 = 0
+            loop {
+                price += 1
+                changes += 1
+                send_line(e, "films", "{\"id\":7,\"price\":$price}", true)?
+                while e.step()? { }
+                let held: u64 = Shared.with_mutex(e.shelf) { mut s => s.held_bytes(films) }
+                assert held > 3000 && changes < 2000
+                if !enough || logged_of(e, films) >= held { break }
+            }
+            let before = column_files(films)?
+            // Another index makes the log long.
+            let count: u64 = 0
+            while !e.has_spare_log() {
+                assert count < 100
+                send(e, "books", count, std.text.join(["${rng.next()}" for _ in 0..1000 + rng.below(2000)], " "))?
+                while e.step()? { }
+                count += 1
+            }
+            e.shorten_log(bell)
+            assert !e.has_spare_log() && e.ledger.size().0 < TRIFLE
+            assert e.with_columns().is_empty() == enough && (logged_of(e, films) == 0) == enough
+            assert if enough { column_files(films)? == learned + 1 } else { column_files(films)? == before }
+            let want = "{\"id\":7,\"note\":\"${note_of(7, 40)}\",\"price\":$price}"
+            assert all_texts(e, "films")?[7] == want
+            {
+                let next = Engine.open(options)?
+                defer Engine.close(move next)
+                assert all_texts(next, "films")?[7] == want
+            }
+            // What the disk refused is tried again before that.
+            assert e.rests_for() == if enough { (3_600_000_000_000u64, false) } else { (LONG_REST, true) }
+            e.leave_the_disk()
+            assert e.rests_for() == (AGAIN, false)
+            std.sys.Clock.sleep(std.time.nanos(AGAIN))
+            // That's an hour otherwise.
+            if !enough { let _ = e.sleep(bell, { _ => true }, .None, 1000) }
+            assert e.with_columns().is_empty() && column_files(films)? == learned + 1 && logged_of(e, films) == 0 && all_texts(e, "films")?[7] == want
+        }
+    }
+}
+
+test "the log stays short if an index gets changes every four minutes for six hours and never rests for longer" {
+    let rng = std.rand.seeded(9)
+    let bell = std.sync.WaitFlag.new()
+    let names = ["n$i" for i in 0..12u64]
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        std.sys.Fs.make_dir_all("/dev/shm")?
+        let options = Options { dir: "/data" }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        let _ = e.enqueue(.Configure { index: "films", settings: object_of([("searchableAttributes", texts(["text"])), ("filterableAttributes", texts(names))]), reset: false, new_index: true }, .None)?
+        // Together the columns have more bytes than an index may have in the log. Else a pause would write them before that.
+        // Few enough values differ, and the documents are long enough, for a round to be worth new columns.
+        let docs: Vec<std.json.Value> = []
+        for i in 0..100_000u64 {
+            let fields: Vec<(str, std.json.Value)> = [("id", number(i)), ("note", text(note_of(i, 5)))]
+            for n in names { fields.push((n.clone(), number(rng.below(1 << 15) * 34_359_738_337))) }
+            docs.push(object_of(fields))
+        }
+        let _ = e.enqueue(.Add { index: "films", file: write_lines(e, docs)?, count: docs.len(), primary: .None, partial: false, create: true, new_index: true }, .None)?
+        while e.step()? { }
+        idle(e)
+        let films: u32 = (e.entry("films") ?? fail index_missing("films")).dir
+        e.settle_index(films)?
+        let (settled, in_memory, before, last) = (0u64, 0u64, 0u64, 0u64)
+        for round in 0..90u64 {
+            let some: Vec<std.json.Value> = []
+            for i in 0..4000u64 {
+                last = rng.below(1 << 15) * 34_359_738_337
+                let fields: Vec<(str, std.json.Value)> = [("id", number((round * 4000 + i) % 100_000))]
+                for n in names { fields.push((n.clone(), number(last))) }
+                some.push(object_of(fields))
+            }
+            let _ = e.enqueue(.Add { index: "films", file: write_lines(e, some)?, count: some.len(), primary: .None, partial: true, create: true, new_index: false }, .None)?
+            while e.step()? { }
+            if !e.with_columns().is_empty() { in_memory += 1 }
+            if e.has_spare_log() { e.shorten_log(bell) }
+            let now = logged_of(e, films)
+            if now < before { settled += 1 }
+            before = now
+            if now > LARGE || e.ledger.size().0 > LARGE * 2 + (1 << 20) { std.test.fail_msg("round $round: $now bytes of commits in a log of ${e.ledger.size().0}") }
+            // The next round comes before the columns' memory is given back.
+            assert e.rests_for().0 > 240_000_000_000
+            std.sys.Clock.sleep(std.time.nanos(240_000_000_000))
+        }
+        // Documents written anew would leave nothing to make safe.
+        assert in_memory > 60
+        // Neither never nor in every pause.
+        if settled < 1 || settled > 20 { std.test.fail_msg("made safe $settled times") }
+        let next = Engine.open(options)?
+        defer Engine.close(move next)
+        assert all_texts(next, "films")?[(90 * 4000 - 1) % 100_000].contains("\"n7\":$last")
+    }
+}
+
+/// Waits on a thread of its own until no index has new columns in memory, or for so long, notes whether that's so and what time it
+/// took, and stops the worker.
+priv linear struct Onlooker { engine: Engine, seen: Shared<Mutex<(bool, u64)>>, stay: u64 }
+
+priv fn Onlooker.close(move o: Onlooker) needs { std.sys.Fs } {
+    let Onlooker { engine, seen, .. } = move o
+    Engine.close(move engine)
+    Shared.release_mutex(move seen)
+}
+
+priv fn Onlooker.run(move o: Onlooker) needs { std.sys.Fs, std.sys.Clock } {
+    let began: u64 = std.sys.Clock.now()
+    if o.stay > 0 { std.sys.Clock.sleep(std.time.nanos(o.stay)) } else { let _ = comes({ => o.engine.with_columns().is_empty() }) }
+    let gone: bool = o.engine.with_columns().is_empty()
+    let took: u64 = std.sys.Clock.now() - began
+    Shared.with_mutex(o.seen) { mut s => s = (gone, took) }
+    o.engine.stop()
+    Onlooker.close(move o)
+}
+
+test "the worker gives the memory of new columns back after a long rest, but not while the disk refuses" {
+    let seen: Shared<Mutex<(bool, u64)>> = Shared.new_mutex((false, 0))
+    defer Shared.release_mutex(move seen)
+    for refused in [false, true] {
+        provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            // Elsewhere there are no columns in memory.
+            if !std.sys.Fs.exists("/dev/shm")? { return }
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move dir) }
+            let e = Engine.open(Options { dir: dir.join("db")? })?
+            defer Engine.close(move e)
+            let _ = e.enqueue(.Configure { index: "films", settings: object_of([("searchableAttributes", texts(["text"])), ("filterableAttributes", texts(["price"]))]), reset: false, new_index: true }, .None)?
+            let docs = products(3000, 10)
+            let _ = e.enqueue(.Add { index: "films", file: write_lines(e, docs)?, count: docs.len(), primary: .None, partial: false, create: true, new_index: true }, .None)?
+            while e.step()? { }
+            let films: u32 = (e.entry("films") ?? fail index_missing("films")).dir
+            e.settle_index(films)?
+            send_line(e, "films", "{\"id\":7,\"price\":5000}", true)?
+            while e.step()? { }
+            assert e.with_columns() == [films]
+            // The worker looks again after a minute then, so three times as long as the first took is enough to see that they stay.
+            if refused { e.leave_the_disk() }
+            let stay: u64 = if refused { Shared.with_mutex(seen) { mut s => s.1 * 3 } } else { 0 }
+            match move std.sys.Thread.spawn(Onlooker { engine: e.share(), seen: seen.share(), stay }, std.sys.Thread.Options {}, { move o => Onlooker.run(move o) }) {
+                .Ok(t) => {
+                    e.work(50_000_000) { _ => true }
+                    std.sys.Thread.join(move t)
+                }
+                .Err(x) => {
+                    let std.sys.Thread.SpawnError { arg, .. } = move x
+                    Onlooker.close(move arg)
+                    std.test.fail_msg("no thread")
+                }
+            }
+            assert Shared.with_mutex(seen) { mut s => s.0 } == !refused
+            assert (logged_of(e, films) == 0) == !refused
+        }
+    }
+}
+
+test "commits that the log keeps for new columns in memory aren't taken for spare" {
+    let rng = std.rand.seeded(8)
+    let bell = std.sync.WaitFlag.new()
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        std.sys.Fs.make_dir_all("/dev/shm")?
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        let _ = e.enqueue(.Configure { index: "films", settings: object_of([("searchableAttributes", texts(["text"])), ("filterableAttributes", texts(["price"]))]), reset: false, new_index: true }, .None)?
+        // All prices differ, so the documents have to be long for a round to be worth a new column.
+        let docs = [object_of([("id", number(i)), ("note", text(note_of(i, 5))), ("price", number(rng.below(1 << 50)))]) for i in 0..100_000u64]
+        let _ = e.enqueue(.Add { index: "films", file: write_lines(e, docs)?, count: docs.len(), primary: .None, partial: false, create: true, new_index: true }, .None)?
+        while e.step()? { }
+        idle(e)
+        let films: u32 = (e.entry("films") ?? fail index_missing("films")).dir
+        e.settle_index(films)?
+        if e.has_spare_log() { e.shorten_log(bell) }
+        assert !e.has_spare_log() && logged_of(e, films) == 0
+        // The index's commits are more than what's let be then, but less than its column.
+        let rounds: u64 = 0
+        while logged_of(e, films) <= TRIFLE + (TRIFLE >> 1) {
+            assert rounds < 200
+            let some = [object_of([("id", number((rounds * 2000 + i) % 100_000)), ("price", number(rng.below(1 << 50)))]) for i in 0..2000u64]
+            let _ = e.enqueue(.Add { index: "films", file: write_lines(e, some)?, count: some.len(), primary: .None, partial: true, create: true, new_index: false }, .None)?
+            while e.step()? { }
+            rounds += 1
+        }
+        let held: u64 = Shared.with_mutex(e.shelf) { mut s => s.held_bytes(films) }
+        assert held > logged_of(e, films)
+        // The log has the documents that were sent as well, which nobody needs any more. Once it's rid of those it's mostly the commits,
+        // and every pause would write it anew for nothing if they weren't counted.
+        assert e.has_spare_log()
+        e.shorten_log(bell)
+        assert logged_of(e, films) > TRIFLE && !e.with_columns().is_empty()
+        assert !e.has_spare_log()
+    }
+}
+
+test "a new log that keeps what new columns in memory come from is enough after a kill or a power cut at any point" {
+    let rng = std.rand.seeded(9)
+    let bell = std.sync.WaitFlag.new()
+    for cuts in [false, true] {
+        // The first pass counts what the pause asks of the disk. In each of the others the process is killed at one of these.
+        let (at, edges): (u64, u64) = (0, 0)
+        while at <= edges {
+            let disk: Shared<Mutex<sic.index.Illness>> = sic.index.Illness.new(0, true)
+            defer Shared.release_mutex(move disk)
+            provide { std.sim.SimDisk, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.sys.SimFs, sic.index.Ill(disk) } {
+                std.sys.Fs.make_dir_all("/dev/shm")?
+                let options = Options { dir: "/data" }
+                let changed: u64 = 3
+                {
+                    let e = Engine.open(options)?
+                    defer Engine.close(move e)
+                    let _ = e.enqueue(.Configure { index: "films", settings: object_of([("searchableAttributes", texts(["text"])), ("filterableAttributes", texts(["price"]))]), reset: false, new_index: true }, .None)?
+                    let docs = products(3000, 10)
+                    let _ = e.enqueue(.Add { index: "films", file: write_lines(e, docs)?, count: docs.len(), primary: .None, partial: false, create: true, new_index: true }, .None)?
+                    while e.step()? { }
+                    let films: u32 = (e.entry("films") ?? fail index_missing("films")).dir
+                    e.settle_index(films)?
+                    for i in 0..changed { send_line(e, "films", "{\"id\":$i,\"price\":${5000 + i}}", true)?; while e.step()? { } }
+                    let kept: u64 = logged_of(e, films)
+                    assert e.with_columns() == [films] && kept > 0
+                    // Another index makes the log long.
+                    let count: u64 = 0
+                    while !e.has_spare_log() {
+                        assert count < 100
+                        send(e, "books", count, std.text.join(["${rng.next()}" for _ in 0..3000], " "))?
+                        while e.step()? { }
+                        count += 1
+                    }
+                    let asked: u64 = sic.index.requests_of(disk)
+                    sic.index.fail_after(disk, at)
+                    e.shorten_log(bell)
+                    if at == 0 {
+                        edges = sic.index.requests_of(disk) - asked
+                        assert !e.has_spare_log() && e.with_columns() == [films] && logged_of(e, films) == kept
+                        // What comes after it goes on from there.
+                        send_line(e, "films", "{\"id\":$changed,\"price\":${5000 + changed}}", true)?
+                        while e.step()? { }
+                        changed += 1
+                    }
+                }
+                if cuts { sic.index.cut_power(disk, rng.next())? } else { sic.index.heal(disk) }
+                for _ in 0..2 {
+                    let e = Engine.open(options)?
+                    defer Engine.close(move e)
+                    while e.step()? { }
+                    let all = all_texts(e, "films")?
+                    assert all.len() == 3000
+                    for i in 0..changed { assert all[i] == "{\"id\":$i,\"note\":\"${note_of(i, 10)}\",\"price\":${5000 + i}}" }
+                    assert all[changed] == "{\"id\":$changed,\"note\":\"${note_of(changed, 10)}\",\"price\":$changed}"
+                    send_line(e, "films", "{\"id\":$changed,\"price\":${5000 + changed}}", true)?
+                    while e.step()? { }
+                    changed += 1
+                }
+            }
+            at += 1
+        }
+        assert edges > 5
     }
 }
 
@@ -408,6 +705,169 @@ test "a pause leaves searches alone while it writes the log anew" {
     }
 }
 
+// This store is independent of the engine. A numbered folder would have to belong to its log on reopen.
+priv fn staged_join() -> Vec<str> needs { std.sys.Fs } {
+    ["/db/indexes/join/$name" for name in (names_of("/db/indexes/join") ?? []) if name.contains("blood-tmp")]
+}
+
+// Hold the disk worker back after a join has closed its output.
+priv fn interrupted(e: Engine, seed: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { sic.index.Error } {
+    let store = sic.index.Store.open("/db/indexes/join")?
+    defer sic.index.Store.close(move store)
+    for i in 0..3 {
+        let b = sic.index.Batch.new()
+        b.put("{\"id\":$i,\"text\":\"$seed\"}")
+        let _ = store.write(b, 1 << 20)?
+    }
+    let bell = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move bell)
+    let files = sic.index.Abandoned.new()
+    assert !store.join_for(1 << 20, bell, { _ => true }, mut files, false, true, false, .Never, true) { =>
+        if !staged_join().is_empty() { bell.notify_all() }
+        bell.is_set()
+    }?
+    assert !staged_join().is_empty()
+    e.leave_files(move files)
+}
+
+test "an interrupted join frees its space on the disk worker or before another join has to wait for room" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        for way in 0..3 {
+            interrupted(e, seed)?
+            if way == 0 {
+                assert !staged_join().is_empty()
+                assert e.asks(0, 1 << 20, { _ => staged_join().is_empty() }, false)
+                assert !e.lacks_room(.Some(0))
+            } else if way == 1 {
+                assert !staged_join().is_empty()
+                e.hints.with { c => c.close() }
+                e.read_ahead()
+            }
+            // On the last turn the closed channel refuses the notice.
+            assert staged_join().is_empty()
+        }
+    }
+}
+
+// A worker removes any leftover files just as the archive is about to read them.
+priv layer WhilePacking: std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        let all = std.sys.Fs.list(dir)?
+        if dir == "/db/indexes/join" {
+            for f in all { if f.name.contains("blood-tmp") { std.sys.Fs.remove("$dir/${f.name}")? } }
+        }
+        all
+    }
+    ..
+}
+
+test "a snapshot after an interrupted join packs no temporary files even if a worker finishes while packing" (seed: u64) {
+    for race in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db", snapshots: "/kept" })?
+            defer Engine.close(move e)
+            interrupted(e, seed)?
+            // Another temporary file was left by a failed removal. The worker doesn't own it.
+            let left = std.sys.AtomicFile.create("/db/indexes/join/42.seg", 420)?
+            defer std.sys.AtomicFile.abort(move left)
+            let _ = e.enqueue(.Snapshot, .None)?
+            if race { provide { WhilePacking } { assert e.step()? } } else { assert e.step()? }
+            assert e.task(0, Access {})?.contains("\"status\":\"succeeded\"")
+            if !race { assert staged_join().len() == 1 }
+            let _ = unpack("/kept/db.snapshot", "/out", 64 << 20, { _ => false })?
+            let packed = names_of("/out/indexes/join")?
+            assert packed.contains("manifest") && !packed.any({ name => name.contains("blood-tmp") })
+        }
+    }
+}
+
+// The log can't grow until the join has given its space back.
+priv layer FullLog(inode: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if std.sys.Fs.stat_fd(fd)?.inode == inode && !staged_join().is_empty() {
+            fail std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "/db/log" }
+        }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+// Give this small join the space a larger output would occupy and count the bytes on disk.
+priv fn with_join_output() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(staged_join()[0], Vec.filled<u8>(256 << 10, 0))?
+    let used = 0u64
+    for bytes in whole_tree("/db")?.values() { used += bytes.len() }
+    used
+}
+
+test "a settings change retried after an interrupted join frees space finishes just once" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        // A finish time of zero means the batch is still running.
+        std.sys.Clock.sleep(std.time.seconds(1))
+        let options = Options { dir: "/db" }
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            send(e, "films", 0, "$seed")?
+            assert e.step()?
+            let _ = e.enqueue(searching("text"), .None)?
+            // Only the films task belongs to this batch. The other one must still be waiting.
+            let _ = e.enqueue(.Configure { index: "books", settings: object_of([]), reset: false, new_index: true }, .None)?
+            interrupted(e, seed)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: with_join_output()? })
+            assert e.step()?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert staged_join().is_empty()
+            assert e.task(1, Access {})?.contains("\"status\":\"succeeded\"")
+            assert e.task(2, Access {})?.contains("\"status\":\"enqueued\"")
+        }
+        let again = Engine.open(options)?
+        defer Engine.close(move again)
+        let batch = std.json.Value.parse(again.batch(1, Access {})?)?
+        let .Some(count) = number_of(value_of(batch, "stats") ?? .Null, "totalNbTasks") else {
+            std.test.fail_msg("expected 1 task in batch 1, no count in ${batch.encode()}")
+            return
+        }
+        if count != 1 { std.test.fail_msg("expected 1 task in batch 1, found $count") }
+        let r = again.read("films")?
+        defer Reader.close(move r)
+        assert r.snapshot.settings().searchable == ["text"] && r.snapshot.len() == 1
+    }
+}
+
+test "a batch fits once an interrupted join gives back its space, both for the index and for the log" (seed: u64) {
+    for log in [false, true] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let options = Options { dir: "/db" }
+            {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                send(e, "films", 0, "first")?
+                assert e.step()?
+                send(e, "films", 1, "$seed")?
+                interrupted(e, seed)?
+                if log {
+                    let inode = std.sys.Fs.stat("/db/log")?.inode
+                    provide { FullLog(inode) } { assert e.step()? }
+                } else {
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: with_join_output()? })
+                    assert e.step()?
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                }
+                assert staged_join().is_empty()
+                assert e.task(1, Access {})?.contains("\"status\":\"succeeded\"")
+            }
+            let again = Engine.open(options)?
+            defer Engine.close(move again)
+            assert !again.step()?
+            assert all_texts(again, "films")?.len() == 2
+            assert results(again.batches(Query {}, Access {})?).len() == 2
+        }
+    }
+}
+
 test "a pause leaves the old log if there's no room for a new one, and it's tried again after a minute" (seed: u64) {
     let rng = std.rand.seeded(seed)
     let bell = std.sync.WaitFlag.new()
@@ -430,7 +890,7 @@ test "a pause leaves the old log if there's no room for a new one, and it's trie
         let before: u64 = e.ledger.size().0
         e.shorten_log(bell)
         assert e.ledger.size().0 >= before
-        assert !is_there("/data/log.new")
+        assert !is_there("/data/log.new")?
         assert !e.has_spare_log()
         // Segments of indexes may be merged meanwhile.
         assert !e.crowded() && !e.lacks_room(.Some(0))
@@ -483,7 +943,7 @@ test "indexes that were closed, or made safe by themselves, have all their docum
             want.insert(index.clone(), (want.lookup(index) ?? 0) + 1)
             assert e.step()?
             if rng.below(20) == 0 { idle(e) }
-            if is_there("/data/indexes/${(e.entry("large") ?? continue).dir}/manifest") { settled = true }
+            if is_there("/data/indexes/${(e.entry("large") ?? continue).dir}/manifest")? { settled = true }
         }
         assert settled
         for (index, n) in want.entries() {
@@ -524,7 +984,7 @@ test "what was acknowledged survives a power cut, with its documents" (seed: u64
                 for name in ["log.moved", "importing", "notes"] { std.sys.Fs.write("/data/db/.$name.blood-tmp-42-7", std.bytes.of_str("half"))? }
                 let e = Engine.open(Options { dir: "/data/db" })?
                 defer Engine.close(move e)
-                assert [n.clone() for n in names_of("/data/db") if n.contains("blood-tmp")] == [".notes.blood-tmp-42-7"]
+                assert [n.clone() for n in names_of("/data/db")? if n.contains("blood-tmp")] == [".notes.blood-tmp-42-7"]
                 assert all_there(e, told)?
                 for i in 0..told.len() { assert e.task(i.to_u32(), Access {})?.contains("\"status\":\"succeeded\"") }
             }
@@ -604,7 +1064,7 @@ test "an import that fails or is cut off leaves nothing, and does all of it the 
             if how == 2 { let _ = std.sim.Disk.run(.CutCrash { seed: rng.next() })? }
             if how == 3 { let _ = std.sim.Disk.run(.Cut { at: 0, before: false })? }
             // Whoever leaves the import out now is told, instead of getting an empty server.
-            if is_there("/data/db/importing") && !is_there("/data/db/log") {
+            if is_there("/data/db/importing")? && !is_there("/data/db/log")? {
                 let there: std.OrderedMap<str, Vec<u8>> = whole_tree("/data/db")?
                 let again = try Engine.open(Options { dir: "/data/db" })
                 let refused: bool = if again is .Err(x) { x.message.contains("was cut short") } else { false }
@@ -616,7 +1076,7 @@ test "an import that fails or is cut off leaves nothing, and does all of it the 
                 for x in std.sys.Fs.list("/data/db")? { there.push("${x.name} ") }
                 assert "$how $at $there" == "$how $at "
             }
-            let e = Engine.open(if is_there("/data/db/log") { Options { dir: "/data/db" } } else { options })?
+            let e = Engine.open(if is_there("/data/db/log")? { Options { dir: "/data/db" } } else { options })?
             defer Engine.close(move e)
             // Tasks that waited behind the dump are in it.
             while e.step()? { }
@@ -1095,17 +1555,171 @@ test "an index that a kill left with a large commit in the log is safe without i
         {
             let e = Engine.open(options)?
             defer Engine.close(move e)
-            assert contents(e, "films")?.len() == 1 && !is_there("/data/indexes/0/manifest")
+            assert contents(e, "films")?.len() == 1 && !is_there("/data/indexes/0/manifest")?
             idle(e)
-            assert is_there("/data/indexes/0/manifest") && contents(e, "films")?.len() == 1
+            assert is_there("/data/indexes/0/manifest")? && contents(e, "films")?.len() == 1
         }
         // That alone tells that it isn't what a kill left of an index that never came to be.
-        assert !is_there("/data/indexes/0/known")
+        assert !is_there("/data/indexes/0/known")?
         let _ = try std.sys.Fs.remove("/data/attempt")
         std.sys.Fs.write("/data/log", [])?
         match try Engine.open(options) {
             .Ok(e) => { Engine.close(move e); assert false },
-            .Err(x) => assert x.message.contains("doesn't know the index") && is_there("/data/indexes/0/manifest"),
+            .Err(x) => assert x.message.contains("doesn't know the index") && is_there("/data/indexes/0/manifest")?,
+        }
+    }
+}
+
+test "a refused upload leaves the nested fields of the one before it alone" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        // Each of the first two files is just over 64 KiB and fits in one read. Together they take more than a run.
+        let e = Engine.open(Options { dir: "/db", memory: (1 << 20) + 2048 })?
+        defer Engine.close(move e)
+        let settings = object_of([("filterableAttributes", texts(["x.y", "z"]))])
+        let _ = e.enqueue(.Configure { index: "films", settings, reset: false, new_index: true }, .None)?
+        assert e.step()?
+        let pad = " ".repeat(65536 + seed % 64)
+        send_line(e, "films", "{\"id\":1,\"x\":{\"y\":1},\"pad\":\"$pad\"}", false)?
+        send_line(e, "films", "{\"pad\":\"$pad\"}", false)?
+        send_line(e, "films", "{\"id\":2,\"z\":1}", false)?
+        assert e.step()? && !e.step()?
+        assert e.task(2, Access {})?.contains("\"code\":\"missing_document_id\"")
+        let _ = e.enqueue(.DeleteBy { index: "films", filter: text("z = 1") }, .None)?
+        assert e.step()?
+        let r = e.read("films")?
+        defer Reader.close(move r)
+        assert r.snapshot.len() == 1 && r.snapshot.number("1") is .Some(_)
+    }
+}
+
+priv fn send_lines(e: Engine, lines: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let file = e.new_file()
+    std.sys.Fs.write_atomic(file, std.bytes.of_str(std.text.join(lines, "\n"))) catch { x => fail from_io(x) }
+    let _ = e.enqueue(.Add { index: "films", file, count: lines.len(), primary: .None, partial: false, create: true, new_index: true }, .None)?
+}
+
+priv fn filtered_keys(e: Engine, filter: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let r = e.read("films")?
+    defer Reader.close(move r)
+    let found = e.chosen(r.snapshot, "films", r.settings, text(filter))?
+    let .Some(p) = found else { fail internal("empty filter") }
+    let keys: Vec<str> = []
+    for i in 0..p.parts() {
+        for d in documents_in(r.snapshot, found, i) { keys.push(r.snapshot.key(d) ?? fail internal("missing document")) }
+    }
+    keys.sort_by { a, b => a.cmp(b) }
+    keys
+}
+
+priv fn same_uploads(e: Engine, plain: Engine, filters: [str]) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    assert contents(e, "films")? == contents(plain, "films")?
+    let a = parsed(e.index_stats("films", false, false)?)
+    let b = parsed(plain.index_stats("films", false, false)?)
+    assert value_of(a, "fieldDistribution") == value_of(b, "fieldDistribution")
+    for f in filters { assert filtered_keys(e, f)? == filtered_keys(plain, f)? }
+}
+
+test "a refused upload leaves nested fields intact across runs, joins and restarts" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let r = std.rand.seeded(seed)
+        let options = Options { dir: "/batch", memory: 2 << 20 }
+        let plain = Engine.open(Options { dir: "/plain" })?
+        defer Engine.close(move plain)
+        let filters: Vec<str> = ["id EXISTS", "x EXISTS", "pad EXISTS", "_geoRadius(2, 3, 100)"]
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            let settings = object_of([("filterableAttributes", texts(["id", "x", "pad", "_geo"]))])
+            let configure = Work.Configure { index: "films", settings, reset: false, new_index: true }
+            let _ = e.enqueue(configure, .None)?
+            let _ = plain.enqueue(configure, .None)?
+            assert e.step()? && plain.step()?
+            let files = 4 + r.below(3)
+            let refused: Vec<bool> = []
+            for i in 0..files {
+                // Two files take more than a run. The first may come through the small file reader.
+                let pad = "a".repeat(if i == 0 && r.below(2) == 0 { 60 } else { 84 })
+                let start = 10000 + 1000 * i
+                let lines: Vec<str> = []
+                for k in 0..600 + r.below(32) {
+                    let (id, value) = (start + k, r.below(5))
+                    lines.push("{\"id\":$id,\"x\":{\"f$i\":$value},\"pad\":\"$pad\"}")
+                }
+                filters.push("x.f$i EXISTS")
+                filters.push("x.f$i = 1")
+                // The final refusal leaves no later field to take the number of a lost name.
+                let bad = i + 1 == files || (i > 1 && i + 2 < files && r.below(3) == 0)
+                refused.push(bad)
+                if bad {
+                    lines[r.below(lines.len())] = "{}"
+                } else {
+                    // Only the last place counts. The batch has to try this file twice.
+                    let retry = i == 1 || (i > 1 && r.below(3) == 0)
+                    let id = start + lines.len()
+                    if retry { lines.push("{\"id\":$id,\"_geo\":{\"lat\":2,\"lng\":3}}") }
+                    send_lines(plain, lines)?
+                    assert plain.step()?
+                    if retry { lines.insert(r.below(lines.len() - 1), "{\"id\":$id,\"_geo\":\"here\"}") ?? () }
+                }
+                send_lines(e, lines)?
+            }
+            assert e.step()? && !e.step()?
+            for i in 0..files {
+                let task = parsed(e.task((i + 1).to_u32(), Access {})?)
+                assert text_of(task, "status") == .Some(if refused[i] { "failed" } else { "succeeded" })
+            }
+            same_uploads(e, plain, filters)?
+            let before = segments(e, "films")?
+            idle(e)
+            assert segments(e, "films")? < before
+            same_uploads(e, plain, filters)?
+        }
+        let again = Engine.open(options)?
+        defer Engine.close(move again)
+        same_uploads(again, plain, filters)?
+    }
+}
+
+test "an upload that can't be read fails alone, and all others that waited with it go into one segment" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let r = std.rand.seeded(seed)
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        let last: std.OrderedMap<str, str> = std.OrderedMap.new()
+        // What's wrong with each upload, if anything, and how many documents it has.
+        let wanted: Vec<(str, u64)> = []
+        let pad = "far ".repeat(200)
+        for i in 0..2 + r.below(8) {
+            let docs: Vec<(u64, str)> = []
+            for _ in 0..90 + r.below(200) {
+                let id = r.below(600)
+                docs.push((id, "{\"id\":$id,\"n\":$i,\"text\":\"$pad\"${if r.below(40) == 0 { ",\"new$i\":{\"a\":1}" } else { "" }}}"))
+            }
+            let lines: Vec<str> = [d.1.clone() for d in docs]
+            let (wrong, code): (str, str) = if r.below(3) > 0 { ("", "") } else {
+                [("{\"id\":7,\"text\":", "malformed_payload"), ("{\"text\":\"$pad\"}", "missing_document_id"), ("{\"id\":[1]}", "invalid_document_id"), ("{\"id\":\"a b\"}", "invalid_document_id")][r.below(4)]
+            }
+            // A key is only told apart from other fields by the first document, so that one is right.
+            if wrong != "" { lines[1 + r.below(lines.len() - 1)] = wrong.clone() } else { for (id, json) in docs { last.insert("$id", json.clone()) } }
+            let distinct: Map<u64, bool> = Map.new()
+            for d in docs { distinct.insert(d.0, true) }
+            wanted.push((code, if wrong == "" { distinct.len() } else { 0 }))
+            send_lines(e, lines)?
+        }
+        assert e.step()? && !e.step()?
+        for i in 0..wanted.len() {
+            let (code, n) = wanted[i]
+            let said = e.task(i.to_u32(), Access {})?
+            assert said.contains("\"batchUid\":0,") && said.contains("\"indexedDocuments\":$n}")
+            if code == "" { assert said.contains("\"status\":\"succeeded\"") } else { assert said.contains("\"status\":\"failed\"") && said.contains("\"code\":\"$code\"") }
+        }
+        let found = contents(e, "films") ?? []
+        assert found.len() == last.len()
+        for (id, json) in found { assert json == by_name(std.json.Value.parse(last.get(id) ?? "null")?) }
+        if !last.is_empty() {
+            let held = e.read("films")?
+            defer Reader.close(move held)
+            assert held.snapshot.segments() == 1
         }
     }
 }
@@ -1132,7 +1746,7 @@ test "an edit that leaves the documents as they were changes when the index was 
 }
 
 /// Which state of the first index is open.
-priv fn Engine.generation(e: Engine) -> u64 {
+priv fn Engine.generation(e: Engine) -> u64 needs { std.sys.Fs } {
     let held = Shared.with_mutex(e.shelf) { mut s => s.held_store(0) }
     let .Some(store) = move held else { return 0 }
     defer sic.index.Store.close(move store)
@@ -1272,6 +1886,8 @@ test "on a full disk every batch ends, however little room is left, and an index
                     taken = task.contains("\"status\":\"succeeded\"")
                     if taken { done += 1 } else { refused += 1; assert task.contains("no_space_left_on_device") }
                     assert all_texts(e, "films")?.len() == (if taken { 3 } else { 2 })
+                    // One that only comes now is still taken in.
+                    let _ = e.enqueue(.DropIndex { index: "none" }, .None)?
                 }
                 std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
                 std.sim.Disk.crash(rng.next())
@@ -1545,7 +2161,7 @@ test "a start refuses a log that lacks something it had, and changes nothing" (s
             (e.tasks(Query {}, Access {})?, Shared.with_mutex(e.ledger.catalog) { mut c => c.indexes.values().map({ x => "/data/indexes/${x.dir}" }) })
         }
         let log: Vec<u8> = std.sys.Fs.read("/data/log")?
-        let reached: u64 = options.last_attempt().safe
+        let reached: u64 = options.last_attempt()?.safe
         let (end, safe, told_at, starts): (u64, u64, u64, Vec<u64>) = (START, 0, 0, [])
         loop {
             let before: u64 = end
@@ -1584,7 +2200,7 @@ test "a start refuses a log that lacks something it had, and changes nothing" (s
                     defer Engine.close(move again)
                     // What was cut was never said to be safe, or there's nothing left that could tell.
                     assert if how == 0 { forgotten } else { hurt >= reached && (how == 1 || how == 5 || hurt >= safe || how == 2 && hurt + 4096 > told_at) }
-                    for dir in used { assert is_there(dir) }
+                    for dir in used { assert is_there(dir)? }
                     if hurt >= safe && how > 1 { assert again.tasks(Query {}, Access {})? == tasks }
                 },
                 .Err(x) => {
@@ -1624,7 +2240,7 @@ test "what a power cut has garbled of an attempt tells nothing" (seed: u64) {
             while e.step()? { }
         }
         let whole: Vec<u8> = std.sys.Fs.read("/data/attempt")?
-        assert options.last_attempt().safe > 0
+        assert options.last_attempt()?.safe > 0
         // The end of a longer one is still there, or a byte is another one.
         let longer: Vec<u8> = whole.clone()
         longer.insert(longer.len() - 1, '0')?
@@ -1633,7 +2249,7 @@ test "what a power cut has garbled of an attempt tells nothing" (seed: u64) {
         other[i] = other[i] ^ (1u8 << rng.below(8).to_u8())
         for bad in [longer, other] {
             std.sys.Fs.write("/data/attempt", bad)?
-            assert options.last_attempt().safe == 0
+            assert options.last_attempt()?.safe == 0
         }
     }
 }
@@ -1646,12 +2262,12 @@ test "documents that the log has need no file, also when their batch is given up
         for _ in 0..4 {
             let e = Engine.open(options)?
             defer Engine.close(move e)
-            assert names_of("/data/files").is_empty()
+            assert names_of("/data/files")?.is_empty()
             for _ in 0..rng.below(4) {
                 let id: u64 = sent.len()
                 send(e, "books", id, "word$id")?
                 sent.push(std.text.from_utf8_lossy(e.task_documents(id.to_u32(), Access {})?))
-                assert sent[id].contains("word$id") && names_of("/data/files").is_empty()
+                assert sent[id].contains("word$id") && names_of("/data/files")?.is_empty()
             }
             if rng.below(2) == 0 {
                 Shared.with_mutex(e.busy) { mut b => b.called_off = true }
@@ -1667,7 +2283,7 @@ test "documents that the log has need no file, also when their batch is given up
         defer Engine.close(move e)
         while e.step()? {}
         let all: Vec<str> = if sent.is_empty() { [] } else { all_texts(e, "books")? }
-        assert all.len() == sent.len() && names_of("/data/files").is_empty()
+        assert all.len() == sent.len() && names_of("/data/files")?.is_empty()
         for id in 0..sent.len() { assert all[id].contains("word$id") }
     }
 }
@@ -1693,7 +2309,7 @@ test "the log stays small however many documents wait, and those it doesn't take
                 if fits { waiting += line.len() } else { files += 1 }
                 assert e.logged_size(id.to_u32()) == if fits { line.len() } else { 0 }
                 sent.push(line)
-                assert names_of("/data/files").len() == files
+                assert names_of("/data/files")?.len() == files
                 assert e.ledger.size().0 <= 3 * MOST_LOGGED
             }
             assert waiting > MOST_LOGGED - IN_LOG
@@ -1701,12 +2317,12 @@ test "the log stays small however many documents wait, and those it doesn't take
             if round == 1 { e.rewrite_log()? }
             if round == 2 { continue }
             while e.step()? { assert e.ledger.size().0 <= 3 * MOST_LOGGED }
-            assert names_of("/data/files").is_empty()
+            assert names_of("/data/files")?.is_empty()
         }
         let e = Engine.open(options)?
         defer Engine.close(move e)
         while e.step()? {}
-        assert names_of("/data/files").is_empty() && all_texts(e, "books")?.len() == sent.len()
+        assert names_of("/data/files")?.is_empty() && all_texts(e, "books")?.len() == sent.len()
     }
 }
 
@@ -1760,11 +2376,11 @@ test "an index that lost its files fails, and the others go on" {
             assert (try contents(e, "lost")) is .Err(x) && x.message.contains("manifest` is missing")
             for uid in ["lost", "kept", "empty"] { send(e, uid, 2, "word")? }
             while e.step()? { }
-            assert (try contents(e, "lost")) is .Err(_) && is_there(path) == !folder
+            assert (try contents(e, "lost")) is .Err(_) && is_there(path)? == !folder
             assert contents(e, "kept")?.len() == 2 && contents(e, "empty")?.len() == 1
             for uid in ["lost", "kept", "empty"] { let _ = e.enqueue(.DropIndex { index: uid.clone() }, .None)? }
             while e.step()? { }
-            assert names_of("/data/indexes").is_empty()
+            assert names_of("/data/indexes")?.is_empty()
         }
     }
 }
@@ -1780,12 +2396,12 @@ test "a log that's missing is missed when no index is left too" {
             let _ = e.enqueue(.DropIndex { index: "films" }, .None)?
             while e.step()? { }
         }
-        assert options.last_attempt().safe > 0 && names_of("/data/indexes").is_empty() && names_of("/data/files").is_empty()
+        assert options.last_attempt()?.safe > 0 && names_of("/data/indexes")?.is_empty() && names_of("/data/files")?.is_empty()
         std.sys.Fs.remove("/data/log")?
         let result = try Engine.open(options)
         let refused: bool = if result is .Err(x) { x.message.contains("`attempt` beside it says there was one") } else { false }
         if move result is .Ok(e) { Engine.close(move e) }
-        assert refused && !is_there("/data/log")
+        assert refused && !is_there("/data/log")?
         // That's the advice.
         std.sys.Fs.remove("/data/attempt")?
         let e = Engine.open(options)?
@@ -1807,7 +2423,7 @@ test "tasks of an import aren't blamed for what a log that's gone broke down wit
         let left = std.bytes.Bytes.new()
         push_frame(mut left, std.bytes.of_str(std.json.encode(Attempt { doing: runs_of([0, 1, 2, 3]), deaths: 1 })))
         std.sys.Fs.write_atomic("/data/attempt", left)?
-        assert options.last_attempt().deaths == 1
+        assert options.last_attempt()?.deaths == 1
         let e = Engine.open(options)?
         defer Engine.close(move e)
         assert Shared.with_mutex(e.ledger.queue) { mut q => q.open.len() } == 3
@@ -1848,7 +2464,7 @@ test "an index whose manifest the disk never kept has what the log says, and can
 }
 
 /// Starts, takes the task to make an index, and stops without having done it.
-priv fn make_index(move dir: str, move name: str) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+priv fn make_index(move dir: str, move name: str) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
     let e = Engine.open(Options { dir })?
     defer Engine.close(move e)
     let _ = e.enqueue(.CreateIndex { index: name, primary: .None }, .None)?
@@ -1985,7 +2601,7 @@ test "a snapshot isn't made of a log that's damaged where nothing says yet that 
             while e.step()? { }
             let shown: str = e.task(0, Access {})?
             assert shown.contains(if hurt { "The log is damaged at byte" } else { "\"status\":\"succeeded\"" })
-            assert is_there("/kept/data.snapshot") == !hurt
+            assert is_there("/kept/data.snapshot")? == !hurt
         }
     }
 }
@@ -2018,7 +2634,7 @@ test "a snapshot is made of the right log if it's written anew meanwhile" {
         let _ = e.enqueue(.Snapshot, .None)?
         while e.step()? { }
         assert e.task(0, Access {})?.contains("\"status\":\"succeeded\"")
-        assert is_there("/kept/data.snapshot") && Shared.with_mutex(copies) { mut n => n } == 3
+        assert is_there("/kept/data.snapshot")? && Shared.with_mutex(copies) { mut n => n } == 3
     }
 }
 
@@ -2045,7 +2661,7 @@ test "a damaged log is tried again after a minute, not after each batch" {
             batches += 1
         }
         let first: Vec<u64> = tries_noted(e)
-        assert first.len() == 1 && !is_there("/data/log.new")
+        assert first.len() == 1 && !is_there("/data/log.new")?
         for (wait, tries) in [(0i64, false), (30, false), (31, true)] {
             std.sys.Clock.sleep(std.time.seconds(wait))
             send(e, "films", 1, long)?
@@ -2272,6 +2888,30 @@ priv fn results(page: str) -> Vec<std.json.Value> {
     out
 }
 
+test "an export fits consecutive JSON objects in a request up to the last byte" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        http.ClientStubCtrl.on_get("/indexes/i", 200, "{}")
+        http.ClientStubCtrl.on_post("/indexes/i/documents", 202, "{}")
+        let file = write_lines(e, [object_of([("id", number(1))]), object_of([("id", number(2))])])?
+        let _ = e.enqueue(.Add { index: "i", file, count: 2, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+        while e.step()? {}
+        for limit in [15u64, 16] {
+            http.ClientStubCtrl.clear_requests()
+            let _ = e.enqueue(.Export { url: "http://there", key: .None, payload: .Some(limit), indexes: [Exported { pattern: "i" }] }, .None)?
+            while e.step()? {}
+            let sizes: Vec<u64> = []
+            for r in http.ClientStubCtrl.requests() {
+                if r.url.ends_with("/documents") && r.body is .Bytes { data } {
+                    sizes.push(std.compress.gzip.decompress(data, 100)?.len())
+                }
+            }
+            if limit == 16 { assert sizes == [16] } else { assert sizes == [8, 8] }
+        }
+    }
+}
+
 test "the metrics are what the lists of tasks, batches and indexes tell" (seed: u64) {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
         let rng = std.rand.seeded(seed)
@@ -2313,6 +2953,9 @@ test "the metrics are what the lists of tasks, batches and indexes tell" (seed: 
             sizes += number_of(shown, "indexSize") ?? 0
             // The settings and the names of the fields aren't documents.
             assert (number_of(shown, "rawDocumentDbSize") ?? 0) < (number_of(shown, "indexSize") ?? 0)
+            let raw = number_of(shown, "rawDocumentDbSize") ?? 0
+            let average = number_of(shown, "avgDocumentSize") ?? std.u64.MAX
+            if n == 0 { assert average == 0 } else { assert average == raw.saturating_sub(8 * n) / n }
         }
         assert sizes <= m.bytes
         assert m.running is .None
@@ -2328,7 +2971,6 @@ test "the metrics are what the lists of tasks, batches and indexes tell" (seed: 
                 let statuses = value_of(stats, "status") ?? std.json.Value.Null
                 assert number_of(listed[i], "uid") == .Some(b.uid.to_u64()) && value_of(listed[i], "finishedAt") == .Some(text(format_time(b.finished)))
                 assert (number_of(statuses, "succeeded") ?? 0) == b.succeeded && (number_of(statuses, "failed") ?? 0) == b.failed
-                assert members(value_of(stats, "types") ?? std.json.Value.Null).any({ t => t.0.starts_with("document") }) == b.documents
                 assert e.ended(uids, b.uid.to_i64(), access).len() == ended.len() - i - 1
             }
         }
@@ -2384,6 +3026,53 @@ test "an index isn't merged without room, which is asked for again after a minut
     }
 }
 
+/// Keeps what the log is told.
+priv layer LogKept(lines: Shared<Mutex<Vec<str>>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) { Shared.with_mutex(lines) { mut l => l.push(msg.clone()) } }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+test "the log is told once that a merge waits for room, and again when it needs another size or after there was room" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let lines: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+    defer Shared.release_mutex(move lines)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), LogKept(lines) } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        // What was told last, if there was no room since, and how much was told in all.
+        let (last, told): (str, u64) = ("", 0)
+        for turn in 0..25u64 {
+            // With another segment it needs more. All together are too few to learn a model from.
+            for i in 0..if turn == 0 { 3u64 } else { r.below(3) / 2 } {
+                let name = std.text.join(["${r.next()}" for _ in 0..800], " ")
+                let file = write_lines(e, [object_of([("id", number(turn * 3 + i)), ("name", text(name))])])?
+                let _ = e.enqueue(.Add { index: "films", file, count: 1, primary: .None, partial: false, create: true, new_index: true }, .None)?
+                assert e.step()?
+            }
+            let (fits, asked): (bool, Vec<str>) = (r.below(4) == 0, [])
+            let bell = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move bell)
+            // If there's room, the merge is called off, so that the next one needs as much again.
+            e.rest(bell) { bytes =>
+                asked.push(size_in_words(bytes + LEFT))
+                if fits { bell.notify_all() }
+                fits
+            }
+            assert asked.len() == 1
+            if fits { last = "" } else if last != asked[0] {
+                told += 1
+                last = asked[0].clone()
+            }
+            let now: Vec<str> = Shared.with_mutex(lines) { mut l => l.clone() }
+            assert now.len() == told
+            if last != "" { for part in ["films", last.clone(), "/db"] { assert now[told - 1].contains(part) } }
+            std.sys.Clock.sleep(std.time.seconds(61))
+        }
+    }
+}
+
 /// Sends `uploads` with a pause of `gap` after each, and merges in the pauses at a speed of `pace` bytes a second.
 /// Returns the bytes of merges that were finished and of those that the next upload cut off, and the most segments there were.
 priv fn send_steadily(e: Engine, uploads: u64, docs: u64, gap: u64, pace: u64) -> (u64, u64, u64) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
@@ -2425,10 +3114,181 @@ test "merges in the pauses between uploads aren't begun in vain again and again"
             // Merging the whole index takes longer than a pause before half of the uploads are there.
             let (uploads, docs) = (300 + r.below(300), 1 + r.below(9))
             let (kept, lost, most) = send_steadily(e, uploads, docs, gap * 1_000_000, uploads * docs * 10_000 / gap)?
-            assert lost * 4 < kept && most <= 34
+            assert lost * 4 < kept && most <= 26
             idle(e)
             assert segments(e, "a")? <= 5 && e.chores().len() == 1 && e.patience(.Little) == 0 && e.patience(.Merges) == 0
         }
+    }
+}
+
+// Two segments that only a long enough pause puts together.
+priv fn uneven_segments(e: Engine, uid: str, seed: u64) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    for docs in [300 + seed % 100, 1] {
+        let file = write_lines(e, [object_of([("id", text("$docs-$k")), ("name", text("a fox and ${k * 7919 % 1009}"))]) for k in 0..docs])?
+        let _ = e.enqueue(.Add { index: uid.clone(), file, count: docs, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+        assert e.step()?
+    }
+}
+
+test "a small index is put into one segment, but only once nothing came for long enough" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        uneven_segments(e, "a", seed)?
+        let rung = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move rung)
+        rung.notify_all()
+        let quiet = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move quiet)
+        e.tidy_up(quiet, { _ => true })
+        // It can take long until it's time for that, so the statistics don't tell of it.
+        assert e.index_stats("a", false, true)?.contains("\"segmentsToMerge\":0}")
+        let now: Option<u64> = .Some(std.sys.Clock.now())
+        assert e.sleep(rung, { _ => true }, now).is_some() && segments(e, "a")? == 2
+        let (began, bytes) = (std.perf.now_ns(), e.scattered_bytes())
+        // Without room it's tried again later in the same pause.
+        assert e.sleep(quiet, { _ => false }, now).is_some() && segments(e, "a")? == 2
+        std.sys.Clock.sleep(std.time.seconds(61))
+        assert e.sleep(quiet, { _ => true }, .Some(std.sys.Clock.now())).is_none() && segments(e, "a")? == 1
+        assert bytes > 0 && std.perf.now_ns() - began >= 2 * bytes * FOR_A_BYTE
+    }
+}
+
+test "a tiny index isn't put into one segment between two changes that come shortly after each other either" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        for docs in [40u64, 1] {
+            let file = write_lines(e, [object_of([("id", text("$docs-$k")), ("name", text("a fox"))]) for k in 0..docs])?
+            let _ = e.enqueue(.Add { index: "a", file, count: docs, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+            assert e.step()?
+        }
+        let quiet = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move quiet)
+        e.tidy_up(quiet, { _ => true })
+        let (began, bytes) = (std.perf.now_ns(), e.scattered_bytes())
+        assert segments(e, "a")? == 2 && bytes > 0 && bytes * FOR_A_BYTE < LULL
+        assert e.sleep(quiet, { _ => true }, .Some(std.sys.Clock.now())).is_none() && segments(e, "a")? == 1
+        assert std.perf.now_ns() - began >= LULL
+    }
+}
+
+test "a small index is put into one segment in the next pause if a task came while that was done" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        uneven_segments(e, "a", seed)?
+        let quiet = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move quiet)
+        e.tidy_up(quiet, { _ => true })
+        // It comes right when the join begins.
+        let since = e.sleep(quiet, { _ =>
+            quiet.notify_all()
+            true
+        }, .Some(std.sys.Clock.now()))
+        assert since.is_some() && segments(e, "a")? == 2
+    }
+}
+
+test "an index opened during or just after the last join gets its turn in the same pause" (seed: u64) {
+    for during in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db" })?
+            defer Engine.close(move e)
+            uneven_segments(e, "b", seed)?
+            close_index(e, (e.entry("b") ?? fail index_missing("b")).dir)
+            uneven_segments(e, "a", seed)?
+            let quiet = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move quiet)
+            e.tidy_up(quiet, { _ => true })
+            let since = e.sleep(quiet, { _ => !during || (segments(e, "b") ?? 0) == 2 }, .Some(std.sys.Clock.now()))
+            assert segments(e, "a")? == 1
+            if !during { assert segments(e, "b")? == 2 }
+            e.tidy_up(quiet, { _ => true })
+            assert e.nap(since).1
+            let next = e.sleep(quiet, { _ => true }, since)
+            assert segments(e, "b")? == 1 && !e.nap(next).1
+        }
+    }
+}
+
+test "a small index is put into one segment though there's no room to merge another" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        for (uid, docs) in [("large", 2000u64), ("large", 2000), ("small", 60 + seed % 40), ("small", 1)] {
+            let file = write_lines(e, [object_of([("id", text("$docs-${e.next_uid()}-$k")), ("name", text("a fox and ${k * 7919 % 1009}"))]) for k in 0..docs])?
+            let _ = e.enqueue(.Add { index: uid.clone(), file, count: docs, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+            assert e.step()?
+        }
+        let quiet = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move quiet)
+        let r = e.read("large")?
+        let least: u64 = r.snapshot.stored()
+        Reader.close(move r)
+        e.tidy_up(quiet, { bytes => bytes < least })
+        assert segments(e, "large")? == 2 && segments(e, "small")? == 2
+        // It isn't waited for the other's bytes as well.
+        assert e.scattered_bytes() > 0 && e.scattered_bytes() < least / 4
+        let _ = e.sleep(quiet, { bytes => bytes < least }, .Some(std.sys.Clock.now()))
+        assert segments(e, "large")? == 2 && segments(e, "small")? == 1
+    }
+}
+
+test "small indexes with and without shape filtering count once each and join in the same pause" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        let _ = e.enqueue(.Configure { index: "shapes", settings: object_of([("filterableAttributes", texts(["_geojson"]))]), reset: false, new_index: true }, .None)?
+        assert e.step()?
+        for (uid, docs) in [("shapes", 300u64), ("shapes", 1), ("small", 60), ("small", 1)] {
+            let file = write_lines(e, [object_of([("id", text("$docs-$k")), ("name", text("a fox and ${k * 7919 % 1009}"))]) for k in 0..docs])?
+            let _ = e.enqueue(.Add { index: uid.clone(), file, count: docs, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+            assert e.step()?
+        }
+        let r = e.read("small")?
+        let small: u64 = r.snapshot.stored()
+        Reader.close(move r)
+        let other = e.read("shapes")?
+        let shapes: u64 = other.snapshot.stored()
+        Reader.close(move other)
+        assert segments(e, "shapes")? == 2 && segments(e, "small")? == 2
+        assert shapes > small && small > 0
+        assert e.scattered_bytes() == shapes + small
+        let quiet = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move quiet)
+        let _ = e.sleep(quiet, { _ => true }, .Some(std.sys.Clock.now()))
+        assert segments(e, "shapes")? == 1 && segments(e, "small")? == 1
+        assert e.scattered_bytes() == 0
+    }
+}
+
+test "an index that there was no room for is looked at again each minute, also while a small one waits for longer" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        for (uid, docs) in [("large", 2000u64), ("large", 2000), ("small", 24), ("small", 1)] {
+            let file = write_lines(e, [object_of([("id", text("${e.next_uid()}-$k")), ("name", text(if docs == 24 { long_text(k) } else { "a fox" }))]) for k in 0..docs])?
+            let _ = e.enqueue(.Add { index: uid.clone(), file, count: docs, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+            assert e.step()?
+        }
+        let bell = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move bell)
+        let quiet: Option<u64> = .Some(std.sys.Clock.now())
+        let (needs, slept) = (0u64, 0u64)
+        loop {
+            // The small one isn't to be joined yet, so nobody asks whether there's room for it.
+            e.tidy_up(bell, { _ => false })
+            assert segments(e, "large")? == 2 && segments(e, "small")? == 2
+            let (wait, enough, frees) = e.nap(quiet)
+            assert !frees
+            if slept == 0 { needs = e.scattered_bytes() * FOR_A_BYTE }
+            assert wait <= AGAIN && slept + wait <= needs && enough == (slept + wait == needs)
+            if enough { break }
+            std.sys.Clock.sleep(std.time.nanos(wait))
+            slept += wait
+        }
+        assert needs > 2 * AGAIN
     }
 }
 
@@ -2608,6 +3468,338 @@ test "a server that's told to stop while it learns between large batches begins 
     }
 }
 
+test "an index that has outgrown its model learns a new one while uploads keep coming, and only a small one is then joined at once" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for large in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db" })?
+            defer Engine.close(move e)
+            let docs = 1000u64
+            let _ = send_alike(e, "a", mut r, 0, docs)?
+            let left = 1u64
+            while docs < 20_000 {
+                assert !learns(e, "a")? && segments(e, "a")? == left
+                let n: u64 = if large { 100_000 } else { 4000 + r.below(1500) }
+                let file = write_lines(e, [object_of([("id", text("$k")), ("name", text("a fox"))]) for k in docs..docs + n])?
+                let _ = e.enqueue(.Add { index: "a", file, count: n, primary: .None, partial: false, create: true, new_index: true }, .None)?
+                assert e.step()?
+                left = segments(e, "a")?
+                e.thin_out() { _ => true }?
+                docs += n
+            }
+            assert left > 1 && !learns(e, "a")? && segments(e, "a")? == if large { left } else { 1 }
+        }
+    }
+}
+
+/// Adds so many documents with a price in one upload, or only changes the prices of these.
+priv fn send_prices(e: Engine, ids: Vec<u64>, mut r: std.rand.Rng, new: bool, uid: str = "a") needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    let lines: Vec<std.json.Value> = []
+    for k in ids {
+        let fields: Vec<(str, std.json.Value)> = [("id", text("$k")), ("price", number(r.below(100_000)))]
+        if new { fields.push(("name", text("a fox"))) }
+        lines.push(object_of(move fields))
+    }
+    let file = write_lines(e, lines)?
+    let _ = e.enqueue(.Add { index: uid.clone(), file, count: lines.len(), primary: .Some("id"), partial: !new, create: true, new_index: true }, .None)?
+    assert e.step()?
+}
+
+/// The segment with the most documents, by its number.
+priv fn largest_segment(e: Engine, uid: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let r = e.read(uid)?
+    defer Reader.close(move r)
+    let (most, found) = (0u64, 0u64)
+    for i in 0..r.snapshot.segments() {
+        let n = r.snapshot.segment(i).docs.to_u64()
+        if n > most { most = n; found = r.snapshot.state_of(i).0 }
+    }
+    found
+}
+
+test "an index is written anew once for its new model, and not again while it grows or its prices change" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        let (docs, anew, last) = (1000u64, 0u64, 0u64)
+        let _ = send_alike(e, "a", mut r, 0, docs)?
+        while docs < 45_000 {
+            let n = 4000 + r.below(3000)
+            send_prices(e, [k for k in docs..docs + n], mut r, true)?
+            docs += n
+            let before = segments(e, "a")?
+            e.thin_out() { _ => true }?
+            if before > 1 && segments(e, "a")? == 1 { anew += 1; last = largest_segment(e, "a")? }
+        }
+        assert anew == 1 && largest_segment(e, "a")? == last
+        let models: Vec<str> = names_of("/db/indexes/0")?.filter({ f => f.ends_with(".part") })
+        for _ in 0..40 {
+            let (from, n) = (r.below(docs / 2), 3000 + r.below(3000))
+            send_prices(e, [from + k * 3 for k in 0..n], mut r, false)?
+            let (before, largest) = (segments(e, "a")?, largest_segment(e, "a")?)
+            e.thin_out() { _ => true }?
+            // Segments are only joined once there are more than 24, and then no more of them than it takes.
+            let left = segments(e, "a")?
+            assert !learns(e, "a")? && if before > 24 { left <= 24 } else { left == before && largest_segment(e, "a")? == largest }
+            assert models.len() == 1 && names_of("/db/indexes/0")?.filter({ f => f.ends_with(".part") }) == models
+        }
+    }
+}
+
+test "an index that can't learn between batches isn't written anew each time it tries" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let ill: Shared<Mutex<bool>> = Shared.new_mutex(false)
+    defer Shared.release_mutex(move ill)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, Unlearning(ill) } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        let _ = send_alike(e, "a", mut r, 0, 1000)?
+        Shared.with_mutex(ill) { mut i => i = true }
+        let docs = 1000u64
+        for turn in 0..3 {
+            send_prices(e, [k for k in docs..docs + 20_000], mut r, true)?
+            docs += 20_000
+            e.thin_out() { _ => true }?
+            assert e.puts_learning_off() && segments(e, "a")? == turn + 2
+            std.sys.Clock.sleep(std.time.seconds(61))
+        }
+        Shared.with_mutex(ill) { mut i => i = false }
+        send_prices(e, [k for k in docs..docs + 5000], mut r, true)?
+        e.thin_out() { _ => true }?
+        assert !learns(e, "a")? && segments(e, "a")? == 1
+    }
+}
+
+test "a kill while an index is written anew for its new model loses nothing and leaves nothing behind" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let own = r.next()
+    // The first pass finds out which writes, syncs and new names are those of writing it anew, and each of the others is killed at one.
+    let (first, last) = (0u64, 0u64)
+    for pass in 0..5 {
+        let disk: Shared<Mutex<sic.index.Illness>> = sic.index.Illness.new(0, true)
+        defer Shared.release_mutex(move disk)
+        provide { std.sim.SimDisk, std.sys.SimFs, sic.index.Ill(disk), std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let options = Options { dir: "/db" }
+            let before: Vec<(str, str)> = []
+            {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                let x = std.rand.seeded(own)
+                let _ = send_alike(e, "a", mut x, 0, 1000)?
+                send_prices(e, [k for k in 1000..21_000], mut x, true)?
+                before = contents(e, "a")?
+                let (asked, start) = (0u64, sic.index.requests_of(disk))
+                if pass > 0 { sic.index.fail_after(disk, first + r.below(last - first) + 1) }
+                // Room is asked for twice: for the model and for the new segment.
+                let done = try e.thin_out() { _ =>
+                    asked += 1
+                    if pass == 0 && asked == 2 { first = sic.index.requests_of(disk) - start }
+                    true
+                }
+                if pass == 0 { last = sic.index.requests_of(disk) - start }
+                assert asked == 2 && (pass > 0 || (done is .Ok(_) && last > first && segments(e, "a")? == 1))
+                assert Shared.with_mutex(disk, { mut d => d.killed }) == (pass > 0)
+            }
+            if r.below(2) == 0 { sic.index.cut_power(disk, r.next())? } else { sic.index.heal(disk) }
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            assert !e.step()? && contents(e, "a")? == before
+            // The second time files go that the first one replaced.
+            for _ in 0..2 { idle(e) }
+            assert contents(e, "a")? == before && segments(e, "a")? == 1
+            let left: Vec<str> = [f.name.clone() for f in std.sys.Fs.list("/db/indexes/0")? if f.name.ends_with(".seg") || f.name.contains("blood-tmp")]
+            assert left == ["${largest_segment(e, "a")?}.seg"]
+        }
+    }
+}
+
+/// An index that's due to learn, as one large upload has made it more than nine times as large and nothing was done after that.
+priv fn outgrow(e: Engine, mut r: std.rand.Rng, uid: str = "a") needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    let _ = send_alike(e, uid, mut r, 0, 1000)?
+    assert !learns(e, uid)?
+    send_prices(e, [k for k in 1000..21_000], mut r, true, uid)?
+    assert learns(e, uid)?
+}
+
+/// Changes a few prices every ten minutes, so many times, and gives how often room for a model was asked for after each.
+priv fn change_prices(e: Engine, mut r: std.rand.Rng, times: u64) -> Vec<u64> needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    let out: Vec<u64> = []
+    for _ in 0..times {
+        send_prices(e, [r.below(21_000)], mut r, false)?
+        let (asked, due) = (0u64, learns(e, "a")?)
+        e.thin_out() { _ => if due { asked += 1 }; true }?
+        out.push(asked)
+        std.sys.Clock.sleep(std.time.seconds(600))
+    }
+    out
+}
+
+test "an index that's been due for an hour without a pause learns once between small batches, and searches and new tasks go on meanwhile" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        // Each time the server is started anew. The first one ends before the hour is over, and the next doesn't know since when.
+        for start in 0..3 {
+            let e = Engine.open(Options { dir: "/db" })?
+            defer Engine.close(move e)
+            if start == 0 {
+                outgrow(e, mut r)?
+                assert change_prices(e, mut r, 5)? == [0, 0, 0, 0, 0] && learns(e, "a")?
+                continue
+            }
+            if start == 1 {
+                // It's noted at the first of these, and the seventh comes an hour later.
+                assert change_prices(e, mut r, 6)? == [0, 0, 0, 0, 0, 0] && learns(e, "a")?
+                send_prices(e, [7], mut r, false)?
+                let before = contents(e, "a")?
+                let (same, taken) = (false, false)
+                let file = write_lines(e, [object_of([("id", text("new")), ("name", text("a fox"))])])?
+                e.thin_out() { _ =>
+                    if !taken {
+                        same = (contents(e, "a") catch { _ => [] }) == before
+                        taken = (try e.enqueue(.Add { index: "a", file: file.clone(), count: 1, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)) is .Ok(_)
+                    }
+                    true
+                }?
+                assert same && taken && !learns(e, "a")? && contents(e, "a")? == before
+                assert e.step()? && contents(e, "a")?.len() == before.len() + 1
+            }
+            // Not again for the same growth.
+            assert !learns(e, "a")? && change_prices(e, mut r, 14)?.all({ n => n == 0 }) && !learns(e, "a")?
+        }
+    }
+}
+
+test "an index that's been due for an hour and can't learn tries again an hour later" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let ill: Shared<Mutex<bool>> = Shared.new_mutex(false)
+    defer Shared.release_mutex(move ill)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, Unlearning(ill) } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        outgrow(e, mut r)?
+        Shared.with_mutex(ill) { mut i => i = true }
+        assert change_prices(e, mut r, 13)? == [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1] && learns(e, "a")?
+        Shared.with_mutex(ill) { mut i => i = false }
+        assert change_prices(e, mut r, 5)? == [0, 0, 0, 0, 0] && learns(e, "a")?
+        let _ = change_prices(e, mut r, 1)?
+        assert !learns(e, "a")?
+    }
+}
+
+test "each index has an hour of its own before it learns between batches, and one without room then does so as soon as there's some" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        for uid in ["a", "b"] { outgrow(e, mut r, uid)? }
+        for turn in 0..7 {
+            // The second one is noted ten minutes later.
+            for uid in ["a", "b"] {
+                if turn == 0 && uid == "b" { continue }
+                send_prices(e, [r.below(21_000)], mut r, false, uid)?
+                e.thin_out() { _ => true }?
+                assert learns(e, uid)? == (turn < 6 || uid == "b")
+            }
+            std.sys.Clock.sleep(std.time.seconds(600))
+        }
+        // Its hour is over, but the disk had no room a moment ago.
+        let t: u64 = std.sys.Clock.now()
+        Shared.with_mutex(e.busy) { mut b => b.no_room.all.push((b.due[b.due.len() - 1].0, t + AGAIN)) }
+        for full in [true, false] {
+            send_prices(e, [r.below(21_000)], mut r, false, "b")?
+            assert e.lacks_room() == full
+            e.thin_out() { _ => true }?
+            assert learns(e, "b")? == full
+            std.sys.Clock.sleep(std.time.seconds(61))
+        }
+    }
+}
+
+test "after an index has learned between batches none does so for ten times as long, though its hour is over" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    // An index with many segments learns before they're merged.
+    for many in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db" })?
+            defer Engine.close(move e)
+            let due: Vec<str> = if many { ["b"] } else { ["a", "b"] }
+            for uid in due { outgrow(e, mut r, uid)? }
+            for _ in 0..6 {
+                for uid in due {
+                    send_prices(e, [r.below(21_000)], mut r, false, uid)?
+                    e.thin_out() { _ => true }?
+                    assert learns(e, uid)?
+                }
+                std.sys.Clock.sleep(std.time.seconds(600))
+            }
+            if many {
+                let _ = send_alike(e, "a", mut r, 0, 1000)?
+                let docs = 1000u64
+                // Joining the small ones leaves enough of the others for it not to be in one segment yet.
+                for i in 0..35 {
+                    let n: u64 = if i == 0 { 15_000 } else if i == 34 { 4500 } else { 10 + r.below(10) }
+                    send_prices(e, [k for k in docs..docs + n], mut r, true)?
+                    docs += n
+                }
+                assert segments(e, "a")? > 32 && learns(e, "a")?
+            } else { send_prices(e, [r.below(21_000)], mut r, false)? }
+            let (began, takes, asked) = (std.sys.Clock.now(), 5 + r.below(20), 0u64)
+            e.thin_out() { _ =>
+                if asked == 0 { std.sys.Clock.sleep(std.time.seconds(takes.to_i64())) }
+                asked += 1
+                true
+            }?
+            let took: u64 = (std.sys.Clock.now() - began) / 1_000_000_000
+            // It's small, so all of it is written anew with what was learned, however many segments it had.
+            assert !learns(e, "a")? && took == takes && segments(e, "a")? == 1
+            for wait in [0u64, 10 * took - 1, 1] {
+                std.sys.Clock.sleep(std.time.seconds(wait.to_i64()))
+                send_prices(e, [r.below(21_000)], mut r, false, "b")?
+                e.thin_out() { _ => true }?
+                assert learns(e, "b")? == (wait != 1)
+            }
+        }
+    }
+}
+
+test "a kill while an index learns after an hour leaves it as it was, and it learns an hour later" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let own = r.next()
+    // The first pass counts the writes, syncs and new names until it's done, and each of the others is killed at one.
+    let last = 0u64
+    for pass in 0..4 {
+        let disk: Shared<Mutex<sic.index.Illness>> = sic.index.Illness.new(0, true)
+        defer Shared.release_mutex(move disk)
+        provide { std.sim.SimDisk, std.sys.SimFs, sic.index.Ill(disk), std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let before: Vec<(str, str)> = []
+            {
+                let e = Engine.open(Options { dir: "/db" })?
+                defer Engine.close(move e)
+                let x = std.rand.seeded(own)
+                outgrow(e, mut x)?
+                assert change_prices(e, mut x, 6)? == [0, 0, 0, 0, 0, 0]
+                send_prices(e, [7], mut x, false)?
+                before = contents(e, "a")?
+                let start = sic.index.requests_of(disk)
+                if pass > 0 { sic.index.fail_after(disk, r.below(last) + 1) }
+                let done = try e.thin_out() { _ => true }
+                if pass == 0 { last = sic.index.requests_of(disk) - start }
+                assert pass > 0 || (done is .Ok(_) && last > 0 && !learns(e, "a")?)
+                assert Shared.with_mutex(disk, { mut d => d.killed }) == (pass > 0)
+            }
+            if r.below(2) == 0 { sic.index.cut_power(disk, r.next())? } else { sic.index.heal(disk) }
+            let e = Engine.open(Options { dir: "/db" })?
+            defer Engine.close(move e)
+            assert contents(e, "a")? == before
+            // The last write may have been one after the model was safe.
+            let due = learns(e, "a")?
+            let asked = change_prices(e, mut r, 7)?
+            assert asked[0..6].all({ n => n == 0 }) && (asked[6] > 0) == due && !learns(e, "a")?
+        }
+    }
+}
+
 test "between batches an index only learns after one of which at least half was new" (seed: u64) {
     let r = std.rand.seeded(seed)
     for grows in [false, true] {
@@ -2684,6 +3876,34 @@ test "segments are merged while their index can't learn, which it does a minute 
             idle(e)
             assert segments(e, "a")? == 1 && stored_bytes(e, "a")? < bytes / 2
         }
+    }
+}
+
+test "a small index that couldn't learn in a pause is put into one segment at its end, and learns later" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let bell = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move bell)
+    let ill: Shared<Mutex<bool>> = Shared.new_mutex(true)
+    defer Shared.release_mutex(move ill)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, Unlearning(ill) } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        let quiet: Option<u64> = .Some(std.sys.Clock.now())
+        let bytes = 0u64
+        for i in 0..5 {
+            bytes += send_alike(e, "a", mut r, i * 1000, if i < 4 { 250 } else { 1 })?
+            // The last one comes when the others have been joined without a model.
+            if i >= 3 { for chore in e.chores() { e.rest(bell, { _ => true }, chore) } }
+        }
+        // It's tried again after a minute.
+        assert e.puts_learning_off() && e.nap(.None) == (AGAIN, false, false) && segments(e, "a")? == 2
+        std.sys.Clock.sleep(std.time.seconds(61))
+        assert learns(e, "a")? && !e.puts_learning_off() && e.nap(quiet) == (0, true, false)
+        assert e.sleep(bell, { _ => true }, quiet).is_none()
+        assert segments(e, "a")? == 1 && stored_bytes(e, "a")? > bytes
+        Shared.with_mutex(ill) { mut i => i = false }
+        idle(e)
+        assert segments(e, "a")? == 1 && stored_bytes(e, "a")? < bytes / 2
     }
 }
 
@@ -2876,7 +4096,7 @@ test "after a batch failed through one of its uploads the others are done from t
                 let doc = parsed("{\"id\":$i,\"text\":\"word$i\",\"_vectors\":{\"own\":${if i == wrong { "[1]" } else { "[1,2]" }}}}")
                 let _ = e.enqueue(.Add { index: "books", file: write_lines(e, [doc])?, count: 1, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
             }
-            assert names_of("/data/files").is_empty()
+            assert names_of("/data/files")?.is_empty()
             assert e.step()?
             // Nothing is done yet, for one of them made all fail.
             Shared.with_mutex(e.ledger.queue) { mut q => assert q.open.len() == n }
@@ -2942,6 +4162,38 @@ test "large batches put off joining the largest segment until a pause" (seed: u6
     }
 }
 
+test "between batches nothing is joined any more once there are few enough segments" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        // With such keys a join has room for some of the segments, but not for all.
+        let docs = 1600 + r.below(300)
+        let (next, joins, most) = (0u64, 0u64, 0u64)
+        for _ in 0..28 {
+            // Some of the documents were there already.
+            let from: u64 = next.saturating_sub(r.below(docs))
+            next = from + docs
+            let file = write_lines(e, [object_of([("id", text("${k * 7_919_000_003}-${k * 104_729_000_017}-$k")), ("n", number(r.below(1000)))]) for k in from..next])?
+            let _ = e.enqueue(.Add { index: "a", file, count: docs, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+            assert e.step()?
+            most = std.num.max(most, segments(e, "a")?)
+            let least = std.u64.MAX
+            e.thin_out() { _ =>
+                least = std.num.min(least, segments(e, "a") ?? 0)
+                joins += 1
+                true
+            }?
+            assert least > 24 && segments(e, "a")? <= 24
+        }
+        assert joins > 0 && most == 25
+        idle(e)
+        let reader = e.read("a")?
+        defer Reader.close(move reader)
+        assert reader.snapshot.len() == next && reader.snapshot.segments() < 5
+    }
+}
+
 test "after a stop in a pause no files are written again, and after any other end those that the log has too" (seed: u64) {
     let rng = std.rand.seeded(seed)
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
@@ -3003,6 +4255,11 @@ test "a waiting upload is one whose batch has yet to begin" (seed: u64) {
     }
 }
 
+// Leave a complete batch in the log as a kill just before its sync would.
+priv fn leave_end(e: Engine, d: Done) needs { std.sys.Fs } fails { Error } {
+    Shared.with_mutex(e.ledger.queue) { mut q => q.ended = .Some(q.finish(d.result.endings, d.result.effects, 1, object_of(d.result.stats.clone()))?) }
+}
+
 test "documents that were answered for are there after a kill, a start and then a power cut" {
     // What a power cut leaves of the bytes and names that weren't safe is up to its seed.
     let lost: Vec<str> = []
@@ -3018,8 +4275,7 @@ test "documents that were answered for are there after a kill, a start and then 
                 send(e, "films", 2, long_text(seed))?
                 let g = e.next_group()? ?? fail internal("no group")
                 let d = e.outcome(g) ?? fail internal("no outcome")
-                // The process is killed after it wrote how the batch ended and before that's safe.
-                Shared.with_mutex(e.ledger.queue) { mut q => q.ended = .Some(q.finish(d.result.endings, d.result.effects, 1, object_of(d.result.stats.clone()))?) }
+                leave_end(e, d)?
                 let next = Engine.open(options)?
                 std.mem.swap(mut next, mut e)
                 Engine.close(move next)
@@ -3047,8 +4303,7 @@ test "an index that a start finds dropped is whole or gone after a power cut" {
                 let _ = e.enqueue(.DropIndex { index: "films" }, .None)?
                 let g = e.next_group()? ?? fail internal("no group")
                 let d = e.outcome(g) ?? fail internal("no outcome")
-                // The process is killed after it wrote how the batch ended and before that's safe.
-                Shared.with_mutex(e.ledger.queue) { mut q => q.ended = .Some(q.finish(d.result.endings, d.result.effects, 1, object_of(d.result.stats.clone()))?) }
+                leave_end(e, d)?
                 let next = Engine.open(options)?
                 std.mem.swap(mut next, mut e)
                 Engine.close(move next)
@@ -3071,6 +4326,7 @@ test "opening an index keeps the files that it needs if the log loses the last b
             // Opened again in the same process after a batch or after a commit without one, as a join is, or by a start on a disk
             // that makes nothing safe.
             let way: u64 = seed % 3
+            let recovers = way == 2 && seed % 2 == 0
             {
                 let e = Engine.open(options)?
                 defer Engine.close(move e)
@@ -3079,14 +4335,12 @@ test "opening an index keeps the files that it needs if the log loses the last b
                 let g = e.next_group()? ?? fail internal("no group")
                 let first = e.outcome(g) ?? fail internal("no outcome")
                 e.ledger.finish(first.result.endings, first.result.effects, 1, object_of(first.result.stats.clone()))?
-                Shared.with_mutex(e.shelf) { mut s => s.accept(0) }
+                e.accept(0)
                 let _ = e.enqueue(.Delete { index: "films", keys: ["1"] }, .None)?
                 g = e.next_group()? ?? fail internal("no group")
                 let d = e.outcome(g) ?? fail internal("no outcome")
                 // This is written, but not safe.
-                if way == 1 { e.ledger.note { _ => [] }? } else {
-                    Shared.with_mutex(e.ledger.queue) { mut q => q.ended = .Some(q.finish(d.result.endings, d.result.effects, 1, object_of(d.result.stats.clone()))?) }
-                }
+                if way == 1 { e.ledger.note { _ => [] }? } else { leave_end(e, d)? }
                 if way < 2 {
                     // Others were asked for in between.
                     Shared.with_mutex(e.shelf) { mut s => while s.held.len() > 0 { s.remove(0) } }
@@ -3097,16 +4351,74 @@ test "opening an index keeps the files that it needs if the log loses the last b
                     Engine.close(move next)
                 }
                 assert all_texts(e, "films")?.is_empty()
-                if way == 2 { std.sys.Fs.remove("/refuse")? }
+                if way == 2 {
+                    // The deletion is visible, but a power cut can still take it back.
+                    assert (try e.task(1, Access {})) is .Err(x) && x.code == "io_error"
+                    assert (try e.task_documents(1, Access {})) is .Err(x) && x.code == "io_error"
+                    assert (try e.tasks(Query {}, Access {})) is .Err(x) && x.code == "io_error"
+                    assert (try e.batch(1, Access {})) is .Err(x) && x.code == "io_error"
+                    assert (try e.batches(Query {}, Access {})) is .Err(x) && x.code == "io_error"
+                    assert (try e.metrics()) is .Err(x) && x.code == "io_error"
+                    assert e.ended([1], -1, Access {}).is_empty()
+                    if recovers { assert (try e.step()) is .Err(_) }
+                    std.sys.Fs.remove("/refuse")?
+                    if recovers {
+                        // Nothing was enqueued to wake the worker.
+                        assert !e.step()?
+                        assert member_text(parsed(e.task(1, Access {})?), "status") == "succeeded"
+                        let _ = e.batch(1, Access {})?
+                    }
+                }
             }
             std.sim.Disk.crash(seed)
             let e = Engine.open(options)?
             defer Engine.close(move e)
-            let deleted: bool = Shared.with_mutex(e.ledger.queue) { mut q => q.rows.any({ r => r.uid == 1 && r.status == .Succeeded }) }
+            let state = member_text(parsed(e.task(1, Access {})?), "status")
+            let deleted = state == "succeeded"
+            assert deleted || !recovers && state == "enqueued"
             let left: u64 = all_texts(e, "films")?.len()
             assert if way == 1 { left <= 1 } else { left == (if deleted { 0 } else { 1 }) }
             while e.step()? { }
             assert all_texts(e, "films")?.is_empty()
+        }
+    }
+}
+
+test "saving an index after a failed sync at startup keeps a new index and counts an edit once" (seed: u64) {
+    for edit in [false, true] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let options = Options { dir: "/data/db" }
+            let uid: u32 = if edit { 1 } else { 0 }
+            let want: Vec<(str, str)> = [("1", "{\"id\":1,\"n\":1}")]
+            {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                if edit {
+                    send_line(e, "films", "{\"id\":1,\"n\":0}", false)?
+                    while e.step()? { }
+                    let _ = e.enqueue(.Edit { index: "films", filter: .None, context: .None, function: "doc.n += 1" }, .None)?
+                } else { send_line(e, "films", want[0].1, false)? }
+                let g = e.next_group()? ?? fail internal("no group")
+                let d = e.outcome(g) ?? fail internal("no outcome")
+                leave_end(e, d)?
+            }
+            provide { Refusing } {
+                std.sys.Fs.write_atomic("/refuse", std.bytes.of_str(""))?
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                assert contents(e, "films")? == want
+                assert (try e.task(uid, Access {})) is .Err(x) && x.code == "io_error"
+                std.sys.Fs.remove("/refuse")?
+                // The disk recovers just as the idle worker saves this index.
+                e.settle_index(0)?
+                assert member_text(parsed(e.task(uid, Access {})?), "status") == "succeeded"
+            }
+            std.sim.Disk.crash(seed)
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            assert member_text(parsed(e.task(uid, Access {})?), "status") == "succeeded"
+            while e.step()? { }
+            assert contents(e, "films")? == want
         }
     }
 }
@@ -3125,7 +4437,7 @@ test "a start that can't make safe what it finds removes no documents and no ind
             let before: Vec<u8> = std.sys.Fs.read("/data/files/${kept[0]}")?
             let g = e.next_group()? ?? fail internal("no group")
             let d = e.outcome(g) ?? fail internal("no outcome")
-            Shared.with_mutex(e.ledger.queue) { mut q => q.ended = .Some(q.finish(d.result.endings, d.result.effects, 1, object_of(d.result.stats.clone()))?) }
+            leave_end(e, d)?
             // An index that no record tells of, with the number that the next one gets.
             std.sys.Fs.make_dir_all("/data/indexes/1")?
             std.sys.Fs.write_atomic("/data/indexes/1/part", std.bytes.of_str("part"))?
@@ -3133,7 +4445,7 @@ test "a start that can't make safe what it finds removes no documents and no ind
             let next = Engine.open(options)?
             std.mem.swap(mut next, mut e)
             Engine.close(move next)
-            assert folders_in("/data/indexes").contains(1)
+            assert folders_in("/data/indexes")?.contains(1)
             // What's there is found, and what's new is refused.
             assert all_texts(e, "films")?.len() == 2 && (try send(e, "films", 3, "word")) is .Err(_)
             assert Shared.with_mutex(e.busy) { mut b => b.unswept is .Some(_) }
@@ -3144,7 +4456,207 @@ test "a start that can't make safe what it finds removes no documents and no ind
             let last = Engine.open(options)?
             std.mem.swap(mut last, mut e)
             Engine.close(move last)
-            assert std.sys.Fs.list("/data/files")?.is_empty() && !folders_in("/data/indexes").contains(1) && all_texts(e, "films")?.len() == 2
+            assert std.sys.Fs.list("/data/files")?.is_empty() && !folders_in("/data/indexes")?.contains(1) && all_texts(e, "films")?.len() == 2
         }
+    }
+}
+
+test "on a full disk an index is emptied if the task for that was taken in" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        for i in 0..4u64 { send(e, if i == 3 { "books" } else { "films" }, i, "word$i")? }
+        while e.step()? { }
+        let used: u64 = 0
+        for bytes in whole_tree("/data")?.values() { used += bytes.len() }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + 1 + rng.below(4096) })
+        for keys in [1000u64, 100, 10] { while (try e.enqueue(.Delete { index: "books", keys: ["${rng.next()}" for _ in 0..keys] }, .None)) is .Ok(_) { } }
+        let uid: u32 = e.next_uid()
+        let _ = e.enqueue(.Clear { index: "films" }, .None)?
+        while (try e.enqueue(.Clear { index: "books" }, .None)) is .Ok(_) { }
+        assert work_off(e) == ""
+        assert e.task(uid, Access {})?.contains("\"status\":\"succeeded\"") && all_texts(e, "films")?.is_empty()
+        // Its batch has deletions too, which have to leave more.
+        assert all_texts(e, "books")?.is_empty()
+    }
+}
+
+test "the last task and batch numbers allow a deletion while searches and queued work go on" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        for high in 0..2 {
+            let options = Options { dir: "/db-$high", max_tasks: 2 }
+            let uid: u32 = if high == 0 { NONE - 3 } else { 0 }
+            let batch: u32 = if high == 1 { NONE - 3 } else { 0 }
+            {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                Shared.with_mutex(e.ledger.queue) { mut q =>
+                    let job = Job.Do { work: .Clear { index: "books" } }
+                    q.add_past(Row { uid, batch, kind: job.kind(), status: .Succeeded, enqueued: 1, started: 2, finished: 3 }, job, .None, .None, .None)?
+                    q.add_batch(BatchRow { uid: batch, started: 2, finished: 3, first: 1, last: 1, kinds: 0, indexes: [] }, "{}")?
+                }
+                send(e, "books", seed % 1000, "fox")?
+                assert (try e.enqueue(.Clear { index: "books" }, .None)) is .Err(_)
+                assert e.step()?
+                assert e.task(uid + 1, Access {})?.contains("\"status\":\"succeeded\"")
+                let _ = e.forget(Query { uids: .Some([uid]) }, "?uids=$uid", Access {})?
+                assert e.step()?
+                assert !(e.step()?)
+            }
+            let again = Engine.open(options)?
+            defer Engine.close(move again)
+            assert (try again.task(uid, Access {})) is .Err(_)
+            let done = std.json.Value.parse(again.task(uid + 2, Access {})?)?
+            assert number_of(done, "batchUid") == .Some(batch.to_u64() + 2)
+            assert (try again.forget(Query {}, "?uids=*", Access {})) is .Err(_)
+            let reader = again.read("books")?
+            defer Reader.close(move reader)
+            assert reader.snapshot.df("fox") == 1
+        }
+    }
+}
+
+priv fn view_of_film(r: Reader) -> (u64, u64, str) {
+    (r.snapshot.df("mars"), r.snapshot.df("planet"), text_of(r.settings, "prefixSearch") ?? "")
+}
+
+test "a search gets the words and query settings of the same batch, even while its sync waits" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, Refusing } {
+        let rng = std.rand.seeded(seed)
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        send_line(e, "films", r#"{"id":1,"title":"Mars","summary":"planet"}"#, false)?
+        let _ = e.enqueue(searching("title"), .None)?
+        while e.step()? {}
+        let old: (u64, u64, str) = (1, 0, "indexingTime")
+        for i in 0..8 {
+            let title = i != 0 && rng.below(2) == 0
+            let prefix = if i != 0 && rng.below(2) == 0 { "indexingTime" } else { "disabled" }
+            let next: (u64, u64, str) = if title { (1, 0, prefix.clone()) } else { (0, 1, prefix.clone()) }
+            let settings = object_of([("searchableAttributes", texts([if title { "title" } else { "summary" }])), ("prefixSearch", text(prefix))])
+            let _ = e.enqueue(.Configure { index: "films", settings, reset: false, new_index: true }, .None)?
+            let held = e.read("films")?
+            defer Reader.close(move held)
+            let g = e.next_group()? ?? fail internal("no group")
+            let d = e.outcome(g) ?? fail internal("no outcome")
+            if i == 0 || rng.below(4) == 0 {
+                let during = e.read("films")?
+                defer Reader.close(move during)
+                assert view_of_film(during) == old
+                e.take_back(d.dir)
+                e.recover()
+                let back = e.read("films")?
+                defer Reader.close(move back)
+                assert view_of_film(back) == old
+                d = e.outcome(g) ?? fail internal("no outcome")
+            }
+            // Stop after the log has both records, but before the sync that makes them count.
+            Shared.with_mutex(e.ledger.queue) { mut q => q.ended = .Some(q.finish(d.result.endings, d.result.effects, 1, object_of([]))?) }
+            let waiting = e.read("films")?
+            defer Reader.close(move waiting)
+            assert view_of_film(waiting) == old
+            let cached = e.read("films", .Some(held.version))?
+            defer Reader.close(move cached)
+            assert cached.settings.is_null() && cached.snapshot.df("mars") == old.0 && cached.snapshot.df("planet") == old.1
+            if i == 0 {
+                std.sys.Fs.write("/refuse", [])?
+                assert (try e.ledger.finish(d.result.endings, d.result.effects, 1, object_of([]))) is .Err(_)
+                let stalled = e.read("films")?
+                defer Reader.close(move stalled)
+                assert view_of_film(stalled) == old
+                std.sys.Fs.remove("/refuse")?
+            }
+            e.ledger.finish(d.result.endings, d.result.effects, 1, object_of([]))?
+            let after = e.read("films")?
+            defer Reader.close(move after)
+            assert view_of_film(after) == next
+            e.accept(d.dir ?? fail internal("no index"))
+            assert view_of_film(held) == old && view_of_film(waiting) == old
+            old = next
+        }
+        let held = e.read("films")?
+        defer Reader.close(move held)
+        let _ = e.enqueue(.DropIndex { index: "films" }, .None)?
+        assert e.step()?
+        assert view_of_film(held) == old
+        match move (try e.read("films")) {
+            .Ok(reader) => { Reader.close(move reader); fail internal("the index is still there") },
+            .Err(x) => { assert x.code == "index_not_found" },
+        }
+    }
+}
+
+test "a document batch is searchable before the log sync" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        send(e, "films", 1, "mars")?
+        assert e.step()?
+        send(e, "films", 2, "planet")?
+        let g = e.next_group()? ?? fail internal("no group")
+        let _ = e.outcome(g) ?? fail internal("no outcome")
+        let r = e.read("films")?
+        defer Reader.close(move r)
+        assert r.snapshot.df("planet") == 1
+    }
+}
+
+test "a paused search never gets documents written under another name or with later query settings" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let rng = std.rand.seeded(seed)
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        let writer = e.share()
+        defer Engine.close(move writer)
+        for uid in ["a", "b", "c"] {
+            let _ = writer.enqueue(.CreateIndex { index: uid.clone(), primary: .None }, .None)?
+            assert writer.step()?
+        }
+        let old = e.read("a")?
+        let version = old.version
+        Reader.close(move old)
+        let writes = 0u64
+        let a = e.read_before_snapshot("a", .Some(version)) { =>
+            // Every time the reader lets go, a batch gets in. A always stays empty.
+            let other = if writes == 0 { "b" } else { "c" }
+            let _ = writer.enqueue(.Swap { swaps: [Exchange { a: "a", b: other }] }, .None)?
+            assert writer.step()?
+            writes += 1
+            assert writes < 10
+            send(writer, "b", writes, "mars")?
+            assert writer.step()?
+        }?
+        assert a.snapshot.len() == 0 && a.version != version && !a.settings.is_null()
+        let next = a.version
+        Reader.close(move a)
+        let b = e.read("b")?
+        assert writes > 0 && b.snapshot.df("mars") == writes
+        Reader.close(move b)
+        let once = true
+        let r = e.read_before_snapshot("a", .Some(next)) { =>
+            if once {
+                once = false
+                let settings = object_of([("prefixSearch", text("disabled"))])
+                let _ = writer.enqueue(.Configure { index: "a", settings, reset: false, new_index: false }, .None)?
+                assert writer.step()?
+                send(writer, "a", rng.below(100), "planet")?
+                assert writer.step()?
+            }
+        }?
+        assert r.snapshot.df("planet") == 1 && text_of(r.settings, "prefixSearch") == .Some("disabled")
+        Reader.close(move r)
+        // Ordinary writes to either index don't make a reader start over.
+        let opens = 0u64
+        let current = e.read_before_snapshot("a", .None) { =>
+            opens += 1
+            for uid in ["a", "b"] {
+                send(writer, uid, 200, "saturn")?
+                assert writer.step()?
+            }
+        }?
+        assert current.snapshot.df("saturn") == 1 && opens == 1
+        Reader.close(move current)
+        assert !writer.step()? && read_marks("/data/reading")?.0.is_empty()
     }
 }

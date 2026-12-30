@@ -20,7 +20,8 @@ defer sic.tasks.Engine.close(move e)
 - `e.share() -> Engine` for another thread, `Engine.close(move e)` once per handle.
 - `e.work(room: (u64) -> bool)` does the tasks and returns after `e.stop()`. Call it once, on a thread of its own with its
   own handle. It needs `Net` and `std.Log` as well. `room` tells whether the disk has room for so many bytes, for which there's
-  `e.has_room(bytes)`.
+  `e.has_room(bytes)`. If there's none for a merge, it's tried again every minute. The log says so once, and again when another size
+  is needed.
 - `e.stop()` gives up the current batch, which is done again after the next start.
 
 No call waits for a task, and none but `work` and `Engine.open` needs `Tasks`. Reads take a lock only long
@@ -62,7 +63,8 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 - `e.indexes(offset: u64, limit: u64, a: Access) -> str`, `e.index(uid: str) -> str`
 - `e.stats(a: Access, human: bool, parts: bool) -> str`, `e.index_stats(uid: str, human: bool, parts: bool) -> str`, where `human`
   stands for `sizeFormat=human` and `parts` for `showInternalDatabaseSizes=true`. For one index `parts` also gives
-  `segmentsToMerge`, the bytes that are merged next. `isIndexing` doesn't tell about merging, as in Meilisearch.
+  `segmentsToMerge`, the bytes that are merged next, without those of small indexes that only wait for a long pause to be put into one
+  segment. `isIndexing` doesn't tell about merging, as in Meilisearch.
 - `e.settings(uid: str) -> std.json.Value`: all of them, with defaults and hidden secrets, in the order
   of `GET /indexes/{uid}/settings`, without those of features that are off. A sub-route answers with one
   member.
@@ -127,8 +129,9 @@ was. An index that lost its manifest or folder fails by itself: every request an
 
 When a sync fails, the system may drop what it was to write and call the next sync a success. So nothing is synced twice:
 what wasn't safe yet is written again first, the log from memory, and the small commits of an index from the log. If that
-fails too, new tasks and changes are refused until it succeeds, and searches go on. A request that was refused because its
-own sync failed may be done nevertheless.
+fails too, new tasks and changes are refused until it succeeds, and searches go on. If a start finds a batch that the disk
+won't confirm, reading tasks, batches or metrics returns `io_error` until the log is safe. The worker tries again even
+when the queue is empty. A request that was refused because its own sync failed may be done nevertheless.
 
 `Options.broke_down` tells a start that the last run ended by itself. A task that was there twice when that happened fails.
 The indexes that were open then are read through and compared with their checksums, see [doubts.blood](doubts.blood). A file
@@ -147,7 +150,13 @@ they stop, and its segments are merged meanwhile.
 
 A load may bring no pauses at all. An index that has nine times as many documents as when it last learned then learns between two
 large tasks, which can take ten seconds. It only does so after one that made it grow, by at least half as many documents as the task wrote.
-Changes to documents that are there, such as prices, don't wait for it.
+Up to 100,000 documents are then written anew with what it has learned, all in one segment.
+Changes to documents that are there, such as prices, don't wait for it, unless the index has been due for an hour without a pause that
+was long enough. Then it learns once between two tasks, whatever they are. Searches go on meanwhile, and new tasks are taken and wait.
+After such a stop no index learns between tasks for ten times as long as it took. If learning fails, the next try is an hour
+later. The hour begins anew when the server starts. If the server went down by itself while an index learned, it was perhaps short
+of memory. Then that index doesn't learn again until somebody starts the server, or it might go down every hour. After three such
+ends in a row a start doesn't help either, until the file `joining` in the index's folder is removed.
 
 ## Webhooks and exports
 
@@ -156,7 +165,7 @@ own, each of which sends one request at a time. One that doesn't answer keeps no
 
 ## Checks
 
-They need a Meilisearch 1.60.1. Every one takes `--seed` and prints what differs.
+They need a Meilisearch 1.60.2. Every one takes `--seed` and prints what differs.
 
 - `conformance/tasks/both.py MEILISEARCH SIC`: random tasks, with everything that comes of them. `--vectors`, `--dumps` and `--kill` add those.
 - `conformance/tasks/keys.py MEILISEARCH SIC`: what keys and tenant tokens may do.

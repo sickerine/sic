@@ -31,7 +31,7 @@ test "uneven runs settle together without pulling a large run into every edit" (
             let id = r.below(n)
             b.put("{\"id\":$id,\"title\":\"pine\"}")
             let _ = store.write(b, 4 << 20)?
-            assert !store.merge(4 << 20)?
+            assert !store.merge_with_room(4 << 20, std.sync.WaitFlag.new(), { _ => true }, false, true, false, .First, false)?
             let after = store.snapshot()?
             defer Snapshot.close(move after)
             assert before.df("oak") == n && after.df("oak") == n - 1
@@ -220,6 +220,70 @@ test "compaction keeps the last version in number order across overlapping runs"
     }
 }
 
+priv fn some_shape(mut r: std.rand.Rng) -> str {
+    let (x, y) = (r.unit() * 340.0 - 170.0, r.unit() * 160.0 - 80.0)
+    // Some numbers aren't whole tenmillionths, and are kept in another way.
+    if r.below(2) == 0 { x = x.round() / 4.0; y = y.round() / 4.0 }
+    match r.below(3) {
+        0 => "{\"type\":\"Point\",\"coordinates\":[$x,$y]}"
+        1 => "{\"type\":\"LineString\",\"coordinates\":[[$x,$y],[${x + 3.5},${y - 2.25}]]}"
+        _ => "{\"type\":\"Polygon\",\"coordinates\":[[[$x,$y],[${x + 2.5},$y],[${x + 1.0},${y + 4.75}],[$x,$y]]]}"
+    }
+}
+
+test "segments with shapes are joined, and have those of the documents left as if they came at once" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let settings = Settings { searchable: ["text"], filterable: ["_geojson"] }
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let (n, writes) = (0u64, 4 + r.below(12))
+        // Without updates no segment lies between the rows of another.
+        let updates = r.below(2) == 0
+        for part in 0..writes {
+            let b = Batch.new()
+            if part == 0 { b.settings = .Some(settings.clone()) }
+            let bare = r.below(6) == 0
+            for _ in 0..8 + r.below(30) {
+                let shape = if bare || r.below(4) == 0 { "" } else { ",\"_geojson\":${some_shape(mut r)}" }
+                b.put("{\"id\":$n,\"text\":\"oak $n\"$shape}")
+                n += 1
+            }
+            for _ in 0..r.below(12) {
+                let id = r.below(n)
+                match r.below(3) {
+                    0 => b.delete("$id")
+                    1 => b.put("{\"id\":$id,\"text\":\"elm\",\"_geojson\":${some_shape(mut r)}}")
+                    _ => if updates { b.update("{\"id\":$id,\"_geojson\":${some_shape(mut r)}}") }
+                }
+            }
+            let _ = store.write(b, 4 << 20)?
+        }
+        while store.merge(4 << 20)? {}
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.segments() < writes
+        let compared = 0u64
+        for i in 0..s.segments() {
+            let seg = s.segment(i)
+            // One that wasn't joined still has the shapes of removed documents.
+            if seg.removed().len() > 0 { continue }
+            let fresh = Store.open("fresh$i")?
+            defer Store.close(move fresh)
+            let b = Batch.new()
+            b.settings = .Some(settings.clone())
+            for row in 0..seg.docs { b.put(s.document(seg.global(row))? ?? fail damaged("document")) }
+            let _ = fresh.write(b, 4 << 20)?
+            let once = fresh.snapshot()?
+            defer Snapshot.close(move once)
+            assert once.segments() == 1
+            assert seg.attachment(SHAPES) == once.segment(0).attachment(SHAPES)
+            compared += 1
+        }
+        assert compared > 0
+    }
+}
+
 test "the remainder of a partial merge can join the next write" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed)
@@ -314,13 +378,13 @@ test "full segments are joined once more, and come out as from one large join" (
                 assert !store.merge_with_room(memory, std.sync.WaitFlag.new(), { _ => true }, true)?
             }
             // All of them, without the model of their records.
-            let all = before.unmerged(16 << 20)
-            assert all > before.stored() / 10 * 9 && before.unmerged(memory) == all
-            assert before.unmerged(memory, true) == if memory < 16 << 20 { 0 } else { all }
+            let all = before.unmerged(16 << 20)?
+            assert all > before.stored() / 10 * 9 && before.unmerged(memory)? == all
+            assert before.unmerged(memory, true)? == if memory < 16 << 20 { 0 } else { all }
             assert store.merge(memory)?
             let after = store.snapshot()?
             defer Snapshot.close(move after)
-            assert after.unmerged(memory) == 0
+            assert after.unmerged(memory)? == 0
             assert after.segments() == 1 && after.len() == before.len() && after.df("oak") == before.df("oak")
             check_prefix(after, "oa", Window { start: 0, end: 256 })
             let out = std.bytes.Bytes.new()
@@ -393,11 +457,12 @@ test "what's left to join is told until there's nothing" (seed: u64) {
         if large && r.below(2) == 0 { while store.merge(32 << 20)? {} }
         let learned = false
         loop {
-            let s = store.snapshot()?
-            let (left, all) = (s.unmerged(memory), s.stored())
-            let before = [(p.id, p.bytes) for p in s.state.info.pieces]
-            Snapshot.close(move s)
-            assert store.merge(memory)? == (left > 0)
+            let (left, all, before) = {
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                (s.unmerged(memory)?, s.stored(), [(p.id, p.bytes) for p in s.state.info.pieces])
+            }
+            assert store.merge_with_room(memory, std.sync.WaitFlag.new(), { _ => true }, false, true, false, .First, false)? == (left > 0)
             if left == 0 { break }
             let kept = segments_of(store)
             let gone = 0u64
@@ -454,6 +519,164 @@ test "the room for columns only counts in a join where the columns take the most
     assert lists.most(8) == 122
 }
 
+test "columns made at the same time never take more than the largest one may" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..200 {
+        let room = 1 + r.below(1000)
+        let columns: Vec<Planned> = []
+        for f in 0..1 + r.below(12) {
+            let (join, size) = (r.below(300), r.below([10u64, 300, 3000][r.below(3)]))
+            columns.push(Planned { field: f.to_u16(), join, parts: size + r.below(size + 1), whole: join + size + r.below(size + 1) })
+        }
+        let most = most_for(columns, room)
+        let done = 0u64
+        while done < columns.len() {
+            let (n, large) = beside(columns[done..], room, most)
+            assert n > 0
+            // While values get their places, and once the large one is written.
+            let (all, then) = (0u64, 0u64)
+            for i in 0..n {
+                let c: view Planned = columns[done + i]
+                all += if large == .Some(i) { c.join } else { c.whole }
+                if large is .Some(l) { then += if i == l { c.join + std.num.min(c.parts, room) } else if i > l { c.whole } else { 0 } }
+                // None is more expensive than the one that's written while it's made.
+                if large is .Some(l) { assert columns[done + l].whole >= c.whole }
+            }
+            assert all <= most && then <= most
+            done += n
+        }
+        assert done == columns.len()
+    }
+    // What fits is made whole. A large one leaves room for small ones on both sides of it.
+    let some: [Planned] = [Planned { field: 0, join: 1, parts: 9, whole: 10 }, Planned { field: 1, join: 50, parts: 60, whole: 200 },
+        Planned { field: 2, join: 1, parts: 9, whole: 20 }, Planned { field: 3, join: 1, parts: 9, whole: 20 }]
+    assert beside(some[..1], 100, 150) == (1, .None)
+    assert beside(some, 100, 150) == (4, .Some(1)) && beside(some, 100, 149) == (3, .Some(1)) && beside(some, 100, 250) == (4, .None)
+    // Until it's written the ones before it take room too.
+    let two: [Planned] = [Planned { field: 0, join: 1, parts: 80, whole: 90 }, Planned { field: 1, join: 50, parts: 20, whole: 200 }]
+    assert beside(two, 100, 140) == (2, .Some(1)) && beside(two, 100, 139) == (1, .None)
+}
+
+test "columns of fields that hardly any row has are counted with all rows of the join" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let names = ["late $k" for k in 0..1000]
+        let filters = names.clone()
+        filters.push("kind")
+        let n = 0u64
+        // No row of the first segment has any column. Only the last two documents have the late fields, with one value, several or a null.
+        for part in 0..3 {
+            let b = Batch.new()
+            if part == 0 { b.settings = .Some(Settings { searchable: ["none"], filterable: filters.clone() }) }
+            for _ in 0..[20000u64, 9000, 3000][part] + r.below(1000) {
+                b.put(if part == 0 { "{\"id\":$n}" } else { "{\"id\":$n,\"kind\":${r.below(3)}}" })
+                n += 1
+            }
+            if part == 2 {
+                for k in 0..2u64 {
+                    let some = ["\"$name\":${["1", "[2,3,4]", "null", "[]"][if r.below(4) == 0 { r.below(4) } else { 0 }]}" for name in names]
+                    b.put("{\"id\":${n + k},${std.text.join(some, ",")}}")
+                }
+                n += 2
+            }
+            let _ = store.write(b, 256 << 20)?
+        }
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        let st: view Generation = s.state
+        let end = st.info.pieces.len()
+        assert end == 3
+        let mixed = crossed(st.info.pieces)
+        let (numbers, runs): (Vec<NewRows>, Vec<Stretch>) = ([], [])
+        assert st.number_rows(0, mixed, mut numbers, mut runs, { => false })?
+        let bell = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move bell)
+        let columns = st.planned(0, end, row_count(runs))?
+        assert columns.len() > 1000
+        // A bit for each document says whether it has a value, and stays while others are made.
+        let bits = 8 * words_for(row_count(runs))
+        let held: Vec<u64> = []
+        for c in columns {
+            let made = Draft {}
+            assert st.column_merge(0, end, runs, c.field, bell).write(1 << 30, mut made) { _ => true }
+            held.push(made.len() + bits)
+            assert c.join >= bits && c.whole >= c.join + made.len()
+        }
+        let cost = JoinCost {}
+        for i in 0..end { cost.add(st.join_memory(i, mixed[i], [])) }
+        for room in [1u64 << 16, 1 << 20, 1 << 24] {
+            let most = most_for(columns, room)
+            assert most <= cost.column + room && cost.column + room <= cost.most(room)
+            let next = 0u64
+            while next < columns.len() {
+                let (k, large) = beside(columns[next..], room, most)
+                let all = 0u64
+                for i in next..next + k { all += if large == .Some(i - next) { bits } else { held[i] } }
+                assert all <= most
+                next += k
+            }
+        }
+    }
+}
+
+test "columns made at the same time are the ones that are made alone" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let n = 0u64
+        for part in 0..3 {
+            let b = Batch.new()
+            if part == 0 { b.settings = .Some(Settings { searchable: ["none"], filterable: ["kind", "year", "name", "last"] }) }
+            for _ in 0..5000 + r.below(1000) {
+                b.put("{\"id\":$n,\"kind\":\"k${r.below(7)}\",\"year\":${1900 + r.below(120)},\"name\":[\"Name ${r.below(1 << 40)}\",\"n${r.below(9000)}\"]${if n % 3 == 0 { ",\"last\":$n" } else { "" }}}")
+                n += 1
+            }
+            let _ = store.write(b, 256 << 20)?
+        }
+        let gone = Batch.new()
+        for _ in 0..r.below(400) { gone.delete("${r.below(n / 2)}") }
+        let _ = store.write(gone, 256 << 20)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        let st: view Generation = s.state
+        let end = st.info.pieces.len()
+        let (numbers, runs): (Vec<NewRows>, Vec<Stretch>) = ([], [])
+        assert st.number_rows(0, crossed(st.info.pieces), mut numbers, mut runs, { => false })?
+        let bell = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move bell)
+        let columns = st.planned(0, end, row_count(runs))?
+        let alone = std.bytes.Bytes.new()
+        for c in columns {
+            let made = Draft {}
+            assert st.column_merge(0, end, runs, c.field, bell).write(1 << 30, mut made) { _ => true }
+            alone.push_bytes(made.bytes)
+        }
+        let large = false
+        for memory in [1u64 << 20, 1 << 30] {
+            let room = column_room(memory)
+            let next = 0u64
+            while next < columns.len() {
+                let (k, which) = beside(columns[next..], room, most_for(columns, room))
+                if which is .Some(_) { assert k > 1 && memory == 1 << 20; large = true }
+                next += k
+            }
+            let out = Output.new(std.sys.AtomicFile.create("out", 420)?)
+            let made = try st.combine_columns(0, end, runs, memory, bell, { => false }, mut out)
+            let checked = try out.check()
+            std.sys.AtomicFile.commit(out.into_file())?
+            assert checked is .Ok(_)
+            let size = made? ?? 0
+            let bytes: Vec<u8> = std.sys.Fs.read("out")?
+            // After them there's the list of where each is.
+            assert size > alone.len() && bytes[..alone.len()] == alone.view_of()
+        }
+        assert large
+    }
+}
+
 test "while more is to come records are copied seldom, and segments don't pile up" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         // Everything fits into one segment, or only three or four writes do.
@@ -493,11 +716,83 @@ test "while more is to come records are copied seldom, and segments don't pile u
                 while store.merge(256 << 20)? {}
                 let s = store.snapshot()?
                 defer Snapshot.close(move s)
-                // A few small ones may stay beside a large one.
-                assert s.segments() <= 4 && s.len() == n
+                assert s.segments() == 1 && s.len() == n
             }
             assert copied[1] > 0
             if !tight { assert copied[1] * 4 < copied[0] * 3 }
+        }
+    }
+}
+
+/// Joins as long as there's something to join in a pause, or between batches, and returns how many documents were copied.
+priv fn join_all(store: Store, full: bool) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let copied = 0u64
+    loop {
+        let before = segments_of(store)
+        if !store.merge_with_room(256 << 20, std.sync.WaitFlag.new(), { _ => true }, false, full, false, .First, false)? { return copied }
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        for p in s.pieces() { if !before.contains(p.id) { copied += p.docs.to_u64() } }
+    }
+}
+
+test "in a pause no segment stays before a larger one, and that copies no document more than twice as well" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let (copied, written): ([u64; 2], u64) = ([0, 0], 0)
+        let there: Map<u64, bool> = Map.new()
+        for way in 0..2u64 {
+            let r = std.rand.seeded(seed)
+            let store = Store.open("db$way")?
+            defer Store.close(move store)
+            let n = 0u64
+            for _ in 0..2 + r.below(12) {
+                let b = Batch.new()
+                for _ in 0..1 + r.below([4u64, 60, 1500][r.below(3)]) {
+                    // Some take the place of others.
+                    let id = if n > 0 && r.below(4) == 0 { r.below(n) } else { n += 1; n - 1 }
+                    there.insert(id, true)
+                    b.put("{\"id\":$id,\"text\":\"word${r.below(500)}\"}")
+                    if way == 0 { written += 1 }
+                }
+                let _ = store.write(b, 16 << 20)?
+                copied[way] += join_all(store, way == 1)?
+                if way == 0 { continue }
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                let least = std.u32.MAX
+                for p in s.pieces() {
+                    assert p.docs <= least
+                    least = p.docs
+                }
+            }
+            while store.merge(256 << 20)? {}
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.segments() == 1 && s.len() == there.len()
+        }
+        assert copied[1] <= copied[0] + 2 * written
+    }
+}
+
+test "all of an index is joined for a single new document as long as it has up to 100,000" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let memory: u64 = 1 << 30
+        for docs in [100_000u64, 100_001] {
+            let store = Store.open("db$docs")?
+            defer Store.close(move store)
+            for (from, to) in [(0u64, docs - 1), (docs, docs + 1)] {
+                let b = Batch.new()
+                for i in from..to { b.put("{\"id\":$i}") }
+                let _ = store.write(b, memory)?
+            }
+            let small = docs == 100_000
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.segments() == 2 && s.len() == docs && s.scattered(memory) == if small { s.stored() } else { 0 }
+            while store.merge(memory)? {}
+            let joined = store.snapshot()?
+            defer Snapshot.close(move joined)
+            assert joined.segments() == if small { 1 } else { 2 }
         }
     }
 }

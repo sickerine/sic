@@ -1,4 +1,4 @@
-"""Compare Blood against a disposable Meilisearch 1.60.1, including every score."""
+"""Compare Blood against a disposable Meilisearch 1.60.2, including every score."""
 import argparse
 import collections
 import itertools

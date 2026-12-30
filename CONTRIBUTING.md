@@ -1,6 +1,6 @@
 # Contributing
 
-sic is an experiment and changes every day. What helps most is a search that gives another answer than Meilisearch 1.60.1, or one that's slower than it should be. There's [a form for each](https://github.com/sickerine/sic/issues/new/choose).
+sic is an experiment and changes every day. What helps most is a search that gives another answer than Meilisearch 1.60.2, or one that's slower than it should be. There's [a form for each](https://github.com/sickerine/sic/issues/new/choose).
 
 Please open an issue before you write a larger change, so that nobody does the same work twice.
 
