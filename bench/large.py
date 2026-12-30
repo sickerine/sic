@@ -254,9 +254,9 @@ def difference(a, b):
     return "only _formatted" if plain[0] == plain[1] else "other fields"
 
 
-def compared(servers, stores, work, asked, settings, turn, without=None):
-    """One round: what both take for each question, and where they answer differently."""
-    for store in dict.fromkeys(stores):
+def compared(servers, stores, work, asked, settings, turn, without=None, fill=True):
+    """One round: what both take for each question, and where they answer differently. `fill` reads the stores into memory first, which has to have room."""
+    for store in dict.fromkeys(stores if fill else ()):
         for path in glob.glob(store + "/**", recursive=True):
             if os.path.isfile(path):
                 with open(path, "rb", buffering=0) as f:

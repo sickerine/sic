@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Is one build of sic as good as the one it's based on, among 10.3 million papers? Counts, replies and cold searches, in one table.
+
+    candidate.py WORK BASE NEW PAPERS [--stores FOLDER] [--load] [--cores N] [--minutes N] [--each N] [--records N]
+
+BASE and NEW are server programs, best with their commit as file name. PAPERS has the packed files that openalex.py --sample makes. Everything is
+written to WORK, which has to be on a disk of this computer. FOLDER keeps the store that BASE loaded, so that the next candidate on the same base
+doesn't load it again: only the three newest stay.
+
+1. BASE loads the papers, unless FOLDER has its store. NEW searches the same store. It loads its own if it writes another format or can't open that of
+   BASE, and with --load, for a change to loading. The instructions of both loads are compared.
+2. 560 searches of 27 kinds, as large.py asks them, with everything in memory: the lowest count of 3 rounds, and of 6 if something seems dearer.
+   All replies are compared whole.
+3. 3 (--each) searches of each kind, each asked of a server that has just started with nothing of the store in memory: bytes, rounds of the disk and the
+   most pages that one thread waited for. Twice, and six times for kinds that seem worse. The replies have to be those of step 2's kind of search again.
+
+It says GOOD if the replies are the same, the load and each kind take at most 1% more instructions, each search at most 5%, and no kind reads more when
+cold. Else NOT GOOD and why, and it ends with 1. With 2 there's no answer. WORK/result.txt has at most 50 lines, WORK/result.json everything.
+After --minutes (80) it asks nothing new and says what's missing. The same command goes on after a stop.
+"""
+import argparse, collections, glob, json, os, shutil, statistics, struct, subprocess, sys, tempfile, time
+from pathlib import Path
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [HERE, HERE + "/engines"]
+from all_searches import missed
+from bench import processes, start, stop
+from cold_words import copy, evict, io
+from count import opened
+from few_searches import Disk
+from grow import processor, write
+from large import OPENALEX, difference, kinds as questions_of, numbered, program, short, small, tied
+
+KIND, SINGLE, LOAD = 1, 5, 1
+# Below so many instructions a change of some percent is only chance.
+LEAST = 200_000
+ROUNDS, MORE = 3, 6
+TURNS, SURE, AGREE = 2, 6, .9
+# Name, title, unit, and from what on it's worse: this much, and this many percent.
+COLD = (("bytes", "MB", 1e6, .05, 3), ("rounds", "rounds", 1, 1, 8), ("in_a_row", "waits", 1, 1, 8))
+LINES, WIDE = 50, 170
+
+
+def format_of(server, folder):
+    """What a server calls the format of its files."""
+    with tempfile.TemporaryDirectory(dir=folder) as empty:
+        stop(start(server, empty)[0])
+        return (Path(empty) / "data/VERSION").read_text().strip()
+
+
+def opens(server, store, folder):
+    """Whether a server takes this store."""
+    with tempfile.TemporaryDirectory(dir=folder) as place:
+        shutil.copytree(store, place + "/data", copy_function=copy)
+        try:
+            process, client, _ = start(server, place)
+        except SystemExit:
+            return False
+        try:
+            return bool(client.ask("GET", "/indexes/docs/stats")["numberOfDocuments"])
+        except (SystemExit, OSError):
+            return False
+        finally:
+            stop(process)
+
+
+def load(server, place, papers, a):
+    """Loads the papers into place/store and notes what that took."""
+    if (place / "load.json").exists():
+        return
+    place.mkdir(parents=True, exist_ok=True)
+    if not (place / "papers").exists():
+        (place / "papers").symlink_to(papers.resolve())
+    if not (place / "questions.json").exists():
+        # large.py would make them while the load is counted.
+        write(place / "questions.json", json.dumps(questions_of(OPENALEX, sorted(map(str, papers.glob("*.ndjson.gz")), key=numbered)[:12], 20), ensure_ascii=False))
+    whole = opened(1, True)
+    try:
+        code = subprocess.run([sys.executable, "-B", HERE + "/large.py", str(place), server, "--cores", str(a.cores), "--files", str(len(list(papers.glob("*.ndjson.gz")))),
+                               *(["--documents", str(a.records)] if a.records else [])], stdout=sys.stderr).returncode
+        # What a load cut short had taken would be missing.
+        count, starts = struct.unpack("Q", os.read(whole, 8))[0], json.loads((place / "store/grow.json").read_text()).get("starts") if code == 0 else 0
+    finally:
+        os.close(whole)
+    if code:
+        raise SystemExit(f"{server} didn't load the papers")
+    write(place / "load.json", json.dumps({"instructions": count if starts == 1 else None, "processor": processor(), **json.loads((place / "store/at-rest.json").read_text())}))
+
+
+def fetched(kept, place):
+    if not (kept / "load.json").exists() or (place / "load.json").exists():
+        return
+    shutil.rmtree(place, ignore_errors=True)
+    shutil.copytree(kept, f"{place}.new")
+    os.replace(f"{place}.new", place)
+
+
+def keep(place, folder, name):
+    """Puts a store where the next check finds it, and lets go of the oldest."""
+    if (folder / name / "load.json").exists():
+        return os.utime(folder / name)
+    folder.mkdir(parents=True, exist_ok=True)
+    new = Path(tempfile.mkdtemp(prefix="new-", dir=folder))
+    try:
+        for part in ("store", "questions.json", "load.txt", "load.json"):
+            (shutil.copytree if (place / part).is_dir() else shutil.copy2)(place / part, new / part)
+        os.chmod(new, 0o755)
+        os.rename(new, folder / name)
+    except OSError:
+        shutil.rmtree(new, ignore_errors=True)  # Another check was faster.
+    stores = sorted((f for f in folder.iterdir() if (f / "load.json").exists() and not f.name.startswith("new-")), key=os.path.getmtime)
+    for old in stores[:-3]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def warm(work, places, servers, rounds, cores):
+    """large.py's comparison, with so many rounds in all."""
+    code = subprocess.run([sys.executable, "-B", HERE + "/large.py", str(places[0]), ",".join(servers), "--rounds", str(rounds), "--cores", str(cores),
+                           *(["--new-work", str(places[1])] if places[1] != places[0] else [])], stdout=sys.stderr).returncode
+    found = glob.glob(f"{places[0]}/pairs/*.json")
+    if len(found) != 1:
+        raise SystemExit(f"the searches broke off with {code}")
+    pair = json.loads(Path(found[0]).read_text())
+    if len(pair["rounds"]) < rounds:
+        raise SystemExit("the searches broke off")
+    return pair
+
+
+def judged(pair):
+    """The lowest counts of both for each search, and which kinds and searches got dearer."""
+    asked, best = pair["questions"], []
+    for n in range(len(asked)):
+        best.append([min((r["faults"][n][i] > 0, r["counts"][n][i]) for r in pair["rounds"])[1] for i in (0, 1)])
+    kinds = collections.defaultdict(lambda: [0, 0])
+    for (kind, _), both in zip(asked, best):
+        for i in (0, 1):
+            kinds[kind][i] += both[i]
+    change = lambda both: (both[1] / both[0] - 1) * 100
+    single = {n: change(both) for n, both in enumerate(best) if abs(both[1] - both[0]) > LEAST}
+    return best, {kind: change(both) for kind, both in kinds.items()}, single
+
+
+def trial(server, place, files, disk, kind, body):
+    """One search of a new server with nothing of the store in memory."""
+    clean = evict(files)
+    process, client, _ = start(server, str(place), "--log-level", "ERROR", "--experimental-ask")
+    guard = tied(process.pid)
+    try:
+        client.send("POST", "/indexes/docs/search", '{"q": "", "limit": 1}')
+        time.sleep(.05)  # What it reads ahead may still be on its way.
+        disk.since()
+        pids = processes(process)
+        before, waited, began = io(pids), missed(process), time.clock_gettime(time.CLOCK_MONOTONIC_RAW)
+        path = f"/indexes/docs/{'ask' if kind.startswith('ask') else 'search'}"
+        reply = json.loads(client.send("POST", path, json.dumps(body)))
+        ended = time.clock_gettime(time.CLOCK_MONOTONIC_RAW)
+        in_a_row = max(n - waited.get(thread, 0) for thread, n in missed(process).items())
+        rounds, disk_bytes, writes = disk.rounds(began, ended)
+        read = io(pids) - before
+    finally:
+        guard.kill(), guard.communicate(), stop(process)
+    alone = disk.pipe and not writes and disk_bytes <= read * 1.1 + 100_000
+    return {"clean": clean, "bytes": read, "in_a_row": in_a_row, "rounds": rounds if alone else None, "ms": (ended - began) * 1000,
+            "reply": {k: v for k, v in reply.items() if k not in ("processingTimeMs", "requestUid")}}
+
+
+def cold(work, places, servers, asked, each, until, state):
+    """Fills state["cold"] with runs named TURN SEARCH SIDE."""
+    chosen, seen = [], collections.Counter()
+    for n, (kind, _) in enumerate(asked):
+        if seen[kind] < each:
+            chosen.append(n)
+            seen[kind] += 1
+    runs, folders = state.setdefault("cold", {}), []
+    state["cold_searches"] = chosen
+    for i, place in enumerate(places):
+        folder = work / f"cold-{i}"
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir()
+        shutil.copytree(place / "store/data", folder / "data", copy_function=copy)
+        process, client, _ = start(servers[i], str(folder), "--experimental-ask")
+        # The first of these make what a store may not have yet, so that nothing is written later.
+        client.send("POST", "/indexes/docs/search", '{"boolean": "zebra OR violin", "showRankingScore": true}')
+        client.send("POST", "/indexes/docs/ask", '{"q": "zebra"}')
+        time.sleep(1)
+        stop(process)
+        folders.append(folder)
+    files = [str(f) for folder in folders for f in folder.rglob("*") if f.is_file() and f.name != "log"]
+    evict(files)
+    disk = Disk(folders[0])
+    try:
+        def turns(which, some):
+            for t in which:
+                for n in some:
+                    for i in (0, 1) if (t + n) % 2 == 0 else (1, 0):
+                        if f"{t} {n} {i}" in runs:
+                            continue
+                        if time.time() > until:
+                            return False
+                        runs[f"{t} {n} {i}"] = trial(servers[i], folders[i], files, disk, *asked[n])
+                write(work / "state.json", json.dumps(state, ensure_ascii=False))
+            return True
+
+        whole = turns(range(TURNS), chosen)
+        if whole:
+            again = [n for n in chosen if asked[n][0] in worse_cold(state, asked, 0)]
+            whole = turns(range(TURNS, SURE), again)
+        state["cold_whole"] = whole
+    finally:
+        disk.close()
+        for folder in folders:
+            shutil.rmtree(folder, ignore_errors=True)
+
+
+def cold_kinds(state, asked):
+    """For each kind and column the sums of each turn, for both sides, over the searches that are known on both."""
+    runs, kinds = state["cold"], collections.defaultdict(list)
+    for n in state["cold_searches"]:
+        kinds[asked[n][0]].append(n)
+    for kind, some in kinds.items():
+        for name, *_ in COLD:
+            known = [n for n in some if all(runs.get(f"{t} {n} {i}", {}).get(name) is not None for t in range(TURNS) for i in (0, 1))]
+            sides = [[sum(values) / len(known) for t in range(SURE) if None not in (values := [runs.get(f"{t} {n} {i}", {}).get(name) for n in known])] if known else [] for i in (0, 1)]
+            yield kind, name, sides
+
+
+def worse_cold(state, asked, agree=AGREE):
+    """The kinds that read more, with the middle of both sides."""
+    found = {}
+    for kind, name, (was, now) in cold_kinds(state, asked):
+        _, title, unit, least, percent = next(c for c in COLD if c[0] == name)
+        if not was or not now:
+            continue
+        a, b = statistics.mean(was) / unit, statistics.mean(now) / unit
+        above = statistics.mean((y > x) + (y == x) / 2 for x in was for y in now)
+        if b - a > least and b > a * (1 + percent / 100) and above >= agree:
+            found.setdefault(kind, []).append(f"{title} {a:.3g} -> {b:.3g}")
+    return found
+
+
+def told(state, pair, names):
+    """The result, at most LINES lines."""
+    asked, (best, kinds, single) = pair["questions"], judged(pair)
+    loads, why = state["loads"], []
+    out = [f"sic {names[1]} against {names[0]}; {pair['processor']}, {state['cores']} cores"]
+    for name, one in zip(names, loads):
+        taken = f"{one['instructions'] / 1e9:,.0f} billion instructions to load" if one["instructions"] else "load not counted, as it was stopped once"
+        out.append(f"store of {name}: {state['formats'][name]}, {one['documents']:,} papers, {one['segments']} segments, {one['bytes']:,} bytes, {taken}")
+    if len(loads) == 2:
+        size = (loads[1]["bytes"] / loads[0]["bytes"] - 1) * 100
+        line = f"load: {size:+.2f}% bytes"
+        if all(one["instructions"] for one in loads):
+            more = (loads[1]["instructions"] / loads[0]["instructions"] - 1) * 100
+            line += f", {more:+.2f}% instructions" + ("" if loads[0]["processor"] == loads[1]["processor"] else ", but on different processors")
+            if more > LOAD:
+                why.append(f"load {more:+.1f}%")
+        out.append(line)
+    else:
+        out.append("load: the same store for both, loading not compared")
+    different = {d["question"]: d["what"] for r in pair["rounds"] for d in r["different"]}
+    runs = state.get("cold", {})
+    for n in state.get("cold_searches", ()):
+        replies = [r["reply"] for key, r in runs.items() if key.split()[1] == str(n)]
+        if what := next((w for r in replies[1:] if (w := difference(replies[0], r))), None):
+            different.setdefault(n, what + " when cold")
+    if different:
+        why.append(f"{len(different)} replies differ")
+    if dearer := [k for k, c in kinds.items() if c > KIND]:
+        why.append(f"{len(dearer)} kinds over {KIND}%")
+    if apart := [n for n, c in single.items() if c > SINGLE]:
+        why.append(f"{len(apart)} searches over {SINGLE}%")
+    worse = worse_cold(state, asked) if runs else {}
+    if worse:
+        why.append(f"{len(worse)} kinds read more when cold")
+    missing = [] if state.get("cold_whole") else ["cold searches not all asked, time was up"]
+    if dirty := sum(not r["clean"] for r in runs.values()):
+        missing.append(f"{dirty} cold searches had something in memory")
+    verdict = "NOT GOOD: " + ", ".join(why) if why else "NO ANSWER: " + ", ".join(missing) if missing else "GOOD"
+    out.insert(0, verdict)
+    together = [sum(both[i] for both in best) for i in (0, 1)]
+    out += ["", f"{len(asked)} searches, the lowest of {len(pair['rounds'])} rounds: {(together[1] / together[0] - 1) * 100:+.2f}% instructions together",
+            f"replies: " + (f"{len(different)} DIFFER" if different else "all the same in IDs, order, scores and totals")]
+    out += [f"  {what}: {asked[n][0]} {small(asked[n][1])}" for n, what in list(different.items())[:5]]
+    order = sorted(kinds.items(), key=lambda one: -one[1])
+    tell = lambda some: ", ".join(f"{k} {c:+.1f}%" for k, c in some) or "none"
+    out += [f"kinds over 5%: {tell([x for x in order if x[1] > 5])}", f"kinds over 1%: {tell([x for x in order if 1 < x[1] <= 5])}",
+            f"cheaper by over 1%: {tell([x for x in order[::-1] if x[1] < -1])}"]
+    many = lambda low, high=1e9: [n for n in sorted(single, key=lambda n: -single[n]) if low < single[n] <= high]
+    out.append(f"searches over 5%: {len(many(5))}, over 1%: {len(many(1))}, cheaper by over 5%: {sum(c < -5 for c in single.values())}")
+    out += [f"  {single[n]:+6.1f}%  {best[n][0] / 1e6:,.2f} -> {best[n][1] / 1e6:,.2f} million, {asked[n][0]} {small(asked[n][1])}" for n in (many(5) or many(1, 5)[:5])[:14]]
+    if runs:
+        totals, unknown = {}, 0
+        for kind, name, (was, now) in cold_kinds(state, asked):
+            if was and now:
+                totals.setdefault(name, []).append((statistics.mean(was[:TURNS]), statistics.mean(now[:TURNS])))
+            else:
+                unknown += name == "rounds"
+        parts = [f"{title} {statistics.mean(x for x, _ in rows) / unit:.3g} -> {statistics.mean(y for _, y in rows) / unit:.3g}" for name, title, unit, *_ in COLD if (rows := totals.get(name))]
+        out += ["", f"cold, {len(state['cold_searches'])} searches, a search on average: {', '.join(parts)}"
+                + (f"; rounds unknown for {unknown} kinds, as others used the disk" if unknown else "")]
+        out += [f"  {kind}: {', '.join(what)}" for kind, what in list(worse.items())[:10]] or ["  no kind reads more"]
+    out += [f"MISSING: {what}" for what in missing if why]
+    return [line[:WIDE] for line in out][:LINES], bool(why), bool(missing)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("work", type=Path), p.add_argument("base"), p.add_argument("new"), p.add_argument("papers", type=Path)
+    p.add_argument("--stores", type=Path), p.add_argument("--load", action="store_true"), p.add_argument("--records", type=int)
+    p.add_argument("--cores", type=int, default=8), p.add_argument("--minutes", type=float, default=80), p.add_argument("--each", type=int, default=3)
+    a = p.parse_args()
+    until, work = time.time() + a.minutes * 60, a.work.resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    os.environ["MEILI_EXPERIMENTAL_ASK"] = "true"
+    known = [program(name, work) for name in (a.base, a.new)]
+    servers, names = [path for path, _ in known], [short(about) for _, about in known]
+    if names[0] == names[1]:
+        names = [names[0] + " (base)", names[1] + " (new)"]
+    state = json.loads((work / "state.json").read_text()) if (work / "state.json").exists() else {}
+    state |= {"cores": a.cores, "formats": {n: format_of(s, work) for n, s in zip(names, servers)}}
+    base, own = work / "base", work / "new"
+    if a.stores:
+        fetched(a.stores / Path(servers[0]).name, base)
+    load(servers[0], base, a.papers, a)
+    if a.stores:
+        keep(base, a.stores, Path(servers[0]).name)
+    apart = a.load or len(set(state["formats"].values())) > 1 or not opens(servers[1], base / "store/data", work)
+    if apart:
+        own.mkdir(exist_ok=True)
+        shutil.copy2(base / "questions.json", own / "questions.json")
+        load(servers[1], own, a.papers, a)
+    places = [base, own if apart else base]
+    state["loads"] = [json.loads((place / "load.json").read_text()) for place in dict.fromkeys(places)]
+    pair = warm(work, places, servers, ROUNDS, min(4, a.cores))
+    _, kinds, single = judged(pair)
+    if (any(c > KIND for c in kinds.values()) or any(c > SINGLE for c in single.values())) and time.time() < until - 900:
+        pair = warm(work, places, servers, MORE, min(4, a.cores))
+    cold(work, places, servers, pair["questions"], a.each, until, state)
+    lines, bad, missing = told(state, pair, names)
+    write(work / "result.txt", "\n".join(lines) + "\n")
+    write(work / "result.json", json.dumps({"names": names, **state, "warm": pair}, ensure_ascii=False))
+    print("\n".join(lines), flush=True)
+    sys.exit(1 if bad else 2 if missing else 0)
+
+
+if __name__ == "__main__":
+    main()
