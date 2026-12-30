@@ -218,7 +218,7 @@ def elasticsearch():
     compared, numbers = against(all["searches"])
     warm, cold, loads = ({"versions": all["versions"].get(k, {})} for k in ("searches", "nothing in memory", "loads"))
     return "\n\n".join([
-        f"{versions(warm, 'sic', 'elasticsearch')}. With nothing in memory: {versions(cold, 'sic', 'elasticsearch')}.",
+        f"{versions(warm, 'sic', 'elasticsearch')}." + (f" With nothing in memory: {versions(cold, 'sic', 'elasticsearch')}." if cold != warm else ""),
         compared,
         *([all["note"]] if "note" in all else []),
         table(["sic loads", "", "Elasticsearch", "sic"],
