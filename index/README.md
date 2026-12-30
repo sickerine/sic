@@ -385,8 +385,8 @@ row counts. It keeps both orders for up to 14 pairs whose product divided by
 the segment's row count is at least 200,000. It stops before the first pair that
 would take more than one byte per row or 64 MiB in all. A join chooses and counts
 again on the rows that survive it. A final join has at most 7/8 of 4 GiB and
-needs at least 39 bytes per input row. At that upper bound of about 96 million
-rows, the 64 MiB limit is the tighter one. Later deletions leave the list and
+needs at least 12 bytes per input row (`Generation.join_memory`), so it can have
+up to about 310 million rows, and from 67 million on the 64 MiB limit is the tighter one. Later deletions leave the list and
 its row count alone. Readers apply the snapshot's mask of live rows.
 
 All numbers are little-endian. The first two u32s are version 1 and the number
@@ -537,7 +537,7 @@ those of each `segment.attachment(name)` stay valid for the snapshot's lifetime.
 
 The writer takes consecutive segments that fit the working memory budget, up to 4 GiB.
 It counts keys, row maps, column ranks, field starts and a spelling cursor per input
-and worker. Stored records stream from their mappings. Large posting lists pass through
+and worker. For a large join it counts each step by itself and takes the one that holds most (`JoinCost` in [merge.blood](merge.blood)). Stored records stream from their mappings. Large posting lists pass through
 three temporary streams. The input mappings have already closed their file descriptors.
 Vectors of clients pass from file to file a megabyte at a time, and aren't counted against the budget. What is counted for
 them are the lists beside them. So with 1 GB of memory, a million vectors of 384 numbers settle in one segment.
