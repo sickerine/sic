@@ -13,5 +13,6 @@ for h in "$T" "$@"; do
 done
 m=$sic/programs/meilisearch-1.60.2
 [ -x "$m" ] || { curl -fsSL --retry 3 -o "$m.new" https://github.com/meilisearch/meilisearch/releases/download/v1.60.2/meilisearch-linux-amd64 && chmod +x "$m.new" && mv "$m.new" "$m"; }
+"$m" --version > /dev/null 2>&1 || echo "NOTE: Meilisearch 1.60.2 can't start here, as it needs glibc 2.39. Only 2-random.sh needs it: see the README, 'Before'"
 [ -d "$sic/numpy" ] || { python3 -m pip install -q --target "$sic/numpy.new" numpy && mv "$sic/numpy.new" "$sic/numpy"; }
 echo "fetched: $*"

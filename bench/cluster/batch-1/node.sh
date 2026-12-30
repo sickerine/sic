@@ -10,6 +10,8 @@ trap finish EXIT; trap 'echo "ended from outside"; exit 143' TERM INT
 # run MINUTES COMMAND...: with an end, and so that this script still hears when the job is ended. timeout passes the end on to all that the command started.
 run() { timeout -k 30 "$1m" "${@:2}" & child=$!; wait "$child"; local s=$?; child=; return $s; }
 room() { [ "$(df -B1 --output=avail "$here" | tail -1)" -ge $(($1 * 1000000000)) ] || { echo "NOT STARTED: less than $1 GB free on the node" >&2; exit 2; }; }
+# Many servers search one copy of a store at once, each with links to its segments.
+links() { : > "$here/a"; ln "$here/a" "$here/b" 2>/dev/null || { echo "NOT STARTED: the node's disk can't link files, so each server would need a copy of the store" >&2; exit 2; }; }
 # program HASH: builds it unless that was done before. The packages are copied, since Blood takes none that belong to somebody else.
 program() {
   [ -x "$sic/programs/$1" ] && return

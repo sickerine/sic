@@ -21,7 +21,12 @@ Six jobs for sic (https://github.com/sickerine/sic), each a file with its cores,
 
 `fetch.sh` only downloads. The first job that needs a commit builds it, with Clang 16 and `lld` as before, and keeps the program in `$SHARE/sic-batch`. Without Slurm the same files run with `bash`.
 
-**Before anything is loaded: `./stores.sh`.** It lists every finished store under `$SHARE` with its format and papers, and links those of 10.3 and 93 million papers where the jobs look. A store of 93,036,792 papers in format 8 was made with nightly.29 on 30 December. If it's still there, it isn't loaded again. If it's gone, please say so: another load costs up to 31 SU, and that's the lead's word.
+**Meilisearch's program needs glibc 2.39,** as in Ubuntu 24.04. Only `2-random.sh` uses it, and says NOT STARTED at once if it can't start. On an older system: put Ubuntu 24.04's libraries in a folder, name the program `meilisearch-1.60.2.program`, and put this in its place, executable. `fetch.sh` leaves it alone.
+
+    #!/bin/sh
+    exec LIBRARIES/ld-linux-x86-64.so.2 --library-path LIBRARIES "$0.program" "$@"
+
+**Before anything is loaded: `./stores.sh`.** It lists every finished store under `$SHARE` with its format, its papers and the commit that wrote it. Of each format it marks one as TAKEN: the one that was finished last. Jobs 1b and 4 copy that one to the node and say in their log which it was. For another one, give 1b its whole path instead of `10` or `93`. A store of 93,036,792 papers in format 8 was made with nightly.29 (`d2a2672d`) on 30 December. If it's still there, it isn't loaded again. If it's gone, please say so: another load costs up to 31 SU, and that's the lead's word.
 
 ## First, small: 4 SU
 In this order, each read before the next one starts. The last one waits for job 3.
@@ -42,7 +47,7 @@ If a try says anything else, please send its output and start nothing more of th
 5. **3** once the lead names the commit, then **4**. **2** again for each nightly: `… HASH SEED large` and `… random` are the older kinds.
 
 ## All 464.8 million papers, right after 2: from the separate 1,000
-`5-first465.sh` asks 200 searches of a copy on the node, so it needs the store's size and 10 GB more there, some 340 GB. It never starts sic on the store itself.
+`5-first465.sh` asks 200 searches of a copy on the node, so it needs the store's size and 10 GB more there, some 300 GB. The copy should take some 13 minutes, reckoned from the 395 MB/s of your downloads. After one minute the job knows, and ends if it would take over 55. It never starts sic on the store itself.
 
     H=93407ca11f19ccf2ff94b6ec8b6c067c847f41c1 B=7163247a03c0b48276957b0289929139dfa50d16; ./fetch.sh $H $B
     W=$SHARE/sic-oa/load-…                   # the load's folder. When the load has ended and nothing runs on it:
@@ -50,7 +55,7 @@ If a try says anything else, please send its output and start nothing more of th
     sbatch 5-first465.sh $H $B $W-before
     sbatch 5-first465.sh $H $B $W/store      # once `load.txt` is there, so nothing is left to join and nothing runs on it
 
-- If `keep.sh` says NOT COPIED, the storage can't link. Then the first of the two jobs has to have ended before anything is joined.
+- If `keep.sh` says NOT LINKED, the storage can't link. Then the first of the two jobs has to have ended before anything is joined.
 - If the load already joined everything, there's no state before: one job is enough. Please say so.
 - **First, small,** if `stores.sh` shows a store of 10.3 or 93 million papers in format 8: the same job on that one, `MINUTES=65 sbatch --time=01:15:00 5-first465.sh $H $B STORE`, at most 13.1 SU, likely 5. The times and counts are smaller there, nothing else differs.
 - **At most 52.4 SU for both, likely 26.** Right is a result without MISSING and with all replies the same. $W-before can go when both have ended.

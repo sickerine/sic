@@ -9,7 +9,7 @@
 #   Comes back  result.txt, at most 50 lines, printed too. result.json stays in $SHARE/sic-batch/results/check-NEW-BASE
 #   Ends with   0 GOOD, 1 NOT GOOD, 2 no answer
 new=${1:?NEW} base=${2:?BASE}; shift 2; batch=${BATCH:-${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")" && pwd)}}; . "$batch/node.sh" "check-${new:0:8}-${base:0:8}"
-room 60; results() { cp "$here"/work/result.* "$here/log.txt" "$to/" 2>/dev/null; }
+room 60; links; results() { cp "$here"/work/result.* "$here/log.txt" "$to/" 2>/dev/null; }
 RECORDS=${RECORDS-10300310} papers=${OPENALEX:?} stores=(--stores "$sic/stores")
 # TRY=yes: two files of papers, nothing kept. With the same commit twice it has to say GOOD.
 [ -z "${TRY:-}" ] || { mkdir "$here/papers"; ln -s "$OPENALEX"/000[01].ndjson.gz "$here/papers/"; papers=$here/papers stores=() FILES=2 RECORDS=; }

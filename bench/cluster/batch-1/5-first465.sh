@@ -7,6 +7,7 @@
 #   Needs       8 cores, 48 GB, 2.5 hours, the store's size and 10 GB more on the node's own disk. At most 26.2 SU, likely 13. From the 1,000 for all papers
 #   Before      ./fetch.sh NEW BASE. STORE is a whole path of a folder with data/, of the load's WORK/store or what keep.sh made of it. Both builds have to read its format.
 #               No sic may run on STORE while it's copied: the job notices that and ends with 2
+#   Copying     290 GB take 13 minutes at 370 MB/s. After the first minute the job knows the speed, and ends with 2 if it would take over 55, which is below 90 MB/s
 #   When        twice: once before the segments are joined, once after
 #   Comes back  result.txt, at most 50 lines, printed too. All counts and times, and in replies.ndjson the whole replies that tell the places of the words, stay in $SHARE/sic-batch/results/first465-NEW-SEGMENTS
 #   Ends with   0 all asked, 1 a reply differs between the builds, 2 no answer or something is missing: then the same command goes on
@@ -17,7 +18,7 @@ left() { local n=$((${MINUTES:-140} - (SECONDS - began) / 60)); echo $((n > $1 ?
 program "$base"; program "$new"; work=$here/work; mkdir -p "$work" "$here/small" "$here/cold-base" "$here/cold-new"; cp "$to"/{counts,time-4,time-all}.json "$work/" 2>/dev/null
 result() { python3 "$batch/first465_result.py" "$work" "$batch/searches/first-200.tsv" > "$here/result.txt" 2>> "$here/log.txt"; }
 results() { result; cp "$here/result.txt" "$here/log.txt" "$work"/*.json "$work/replies.ndjson" "$work/dearer.tsv" "$to/" 2>/dev/null; }
-run 60 python3 "$b/bring.py" "$store" "$here/store" > "$here/log.txt" 2>&1 || { tail -3 "$here/log.txt"; echo "NO ANSWER: not copied"; exit 2; }
+links; run 65 python3 "$b/bring.py" "$store" "$here/store" --minutes 55 --servers $((cores * 2 + 1)) > "$here/log.txt" 2>&1 || { tail -3 "$here/log.txt"; echo "NO ANSWER: not copied"; exit 2; }
 cp "$here/store/at-rest.json" "$work/store.json"
 # With so little memory sic can't join what still waits, so the segments stay as they are. The result says so if they don't.
 export MEILI_MAX_INDEXING_MEMORY=16MiB
