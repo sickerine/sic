@@ -156,7 +156,7 @@ fn compare_edits(s: Snapshot, words: [str], word: str, prefix: bool) {
     assert s.typos(word, prefix, 1).one == single
 }
 
-test "spelling lookups and edits agree with the original words across head groups" (seed: u64) {
+test "spelling lookups and edits agree with the original words in a large dictionary" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed)
         let store = Store.open("db")?
@@ -167,11 +167,10 @@ test "spelling lookups and edits agree with the original words across head group
         let stems = ["aaa", "abb", "bca", "cca", "xyz", "яра", "як", "книга"]
         let shift = r.below(8)
         for i in 0..(8192 + r.below(47)) {
-            // Four stems have 128 blocks between them, so the fifth is the first of the next group.
             let stem = stems[if i < 8192 { (i + shift) % 8 } else { 4 + r.below(4) }]
             words.push("$stem$i")
         }
-        // These are behind the first group, and have the letters of a word that would be in front of it.
+        // These have the letters of words that begin otherwise.
         for i in 10..58 { words.push("zayc$i") }
         let text = std.text.join(words, " ")
         b.put("{\"id\":1,\"title\":\"$text\"}")
@@ -199,36 +198,11 @@ test "spelling lookups and edits agree with the original words across head group
         for term in ["aac${r.below(1000)}", "книга${r.below(9000)}", "xyz${r.below(9000)}q"] {
             compare_edits(s, words, term, r.below(2) == 1)
         }
-        // Two letters more than the longest of a block, and one other letter in front.
+        // Two letters more than a word has, and one other letter in front.
         let longest = [w.clone() for w in words if w.starts_with("як") && letters(w).len() == 6]
         compare_edits(s, words, "${longest[r.below(longest.len())]}12", false)
         let ascii = [w.clone() for w in words if w.starts_with("cca")]
         compare_edits(s, words, "q${ascii[r.below(ascii.len())][1..]}", false)
-        // Going from block to block misses none, in the next group either: every block can have a word with two typos in "a". With one
-        // typo it ends before the first group behind the first letter, also where others there have enough of the letters.
-        let d = s.segment(0).dictionary()
-        assert d.blocks() > 256
-        for (term, edits) in [("aaa${r.below(9000)}", 1u8), ("azyc${r.below(100)}", 1u8), ("книга${r.below(9000)}", 2u8), ("a", 2u8), ("xyz${r.below(9000)}", 1u8)] {
-            let t = SpellingTest.new(term, letters(term).len(), term.len() == 1 || r.below(2) == 1, edits)
-            let last = d.blocks()
-            for block in 1..d.blocks() { if edits == 1 && block % 128 == 0 && last == d.blocks() && d.head(block)[0] > t.first { last = block } }
-            let next = t.next(d, 0, d.blocks())
-            for block in 0..last {
-                if t.allows(d, block) {
-                    assert block == next
-                    next = t.next(d, block + 1, d.blocks())
-                }
-            }
-            assert next >= last
-            if last < d.blocks() { assert t.next(d, last - 1, d.blocks()) == (if t.allows(d, last - 1) { last - 1 } else { d.blocks() }) }
-            if term.starts_with("azyc") {
-                // The blocks in front lack two of the letters, so only the end stops it from going on to these.
-                assert last < d.blocks() && !t.allows(d, last - 1)
-                let others = 0u64
-                for block in last..d.blocks() { if t.allows(d, block) { others += 1 } }
-                assert others != 0
-            }
-        }
     }
 }
 
@@ -298,6 +272,96 @@ test "typos count only live tolerant spellings before either limit" (seed: u64) 
         assert s.prefix("ante") == ["anteater"]
         let p = s.prefix_postings("ante")
         assert p.window(s, Window.new(0)).positions(0).len() == 2
+    }
+}
+
+test "a misspelled word counts by its live rows in any segment, and one that's in exact fields brings its rows there" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let words = ["anta", "antee", "antes", "ants", "axte", "nte"]
+        let exact = r.below(3) != 0
+        let gone: Vec<u32> = []
+        for _ in 0..4 { let doc = r.below(12).to_u32(); if !gone.contains(doc) { gone.push(doc) } }
+        // Which rows have each word, and whether one has it in a field where misspellings count.
+        let docs: Vec<Vec<u32>> = [[] for _ in words]
+        let counts = Vec.filled<bool>(words.len(), false)
+        for part in 0..3u32 {
+            let b = Batch.new()
+            if part == 0 { b.settings = .Some(Settings { searchable: ["fixed", "title"], exact: if exact { ["fixed"] } else { [] } }) }
+            for doc in 4 * part..4 * part + 4 {
+                let (fixed, title) = ("", "")
+                for k in 0..words.len() {
+                    let where = r.below(12)
+                    if where > 2 { continue }
+                    if where < 2 { fixed.push(" ${words[k]}") } else { title.push(" ${words[k]}") }
+                    if gone.contains(doc) { continue }
+                    docs[k].push(doc)
+                    counts[k] = counts[k] || where == 2 || !exact
+                }
+                b.put("{\"id\":$doc,\"fixed\":\"$fixed\",\"title\":\"$title\"}")
+            }
+            let _ = store.write(b, 1_000_000)?
+        }
+        let less = Batch.new()
+        for doc in gone { less.delete("$doc") }
+        let _ = store.write(less, 1_000_000)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        for max in [1u8, 2] {
+            // With another first letter it has one typo more.
+            let some: Vec<u64> = [k for k in 0..words.len() if counts[k] && (max == 2 || words[k].byte(0) == 'a')]
+            let found = s.typos("ante", false, max)
+            let names = [w.clone() for w in found.one]
+            for w in found.two { names.push(w.clone()) }
+            names.sort()
+            assert names == [words[k].clone() for k in some]
+            let rows: Vec<u32> = []
+            for k in some { for doc in docs[k] { if !rows.contains(doc) { rows.push(doc) } } }
+            rows.sort()
+            let lists = s.typo_postings("ante", false, max)
+            assert lists.window(s, Window.new(0)).docs == rows
+        }
+    }
+}
+
+test "numbers can be left out of the misspellings" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let b = Batch.new()
+        b.put(r#"{"id":"a","title":"1234 1235 123a"}"#)
+        let _ = store.write(b, 1_000_000)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.typos("1236", false, 1).one == ["1234", "1235", "123a"]
+        assert s.typos("1236", false, 1, false).one == ["123a"]
+    }
+}
+
+test "a word of a text is near another as the whole table says, also a long one" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let some = ["a", "b", "c", "я", "к"]
+    let word = ""
+    for _ in 0..1 + r.below(100) { word.push(some[r.below(some.len())]) }
+    for _ in 0..20 {
+        let other = letters(word)
+        for _ in 0..r.below(4) {
+            let (i, c) = (r.below(other.len()), letters(some[r.below(some.len())])[0])
+            match r.below(4) {
+                0 => { let _ = try other.insert(i, c) }
+                1 => { if other.len() > 1 { let _ = try other.remove(i) } }
+                2 => other[i] = c
+                _ => { if i + 1 < other.len() { other.swap(i, i + 1) } }
+            }
+        }
+        let text = ""
+        for c in other { text.push_char(c) }
+        let table = sic.text.Typos.new(letters(word))
+        for c in other { table.add(c) }
+        let typos = table.row[table.row.len() - 1] + if other[0] == letters(word)[0] { 0 } else { 1 }
+        for most in [1u8, 2] { assert Near.new(word, most).has(text) == (typos <= most.to_u64()) }
     }
 }
 
