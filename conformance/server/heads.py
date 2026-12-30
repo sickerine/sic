@@ -2,8 +2,8 @@
 """Sends heads of requests to Meilisearch and to our server that are unusual or wrong, and compares what comes back: the
 status of each answer, and whether the connection ends.
 
-These differ and may: sic answers 400 instead of 405 to a method it has never heard of, takes more than 96 headers, waits
-for a body that isn't needed, doesn't ask for one that's there already, and knows no `connection: upgrade`.
+These differ and may: sic answers 400 instead of 405 to a method it has never heard of, waits for a body
+that isn't needed, doesn't ask for one that's there already, and knows no `connection: upgrade`.
 
     heads.py MEILISEARCH SIC
 """
