@@ -69,12 +69,14 @@ pub struct Segment {
     /// What they had.
     pub gone: Gone
     priv file: [u8]
-    anchors: [u8] = []
+    top: [u8] = []
     layout: FieldLayout = FieldLayout {}
     trained: bool
     /// The file with columns that replace some of its own, if there's one.
     renewed: [u8]
     id: u64
+    /// Which row each window after the first begins with, plus one. Zero until somebody looked for it. A dense segment has none.
+    starts: Option<view Shared<FirstRows>> = .None
     /// Where to remember what was counted, for questions.
     pool: Option<view Shared<Mutex<Pool>>> = .None
 }
@@ -208,7 +210,7 @@ struct Sections {
     counts: u64
     lists: u64
     entries: u64
-    heads: u64
+    top: u64
     end: u64
 }
 
@@ -216,7 +218,8 @@ linear struct MappedPiece {
     file: std.ReadMap
     is: std.sys.Stat
     sections: Sections
-    anchors: std.bytes.Bytes
+    /// The top of its words, which every search goes through.
+    top: std.bytes.Bytes
     /// Which shared file that is.
     renewed: Option<u64> = .None
     /// The hash of that file once it was compared as a whole.
@@ -225,28 +228,38 @@ linear struct MappedPiece {
     renewed_lately: Shared<std.sync.Atomic<u64>> = Shared.new_atomic<u64>(0)
     /// Which blocks were compared since the index was opened.
     compared: Shared<Compared>
+    /// See [[Segment.starts]].
+    starts: Shared<FirstRows>
 }
 
 fn Piece.map(p: Piece, path: str, checked: [Checked]) -> MappedPiece needs { std.sys.Fs } fails { Error } {
     let (file, is) = map_known(path)?
     errdefer unmap(move file)
     let sections = p.check(file.view_of())?
-    let anchors = std.bytes.Bytes.new()
+    let top = std.bytes.Bytes.new()
     let d = dictionary(file.view_of()[sections.words..sections.end])
-    anchors.push_bytes(d.anchors)
+    top.push_bytes(d.words.top)
     let sums = body_end(file.view_of()) / SUMMED + 1
     let compared = match compared_of(checked, p.id, is) {
         .Some(c) => move c,
         .None => Shared.new(Compared { blocks: Vec.zeroed_atomic_u64((sums + 63) / 64), keys: std.sync.Atomic.new(false) }),
     }
-    MappedPiece { file: move file, is, sections, anchors, compared: move compared }
+    MappedPiece { file: move file, is, sections, top, compared: move compared, starts: p.no_starts() }
+}
+
+/// See [[Segment.starts]].
+struct FirstRows { rows: Vec<std.sync.Atomic<u64>> }
+
+fn Piece.no_starts(p: Piece) -> Shared<FirstRows> {
+    Shared.new(FirstRows { rows: Vec.zeroed_atomic_u64(if p.last - p.first == p.docs - 1 { 0 } else { ((p.last >> 16) - (p.first >> 16)).to_u64() }) })
 }
 
 fn MappedPiece.close(move piece: MappedPiece) {
-    let MappedPiece { file, renewed_compared, renewed_lately, compared, .. } = move piece
+    let MappedPiece { file, renewed_compared, renewed_lately, compared, starts, .. } = move piece
     Shared.release_atomic(move renewed_compared)
     Shared.release_atomic(move renewed_lately)
     Shared.release(move compared)
+    Shared.release(move starts)
     unmap(move file)
 }
 
@@ -309,7 +322,7 @@ fn Piece.check(p: Piece, file: [u8]) -> Sections fails { Error } {
         layout, record_lengths, count_lengths
         records: documents, table: documents + table, columns, words
         counts: if layout.spans == 0 { words + start } else { layout.spans }
-        lists: words + d.docs, entries: words + d.entries, heads: words + d.heads, end: vectors
+        lists: words + d.docs, entries: words + d.entries, top: words + d.top(), end: vectors
     }
 }
 
@@ -322,12 +335,13 @@ priv fn Piece.compare_directories(p: Piece, file: [u8], keys: u64, documents: u6
     p.compare_unseen(file, columns - 8, columns, mut seen)?
     p.compare_unseen(file, words - 4, words, mut seen)?
     p.compare_unseen(file, words - 12 - 10 * load32(file, words - 4), words, mut seen)?
-    p.compare_unseen(file, vectors - WORD_FOOTER, vectors, mut seen)?
+    if vectors - words < WORD_END { fail damaged("word section") }
+    p.compare_unseen(file, vectors - WORD_END, vectors, mut seen)?
     let d = dictionary(file[words..vectors])
     p.compare_unseen(file, words, words + std.num.min(WORD_START, d.docs), mut seen)?
     if d.lengths < STATS || d.lengths > d.docs || d.docs > vectors - words { fail damaged("count table") }
     p.compare_unseen(file, words + d.lengths - STATS, words + std.num.min(d.lengths + 1024, d.docs), mut seen)?
-    p.compare_unseen(file, words + d.directory, vectors, mut seen)?
+    p.compare_unseen(file, words + d.top(), vectors, mut seen)?
     if vectors < end {
         p.compare_unseen(file, end - 8, end, mut seen)?
         let start = attachment_directory(file[vectors..end]) ?? fail damaged("attachments")
@@ -336,10 +350,10 @@ priv fn Piece.compare_directories(p: Piece, file: [u8], keys: u64, documents: u6
 }
 
 @inline(always)
-fn Piece.view(p: Piece, file: [u8], anchors: [u8] = [], layout: FieldLayout = FieldLayout {}, renewed: [u8] = [],
-    full: Option<view Shared<Manifest>> = .None, piece: u64 = 0) -> Segment {
+fn Piece.view(p: Piece, file: [u8], top: [u8] = [], layout: FieldLayout = FieldLayout {}, renewed: [u8] = [],
+    full: Option<view Shared<Manifest>> = .None, piece: u64 = 0, starts: Option<view Shared<FirstRows>> = .None) -> Segment {
     let dead = RemovedRows { own: p.dead, full, piece, words: if p.removed > 0 { (p.docs.to_u64() + 63) / 64 } else { 0 } }
-    Segment { docs: p.docs, first: p.first, last: p.last, dead, removed_rows: p.removed, gone: p.gone, file, anchors, layout, trained: p.model != 0, renewed, id: p.id }
+    Segment { docs: p.docs, first: p.first, last: p.last, dead, removed_rows: p.removed, gone: p.gone, file, top, layout, trained: p.model != 0, renewed, id: p.id, starts }
 }
 
 /// Whether it could have documents from `start` until before `end`.
@@ -458,9 +472,29 @@ pub fn Segment.lower_bound(s: Segment, doc: u32) -> u32 {
     if doc <= s.first { return 0 }
     if doc > s.last { return s.docs }
     if s.dense() { return doc - s.first }
+    let i = ((doc >> 16) - (s.first >> 16)).to_u64()
+    let .Some(starts) = s.starts else { return s.look_for(doc, 0, s.docs) }
+    let (from, to) = Shared.with(starts) { all => (
+        if i == 0 { 0u32 } else { s.start_of(all, i - 1) },
+        if doc & 65535 == 0 || i == all.rows.len() { s.docs } else { s.start_of(all, i) }) }
+    if i > 0 && doc & 65535 == 0 { from } else { s.look_for(doc, from, to) }
+}
+
+// The first row of a window. Every list that's read there asks for it, so it's only looked for once.
+@inline
+priv fn Segment.start_of(s: Segment, starts: FirstRows, i: u64) -> u32 {
+    let known = starts.rows[i].load(.Relaxed)
+    if known != 0 { return (known - 1).to_u32() }
+    let row = s.look_for(((s.first >> 16) + 1 + i.to_u32()) << 16, 0, s.docs)
+    starts.rows[i].store(row.to_u64() + 1, .Relaxed)
+    row
+}
+
+// The same among the rows from `from` to `to`.
+priv fn Segment.look_for(s: Segment, doc: u32, from: u32, to: u32) -> u32 {
     // At most all numbers that are missing come before it, and at least none.
     let (span, missing) = (doc - s.first, s.last - s.first - (s.docs - 1))
-    let (lo, hi) = (span.saturating_sub(missing), std.num.min(span, s.docs))
+    let (lo, hi) = (std.num.max(from, span.saturating_sub(missing)), std.num.min(span, to))
     while lo < hi {
         let mid: u32 = lo + (hi - lo) / 2
         if s.global(mid) < doc { lo = mid + 1 } else { hi = mid }

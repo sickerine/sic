@@ -442,7 +442,7 @@ fn Generation.peak(st: Generation, start: u64, end: u64, memory: u64) -> u64 nee
         total += st.info.pieces[i].bytes + st.info.detail_bytes(st.info.pieces[i].id)
         words += bounds.end - bounds.words
         prefix += bounds.end
-        extra += bounds.heads - bounds.lists + bounds.counts - bounds.words
+        extra += bounds.top - bounds.lists + bounds.counts - bounds.words
         rows += st.info.pieces[i].docs.to_u64()
     }
     // Both lists of a pair are in files of their own first.
@@ -769,8 +769,10 @@ fn Generation.column_merge(st: Generation, start: u64, end: u64, runs: [Stretch]
     column
 }
 
-priv fn Generation.combine_words(st: Generation, start: u64, runs: [Stretch], numbers: [NewRows], ordered: bool, group: bool,
-    memory: u64, bell: std.sync.WaitFlag, mut files: Abandoned, pending: || -> bool, path: str, mut out: Output)
+priv const SAMPLED: u64 = 32
+
+fn Generation.combine_words(st: Generation, start: u64, runs: [Stretch], numbers: [NewRows], ordered: bool, group: bool,
+    memory: u64, bell: std.sync.WaitFlag, mut files: Abandoned, pending: || -> bool, path: str, mut out: Output, moved: Option<view Moved> = .None)
     -> Option<u64> needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
     let largest = start
     let bytes = 0u64
@@ -788,14 +790,16 @@ priv fn Generation.combine_words(st: Generation, start: u64, runs: [Stretch], nu
         if std.bytes.cmp(key, cuts[cuts.len() - 1]) is .Greater { cuts.push(move key) }
     }
     let d = st.segment(largest).dictionary()
-    let (rows, from) = (row_count(runs), JoinedCounts { start, blocks: [CountBlock {} for _ in 0..numbers.len()] })
+    let (rows, from) = (row_count(runs), JoinedCounts { start, blocks: [CountBlock {} for _ in 0..numbers.len()], ranks: if moved is .Some(m) { .Some(m.ranks.clone()) } else { .None } })
     let segments: Vec<Segment> = [st.segment(i) for i in start..start + numbers.len()]
     let writer = WordWriter.new()
+    let sampled = sic.spellings.Speller {}
     writer.keeps = !spill
     writer.lexicon.initial.enabled = group
     let plan = writer.plan_rows(st.info.settings, st.info.names, rows, false, { i, mut row => joined_counts(segments, runs, mut from, i, mut row, pending) },
-        (d.count + HEAD_WORDS - 1) / HEAD_WORDS) { i =>
-        first_letter(d.head(i))
+        (d.count + SAMPLED - 1) / SAMPLED) { i =>
+        let _ = sampled.go(d.words, i * SAMPLED)
+        first_letter(sampled.word)
     }
     if pending() { return .None }
     let buf = std.bytes.Bytes.new()
@@ -804,7 +808,7 @@ priv fn Generation.combine_words(st: Generation, start: u64, runs: [Stretch], nu
         let side = Side { path: std.path.OsPath.from_str(path), chunk: std.u64.MAX }
         if ordered && !st.join_letters(start, numbers, mut plan, mut writer, side, pending)? { return .None }
         let done = std.tasks.run_workers(cuts.len()) { i =>
-            try st.combine_range(start, numbers, cuts, i, plan, ordered, bell, side)
+            try st.combine_range(start, numbers, cuts, i, plan, ordered, bell, side, moved)
         }
         if pending() { return .None }
         for result in move done {
@@ -834,20 +838,20 @@ priv fn Generation.combine_words(st: Generation, start: u64, runs: [Stretch], nu
         if pending() { return .None }
         let count = std.num.min(cuts.len() - first, width)
         let done = std.tasks.run_workers(count) { i =>
-            try st.combine_range(start, numbers, cuts, first + i, plan, ordered, bell, side)
+            try st.combine_range(start, numbers, cuts, first + i, plan, ordered, bell, side, moved)
         }
         if pending() { return .None }
         for result in move done {
             let range = match move result { .Ok(r) => move r, .Err(e) => fail e }
             writer.prefixes.append(mut range.prefixes)
             writer.prefixes.spill(side)?
-            writer.lexicon.append(mut range.lexicon, writer.docs.len(), writer.positions.len())
+            writer.lexicon.append(range.lexicon)
             writer.docs.append(range.docs)
             writer.positions.append(range.positions)
             writer.spill(side)?
         }
         first += count
-        if first == cuts.len() { writer.lexicon.close() }
+        if first == cuts.len() { writer.lexicon.close()? }
         writer.lexicon.flush(entries)?
         if writer.docs.len() + writer.positions.len() - released >= 64 << 20 || first == cuts.len() {
             for i in start..start + numbers.len() { let _ = try st.files[i].file.advise(.DontNeed) }
@@ -863,11 +867,11 @@ priv fn Generation.combine_words(st: Generation, start: u64, runs: [Stretch], nu
         defer unmap(move lists)
         let words = std.sys.Fs.mmap_ro_os(entries.temp_path()) catch { e => fail io(e) }
         defer unmap(move words)
-        let .Some(found) = b.pick(writer.lexicon, words.view_of(), lists.view_of(), writer.docs.parts, rows, pending)? else { return .None }
+        let .Some(found) = b.pick(writer.lexicon.table(words.view_of()), lists.view_of(), writer.docs.parts, rows, pending)? else { return .None }
         writer.prefixes.beginnings = move found
     }
     writer.take_stats(mut plan)
-    st.finish_words(start, runs, numbers.len(), mut writer, side, entries, pending, mut out)?
+    finish_words(mut from, runs, segments, mut writer, side, entries, pending, mut out)?
 }
 
 // Takes over the letters that all inputs have, and leaves the others in the plan. Returns false if stopped.
@@ -883,10 +887,9 @@ priv fn Generation.join_letters(st: Generation, start: u64, numbers: [NewRows], 
 }
 
 // Writes what the ranges of a large join made. Returns its size, or nothing if stopped.
-priv fn Generation.finish_words(st: Generation, start: u64, runs: [Stretch], inputs: u64, mut writer: WordWriter, side: Side, entries: std.sys.AtomicFile,
+priv fn finish_words(mut from: JoinedCounts, runs: [Stretch], segments: [Segment], mut writer: WordWriter, side: Side, entries: std.sys.AtomicFile,
     pending: || -> bool, mut out: Output) -> Option<u64> needs { std.sys.Fs } fails { Error } {
-    let (rows, from) = (row_count(runs), JoinedCounts { start, blocks: [CountBlock {} for _ in 0..inputs] })
-    let segments: Vec<Segment> = [st.segment(i) for i in start..start + inputs]
+    let rows = row_count(runs)
     let buf = std.bytes.Bytes.new()
     let .Some(prefix) = out.prefixes(mut writer.prefixes, side, pending)? else { return .None }
     let .Some((lengths, lists)) = out.counts(mut writer, rows, prefix, { i, mut row => joined_counts(segments, runs, mut from, i, mut row, pending) })? else { return .None }
@@ -899,8 +902,8 @@ priv fn Generation.finish_words(st: Generation, start: u64, runs: [Stretch], inp
     .Some(end + writer.lexicon.spilled + buf.len())
 }
 
-/// Where the last row was that a join asked for, and a block of each input.
-struct JoinedCounts { at: u64 = 0, start: u64, blocks: Vec<CountBlock> }
+/// Where the last row was that a join asked for, and a block of each input. With ranks only the fields that have one count, in that order.
+struct JoinedCounts { at: u64 = 0, start: u64, blocks: Vec<CountBlock>, ranks: Option<Vec<u64>> = .None }
 
 // The counts of a joined row, which stay in the inputs and are read again each time. False if it's told to stop.
 fn joined_counts(segments: [Segment], runs: [Stretch], mut from: JoinedCounts, i: u64, mut row: Vec<Count>, pending: || -> bool) -> bool {
@@ -908,6 +911,7 @@ fn joined_counts(segments: [Segment], runs: [Stretch], mut from: JoinedCounts, i
     let p = find_row(runs, mut from.at, i)
     let k = p.piece - from.start
     if !from.blocks[k].get(p.local, mut row) { segments[k].get_counts(p.local, mut from.blocks[k], mut row) }
+    if from.ranks is .Some(ranks) { keep_ranked(ranks, mut row) }
     true
 }
 
@@ -951,7 +955,7 @@ priv fn sink(mut heap: Vec<u64>, x: u64) {
 /// Adds a word whose rows are looked at, in their new order. Those of its parts may lie between each other. Of a word with many places
 /// only some are in memory at a time, those of one row at least. Returns false if stopped.
 priv fn WordWriter.join_rows(mut w: WordWriter, word: [u8], plan: PrefixPlan, st: Generation, start: u64, numbers: [NewRows],
-    parts: [WordPart], mut uses: Vec<u64>, bell: std.sync.WaitFlag, side: Side) -> bool needs { std.sys.Fs } fails { Error } {
+    parts: [WordPart], mut uses: Vec<u64>, bell: std.sync.WaitFlag, side: Side, moved: Option<view Moved>) -> bool needs { std.sys.Fs } fails { Error } {
     uses.clear()
     let (rows, size) = (0u64, 0u64)
     for p in parts { rows += p.list.df; size += p.places - p.list.places }
@@ -964,12 +968,13 @@ priv fn WordWriter.join_rows(mut w: WordWriter, word: [u8], plan: PrefixPlan, st
             while c.doc != END_DOC {
                 let row = numbers[p.input].number(s, c.row)
                 if !uses.is_empty() && uses[uses.len() - 1] >> 32 > row { ordered = false }
-                c.combined(b) { at => uses.push((row << 32) | at.to_u64()) }
+                if moved is .Some(m) { m.take(c, b, row << 32, mut uses) } else { c.combined(b) { at => uses.push((row << 32) | at.to_u64()) } }
                 c.advance(s, b, 0)
             }
         }
         if !ordered { uses.sort_by { a, b => (a >> 32).cmp(b >> 32) } }
-        w.add(word, uses, plan)
+        // All its places can be in fields that go.
+        if !uses.is_empty() || moved.is_none() { w.add(word, uses, plan) }
         return true
     }
     // The next row of each part, with the part's number in the low bits.
@@ -990,7 +995,7 @@ priv fn WordWriter.join_rows(mut w: WordWriter, word: [u8], plan: PrefixPlan, st
         // It goes on with the same part until another one's row comes first.
         let other = std.num.min(if next.len() > 1 { next[1] } else { std.u64.MAX }, if next.len() > 2 { next[2] } else { std.u64.MAX })
         while x < other {
-            cursors[j].combined(b) { at => uses.push((x >> 24 << 32) | at.to_u64()) }
+            if moved is .Some(m) { m.take(cursors[j], b, x >> 24 << 32, mut uses) } else { cursors[j].combined(b) { at => uses.push((x >> 24 << 32) | at.to_u64()) } }
             cursors[j].advance(s, b, 0)
             x = if cursors[j].doc == END_DOC { std.u64.MAX } else { (numbers[i].number(s, cursors[j].row) << 24) | j }
             if uses.len() < USES { continue }
@@ -1006,12 +1011,12 @@ priv fn WordWriter.join_rows(mut w: WordWriter, word: [u8], plan: PrefixPlan, st
         }
         sink(mut next, x)
     }
-    w.add(word, uses, plan)
+    if !uses.is_empty() || w.list.df > 0 || moved.is_none() { w.add(word, uses, plan) }
     true
 }
 
 priv fn Generation.combine_range(st: Generation, start: u64, numbers: [NewRows], cuts: [std.bytes.Bytes],
-    part: u64, plan: PrefixPlan, disjoint: bool, bell: std.sync.WaitFlag, side: Side)
+    part: u64, plan: PrefixPlan, disjoint: bool, bell: std.sync.WaitFlag, side: Side, moved: Option<view Moved>)
     -> WordWriter needs { std.sys.Fs } fails { Error } {
     let lower = cuts[part].view_of()
     let upper: [u8] = if part + 1 == cuts.len() { [] } else { cuts[part + 1].view_of() }
@@ -1050,9 +1055,9 @@ priv fn Generation.combine_range(st: Generation, start: u64, numbers: [NewRows],
             lists += 1
             let i = order.first
             let s = st.segment(start + i)
-            let list = v[i].spelling.list
-            let docs = v[i].spelling.docs
-            let places = v[i].spelling.places
+            let list = v[i].list
+            let docs = v[i].spelling.header.docs
+            let places = v[i].spelling.header.places
             let more = v[i].next(s)
             let last = !order.next(v, more, word)
             if short || !direct {
@@ -1073,7 +1078,7 @@ priv fn Generation.combine_range(st: Generation, start: u64, numbers: [NewRows],
             }
             out.prefixes.covered = false
         }
-        if !direct && !out.join_rows(word, plan, st, start, numbers, parts, mut uses, bell, side)? { return WordWriter.new() }
+        if !direct && !out.join_rows(word, plan, st, start, numbers, parts, mut uses, bell, side, moved)? { return WordWriter.new() }
         parts.clear()
     }
     if v.any({ reader => reader.broken() }) { fail damaged("spellings") }

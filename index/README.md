@@ -68,6 +68,10 @@ store. A snapshot and its segment views must stay together with any cursors made
   `b.settings` replaces all indexing settings if supplied. The writer reindexes as needed. If only columns are to come
   or go, it writes each segment once more with the same keys, documents, words and vectors, and reads the documents
   only for the new columns. See [recolumn.blood](recolumn.blood).
+  If searchable fields drop out or another one comes first, [refield.blood](refield.blood) writes each segment's words
+  once more from its lists, and no document is read. Any other order only matters to searches. With embedders or shapes,
+  or if a name such as `a.b` can also come from inside `a`, the writer reindexes, as then only the documents tell which
+  words fit before the position limit. It also does if there's too little memory for the words of the largest segment.
   `filterable` has legacy field names, `patterns` has attribute patterns from rules.
   Other settings and validation of settings belong to the caller.
 
@@ -283,6 +287,25 @@ spellings in one piece. `keep_whole` keeps exactly the rows with all of
 these. A different occurrence can supply each one. With `sized` the caller
 says that every row has a field of that length.
 
+At 4,096 documents a list has four bytes before the form byte. Subtract
+them before deriving skip widths from the dictionary. The first two
+bound the positions within a field. The lower end is capped at 255.
+An upper end of 255 allows any higher position. With one searchable
+field a repeated word leaves this end open, since only the first
+occurrence is stored as a position and the others are gaps. Then come a mask of
+possible field numbers and one of field lengths in words, with bit zero
+for lengths above seven. A zero field mask means the range is unknown.
+
+On uploads and joins the writer collects the bounds while checking fields
+or packing the steps and marking repeated occurrences. Joins take ranges
+directly from lists that keep all rows. A block across two input lists
+is checked again.
+Each column in row order stands for every field and length seen there,
+including when another field is missing. Once fewer than one in eight
+rows so far have the word at a block boundary, tracking ends for that list.
+`include_range` widens the caller's range across lists, including removed
+rows. If it returns false, discard the result.
+
 For lists of at least 128 documents, the writer uses spare codes in each block's
 width byte. With one searchable field a block can rule out position zero.
 With more fields a block can rule out whole fields, or matches in both the
@@ -305,7 +328,7 @@ Dense maps use one bit per row. Sparse maps use 16-bit row numbers within pages 
 The writer budgets 16 bytes per row for initial letters and another two for common literals.
 The sets don't hold positions. The first read that needs them opens the extensions once, and the
 snapshot keeps them until it closes, so reading more windows or fewer rows doesn't open them again.
-Unrepresented prefixes use the ordinary lists. A change to searchable field order rebuilds the sets.
+Unrepresented prefixes use the ordinary lists. If another searchable field comes first the sets are made anew.
 
 Joins with more than 1,048,576 live rows also store some two-character prefixes
 of at most four UTF-8 bytes. The writer considers up to 128 candidates by summed
@@ -544,16 +567,15 @@ counts per field, or 4,294,967,295 values in a column ([together.blood](together
 
 ## Dictionaries
 
-In each group of 32 spellings the lengths come first, then the letters, then the list headers, as
-[dictionary.blood](dictionary.blood) describes bit by bit.
+The words are a tree, which [table.blood](../spellings/table.blood) describes bit by bit.
 
 Lists of more than 128 rows start with skips. Each skip holds the last row, the ends of the two
 blocks and a byte bounding the word's BM25 score, as described in [lists.blood](lists.blood).
 The rounded lengths and segment totals come just before the count table, as described in
 [word_stats.blood](word_stats.blood).
 
-Damage inside a group shows only when it's read or joined: if its lengths can't be right, a search finds no more
-words in that segment.
+Damage inside a node shows only when it's read or joined: if its sizes can't be right, a search finds no
+words below it.
 
 ## Space on disk
 
