@@ -103,7 +103,8 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 | `files/N` | the documents of a task that isn't done, packed above 1 MiB if received compressed or if JSON lines arrived while another upload waited |
 | `models` | what `huggingFace` embedders run |
 | `attempt` | what the current batch is and how often its tasks were begun in vain, for the case that the server breaks down or is killed with it, and how far the log was safe, and whether the server was stopped in a pause, see [attempt.blood](attempt.blood). After any other end, indexes that have commits in the log get the files of those written again when they're opened, up to 4 MB each. It may be lost when the machine stops, and a hash tells if it's garbled |
-| `scratch`, `log.new`, `attempt.new` | only there while something is made |
+| `log.new` | the next log while it's written. Then the two files swap their names, and this one is the log before, up to 64 MB. While tasks keep coming the next log goes into it again, so that its blocks don't have to be written with zeros first. It's removed when the disk is full, at a start, and after five seconds in which nothing came. Then `log` gives back the room that it doesn't need either |
+| `scratch`, `attempt.new` | only there while something is made |
 | `importing` | there while a start makes all this from a dump or a snapshot, so that the next one begins anew if that was cut short, or refuses to start if it isn't told to import |
 
 Only the log is synced for a small task: once when it's enqueued, with its documents if they are at most 1 MiB, and once

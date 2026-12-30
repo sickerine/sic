@@ -696,6 +696,66 @@ priv layer Searching(catalog: Shared<Mutex<Catalog>>, times: Shared<Mutex<[u64; 
     ..
 }
 
+test "under a load the log takes turns with the file before, and only then" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/data" }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        let (count, size): (u64, u64) = (0, 0)
+        let marks: Vec<u64> = []
+        while marks.len() < 4 {
+            assert count < 200
+            send(e, "films", count % 7, "$count ${"x".repeat(600_000 + rng.below(300_000))}")?
+            while e.step()? { }
+            count += 1
+            let now: u64 = e.ledger.size().0
+            if now < size { marks.push(Shared.with_mutex(e.ledger.queue) { mut q => q.log.mark }) }
+            assert e.ledger.has_old() == (marks.len() > 0)
+            size = now
+        }
+        // The first new one has a file of its own, as there was none before. Then each of the two is used again.
+        for i in 1..4 { assert !marks[..i].any({ m => m == marks[i] }) }
+        // In a pause the file only keeps room for what comes next.
+        let end: u64 = e.ledger.size().0
+        assert std.sys.Fs.stat("/data/log")?.len > end + (4 << 20)
+        e.ledger.trim()
+        assert std.sys.Fs.stat("/data/log")?.len == end + (1 << 20)
+        send(e, "films", 7, long_text(7))?
+        while e.step()? { }
+        let films: Vec<str> = all_texts(e, "films")?
+        let next = Engine.open(options)?
+        defer Engine.close(move next)
+        assert all_texts(next, "films")? == films
+        // Whoever has it written anew for the room gets that back.
+        e.rewrite_log()?
+        assert !e.ledger.has_old() && all_texts(e, "films")? == films
+    }
+}
+
+test "a batch that has no room on a full disk takes that of the file that was the log before, and is done" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        let count: u64 = 0
+        while !e.ledger.has_old() {
+            assert count < 100
+            send(e, "films", count % 7, "$count ${"x".repeat(700_000)}")?
+            while e.step()? { }
+            count += 1
+        }
+        // The log has room for the task, but not for what it makes.
+        for i in 0..3 { send(e, "films", 100 + i, "last $i ${long_text(i)}")? }
+        let used: u64 = 0
+        for bytes in whole_tree("/data")?.values() { used += bytes.len() }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + 1 })
+        while e.step()? { }
+        let films: Vec<str> = all_texts(e, "films")?
+        for i in 0..3 { assert films.any({ x => x.contains("last $i ") }) }
+        assert !e.ledger.has_old()
+    }
+}
+
 test "a pause leaves searches alone while it writes the log anew" {
     let times: Shared<Mutex<[u64; 2]>> = Shared.new_mutex([0, 0])
     defer Shared.release_mutex(move times)
@@ -1785,7 +1845,7 @@ test "a start after a kill that came between moving a log into place and syncing
             make_dir("/new")?
             for name in ["db", "db/indexes", "db/files"] { make_dir("/new/$name")? }
             std.sys.Fs.write("/new/db/log.new", std.sys.Fs.read("/data/db/log")?)?
-            put_log("/new/db/log.new", "/new/db/log")?
+            let _ = put_log("/new/db/log.new", "/new/db/log")?
             make_index("/new/db", "second")?
             std.sim.Disk.crash(seed)
             let e = Engine.open(Options { dir: "/new/db" })?
@@ -2614,35 +2674,42 @@ test "a snapshot isn't made of a log that's damaged where nothing says yet that 
     }
 }
 
-/// While the log is copied for the first time, another file has its place, as if a request had it written anew. By the next time
-/// the right one is back.
-priv layer Moving(copies: Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+/// While the log is copied for the first time, requests have it written anew twice. Then the file that it was at first is the log
+/// again, but has something else in it.
+priv layer Turning(ledger: Shared<Mutex<Ledger>>, copies: Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
     fn copy_file_with(from: str, to: str, how: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
         let n: u64 = Shared.with_mutex(copies) { mut n =>
             n += 1
             n
         }
-        let (log, aside) = (std.path.OsPath.from_str("/data/log"), std.path.OsPath.from_str("/data/aside"))
-        if n == 1 {
-            std.sys.Fs.rename_os(log, aside)?
-            std.sys.Fs.write("/data/log", [])?
-        }
-        if n == 2 { std.sys.Fs.rename_os(aside, log)? }
-        std.sys.Fs.copy_file_with(from, to, how)?
+        if n > 1 { return std.sys.Fs.copy_file_with(from, to, how)? }
+        let file: u64 = std.sys.Fs.stat(from)?.inode
+        let before: Vec<u8> = std.sys.Fs.read(from)?
+        Shared.with_mutex(ledger) { mut l => for mark in [5u64, 9] { assert (try l.rewrite(0, .Some(mark))) is .Ok(_) } }
+        assert std.sys.Fs.stat(from)?.inode == file
+        let after: Vec<u8> = std.sys.Fs.read(from)?
+        let half: u64 = before.len() / 2
+        let mixture: Vec<u8> = before[0..half].to_vec()
+        mixture.append_copy(after[half..after.len()].to_vec())
+        std.sys.Fs.write(to, mixture)?
+        after.len()
     }
     ..
 }
 
-test "a snapshot is made of the right log if it's written anew meanwhile" {
+test "a snapshot is made of the right log if it's written anew twice meanwhile" {
     let copies: Shared<Mutex<u64>> = Shared.new_mutex(0)
     defer Shared.release_mutex(move copies)
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, Moving(copies) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
         let e = Engine.open(Options { dir: "/data", snapshots: "/kept" })?
         defer Engine.close(move e)
         let _ = e.enqueue(.Snapshot, .None)?
-        while e.step()? { }
+        let ledger: Shared<Mutex<Ledger>> = Shared.new_mutex(e.ledger.share())
+        defer Shared.release_mutex_with(move ledger) { move l => Ledger.close(move l) }
+        provide { Turning(ledger, copies) } { while e.step()? { } }
         assert e.task(0, Access {})?.contains("\"status\":\"succeeded\"")
-        assert is_there("/kept/data.snapshot")? && Shared.with_mutex(copies) { mut n => n } == 3
+        // The first copy was thrown away.
+        assert is_there("/kept/data.snapshot")? && Shared.with_mutex(copies) { mut n => n } == 2
     }
 }
 
