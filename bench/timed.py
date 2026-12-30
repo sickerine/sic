@@ -5,8 +5,8 @@
 
 STORE is a folder with data/ and at-rest.json, FOLDER on the same disk, for the small files; the segments are linked. The server and all it starts may only
 use N cores (4). Each search is asked three times, and a fourth time if it still waited for pages of the disk; the least of the times that followed the first
-counts. sic's own limit of 1.5 s is lifted. OUT gets a JSON list, a search each: ms, first_ms, late (pages it still waited for), total. joined.json
-beside it has the numbers of the segments before and after, which differ if the server joined some.
+counts. sic's own limit of 1.5 s is lifted. OUT gets a JSON list, a search each: ms, first_ms, late (pages it still waited for), total. server.json
+beside it says how many papers there are, and how many segments the server joined meanwhile.
 It begins no search after --minutes (30), and the same command goes on.
 """
 import argparse, json, os, shutil, sys, time
@@ -56,7 +56,8 @@ def main():
             clean = [t for t, waited in zip(times[1:], late[1:]) if not waited] or times[1:]
             found[str(n)] = {"ms": min(clean), "first_ms": times[0], "late": min(late[1:]), "total": reply.get("estimatedTotalHits")}
             write(a.out, json.dumps(found))
-        write(a.out.with_name("joined.json"), json.dumps({"before": held(a.store)["ids"], "after": held(place)["ids"]}))
+        gone = set(held(a.store)["ids"]) - set(held(place)["ids"])
+        write(a.out.with_name("server.json"), json.dumps({"joined": len(gone), "documents": client.ask("GET", "/indexes/docs/stats")["numberOfDocuments"]}))
     finally:
         guard.kill(), guard.communicate(), stop(process)
         shutil.rmtree(place, ignore_errors=True)
