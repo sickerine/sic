@@ -159,7 +159,7 @@ def told(known, asked, abouts, names, missing):
     failed = [n for n in big if big[n] and any(r[3] for r in known["large"][str(n)].values())]
     also = [n for n in few if any(r[3] for r in known["small"][str(n)].values())]
     total = [sum(both[i] for both in big.values()) for i in (0, 1)] or [1, 1]
-    row = lambda n: f"{big[n][0] / 1e9:9.2f} -> {big[n][1] / 1e9:.2f}"
+    row = lambda n: f"{big[n][0] / 1e6:10,.1f} -> {big[n][1] / 1e6:,.1f}"
     beside = lambda n: f"{percent(big[n]):+.0f}%" + (f", {percent(few[n]):+.0f}% in the small one" if n in few else "")
     out = [f"sic {names[1]} against {names[0]}; {processor()}",
            *(f"{one['documents']:,} papers, {one['segments']} segments, {one['bytes']:,} bytes, written by {one['written by']}" for one in abouts),
@@ -172,10 +172,10 @@ def told(known, asked, abouts, names, missing):
     if missing or known.get("broken"):
         out.append(f"MISSING: {missing} searches, time was up" + (f"; {len(known['broken'])} parts broke off: {known['broken'][0][3][:90]}" if known.get("broken") else ""))
     order = sorted(kinds, key=lambda k: -percent(kinds[k]))
-    out += ["kinds dearer by over 1%: " + (", ".join(f"{k} {percent(kinds[k]):+.1f}%" for k in order if percent(kinds[k]) > 1) or "none"),
-            "", "dearer only at this size, billions of instructions:" if few else f"dearer by over {DEARER}%, billions of instructions:"]
+    out += ["kinds dearer by over 1%: " + (", ".join(f"{k} {percent(kinds[k]):+.1f}%" for k in order if percent(kinds[k]) > 1 and kinds[k][1] - kinds[k][0] > LEAST) or "none"),
+            "", "dearer only at this size, millions of instructions:" if few else f"dearer by over {DEARER}%, millions of instructions:"]
     out += [f"{row(n)} ({beside(n)}) {asked[n][0]} {small(asked[n][1])}" for n in (only[:12] if few else dearer[:20])] or ["  none"]
-    out += ["", "the dearest searches with the new build, billions of instructions:"]
+    out += ["", "the dearest searches with the new build, millions of instructions:"]
     out += [f"{row(n)} ({beside(n)}) {asked[n][0]} {small(asked[n][1])}" for n in dearest[:LINES - len(out)]]
     table = lambda some: "kind\tbillions before\tnow\tchange %\tchange % in the small store\tsearch\n" + "".join(
         f"{asked[n][0]}\t{big[n][0] / 1e9:.3f}\t{big[n][1] / 1e9:.3f}\t{percent(big[n]):.1f}\t{f'{percent(few[n]):.1f}' if n in few else ''}\t{json.dumps(asked[n][1], ensure_ascii=False)}\n" for n in some)
