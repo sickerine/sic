@@ -59,31 +59,49 @@ priv struct Openings {
     typed: Vec<bool>
 }
 
-priv fn Openings.read(p: Plan, disk: sic.index.Snapshot, settings: Settings, literal: Literal, w: sic.index.Window, bits: [u64], rank: [u32], count: u64) -> Openings {
-    let out = Openings { weights: Vec.filled<u32>(count, 0), places: Vec.filled<u8>(count, 0), own: Vec.filled<u16>(count, 0), typed: Vec.filled<bool>(count, false) }
-    let by_field = settings.by_field()
-    let (weights, places) = (Vec.filled<u32>(count, 0), Vec.filled<u8>(count, 0))
-    for t in p.terms {
-        for i in 0..count { weights[i] = std.u32.MAX; places[i] = std.u8.MAX }
-        let last = t.first + 1 == p.count
-        let costs = [position_cost(t, at).to_u8() for at in 0..64]
-        for f in t.forms {
-            let word = f.words[0]
-            let bit = 0u16
-            if f.exact { for j in 0..literal.words.len() { if literal.words[j] == word { bit = (1u64 << j).to_u16() } } }
-            let own = bucket(t.start)
-            p.cursors[word].openings(disk, w, bits, std.num.min(t.start, 65535).to_u16()) { id, field, at =>
-                let row = row_number(rank, bits, (id - w.start).to_u64())
-                let cost = if at < 64 { costs[at.to_u64()] } else { position_cost(t, at.to_u64()).to_u8() }
-                if cost < places[row] { places[row] = cost }
-                if field.to_u64() < by_field.len() && by_field[field.to_u64()] < weights[row] { weights[row] = by_field[field.to_u64()] }
-                if last && f.exact { out.typed[row] = true }
-                if bit != 0 && bucket(at.to_u64()) == own { out.own[row] |= bit }
-            }
+priv fn Openings.new(count: u64) -> Openings {
+    Openings { weights: Vec.filled<u32>(count, 0), places: Vec.filled<u8>(count, 0), own: Vec.filled<u16>(count, 0), typed: Vec.filled<bool>(count, false) }
+}
+
+// Adds a term in the rows of `bits`, which are among those of the window that `rows` is about.
+priv fn Openings.add(mut out: Openings, p: Plan, t: Term, disk: sic.index.Snapshot, by_field: [u32], literal: Literal, w: sic.index.Window, rows: Rows, bits: [u64]) {
+    let count = out.weights.len()
+    let (weights, places) = (Vec.filled<u32>(count, std.u32.MAX), Vec.filled<u8>(count, std.u8.MAX))
+    let (last, own, until) = (t.first + 1 == p.count, bucket(t.start), std.num.min(t.start, 65535).to_u16())
+    let costs = [position_cost(t, at).to_u8() for at in 0..64]
+    for f in t.forms {
+        let word = f.words[0]
+        let bit = 0u16
+        if f.exact { for j in 0..literal.words.len() { if literal.words[j] == word { bit = (1u64 << j).to_u16() } } }
+        p.cursors[word].openings(disk, w, bits, until) { id, field, at =>
+            let row = rows.number(id)
+            let cost = if at < 64 { costs[at.to_u64()] } else { position_cost(t, at.to_u64()).to_u8() }
+            if cost < places[row] { places[row] = cost }
+            if field.to_u64() < by_field.len && by_field[field.to_u64()] < weights[row] { weights[row] = by_field[field.to_u64()] }
+            if last && f.exact { out.typed[row] = true }
+            if bit != 0 && bucket(at.to_u64()) == own { out.own[row] |= bit }
         }
-        for i in 0..count { out.weights[i] = out.weights[i].saturating_add(weights[i]); out.places[i] += places[i] }
     }
-    out
+    for i in 0..count {
+        if places[i] == std.u8.MAX { continue }
+        out.weights[i] = out.weights[i].saturating_add(weights[i])
+        out.places[i] += places[i]
+    }
+}
+
+// The rows of a window that have all words, and which of them each document is.
+priv struct Rows { start: u32, bits: Vec<u64>, rank: Vec<u32>, ids: Vec<u32> }
+
+@inline
+priv fn Rows.number(x: Rows, id: u32) -> u64 { row_number(x.rank, x.bits, (id - x.start).to_u64()) }
+
+priv fn chosen(rows: [u64], w: sic.index.Window, size: u64) -> Vec<u64> {
+    let bits = Vec.filled<u64>(size, 0)
+    for x in rows {
+        let row = ((x & 0xffffffff).to_u32() - w.start).to_u64()
+        bits[row >> 6] |= 1u64 << (row & 63)
+    }
+    bits
 }
 
 /// The page for common words in long texts, or none if this isn't such a search. `start` is the rule for nearness, and the others follow it.
@@ -91,13 +109,18 @@ fn Search.crowded<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
     base: Candidate, start: u64, selected: [u32], known: [u32], k: u64) -> Option<Top> {
     let .Some(crowd) = p.crowd() else { return .None }
     let literal = graph.literal(p)
+    let by_field = settings.by_field()
     let top = Top {}
     let (next, begun) = (0u64, false)
     let reach = sic.index.Reach.new()
     // Without its literal spelling a term costs one by the last rule.
     let missing = 0u64
     for t in p.terms { if !t.forms.any({ f => f.exact }) { missing += 1 } }
-    let ends = p.terms[p.terms.len() - 1].forms.len() > 1
+    let end_term: view Term = p.terms[p.terms.len() - 1]
+    // The words that the last one begins can have hundreds of lists. They're only read for rows that the others leave room for.
+    let (open, ends) = (!crowd.last.is_empty(), end_term.forms.len() > 1)
+    let exact_ends = end_term.forms.any({ f => f.exact })
+    let tells = !literal.words.is_empty() && settings.position
     for n in 0..disk.windows() {
         if settings.over(job.start) { return .Some(top) }
         let w = sic.index.Window.new(n)
@@ -112,44 +135,79 @@ fn Search.crowded<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
         }
         let asked = disk.expect_rows(p.cursors, n, bits, mut reach) { part => p.together(disk, part, p.cursors.len()) }
         defer if asked { disk.rows_read() }
-        let rank = row_numbers(bits)
-        let costs = Openings.read(p, disk, settings, literal, w, bits, rank, count)
         let ids: Vec<u32> = []
         sic.filter.push_documents(bits, w, mut ids)
+        let rows = Rows { start: w.start, rank: row_numbers(bits), bits: move bits, ids: move ids }
+        let costs = Openings.new(count)
+        for i in 0..p.terms.len() - if open { 1 } else { 0 } { costs.add(p, p.terms[i], disk, by_field, literal, w, rows, rows.bits) }
         let exact = Vec.filled<u8>(count, 2)
-        if !literal.words.is_empty() && settings.position { job.whole_fields(s, disk, settings, q, p, literal, w, bits, rank, costs.own, ids, mut exact) }
-        let rows = Vec.with_capacity<u64>(count)
+        if tells && !open { job.whole_fields(s, disk, settings, q, p, literal, w, rows, costs.own, rows.ids, mut exact) }
+        // What each row costs at the least.
+        let all = Vec.with_capacity<u64>(count)
+        let others = if tells { (1u64 << (literal.words.len() - if open && exact_ends { 1 } else { 0 })) - 1 } else { 0 }
         for i in 0..count {
-            rows.push(packed_costs(costs.weights[i].to_u64(), costs.places[i].to_u64(), exact[i].to_u64(), if ends && !costs.typed[i] { 1 } else { 0 }, ids[i]))
+            let least = if !open { exact[i].to_u64() } else if tells && costs.own[i].to_u64() == others { 0 } else { 2 }
+            all.push(packed_costs(costs.weights[i].to_u64(), costs.places[i].to_u64(), least, 0, rows.ids[i]))
         }
-        rows.sort_unstable()
-        let (at, some) = (0u64, std.num.max(k, 8))
-        while at < rows.len() {
-            if settings.over(job.start) { return .Some(top) }
-            // Once the page is full of documents with their words side by side, only what costs less by the other rules comes before them.
-            let end = std.num.min(at + some, rows.len())
-            if top.best.len() == k && top.best[k - 1].costs[start] == 0 {
-                while end > at && !before(s, job.order, MOST_RULES, unpacked(base, start, missing, rows[end - 1]), top.best[k - 1]) { end -= 1 }
+        all.sort_unstable()
+        let (from, more) = (0u64, if open { std.num.max(4 * k, 64) } else { count })
+        while from < count {
+            let to = top.leave(s, job.order, base, start, missing, all, from, std.num.min(from + more, count), k)
+            if to == from { break }
+            let some = all[from..to].to_vec()
+            if open {
+                costs.add(p, end_term, disk, by_field, literal, w, rows, chosen(some, w, rows.bits.len()))
+                let few = [(x & 0xffffffff).to_u32() for x in some]
+                if tells { job.whole_fields(s, disk, settings, q, p, literal, w, rows, costs.own, few, mut exact) }
+                for j in 0..few.len() {
+                    let i = rows.number(few[j])
+                    some[j] = packed_costs(costs.weights[i].to_u64(), costs.places[i].to_u64(), exact[i].to_u64(), if ends && !costs.typed[i] { 1 } else { 0 }, few[j])
+                }
+                some.sort_unstable()
+            }
+            let (at, step) = (0u64, std.num.max(k, 8))
+            while at < some.len() {
+                if settings.over(job.start) { return .Some(top) }
+                let end = top.leave(s, job.order, base, start, missing, some, at, std.num.min(at + step, some.len()), k)
                 if end == at { break }
+                let most = std.u32.MAX
+                if top.best.len() == k {
+                    // The later ones cost at least as much by the other rules as the first.
+                    let c = unpacked(base, start, missing, some[at])
+                    most = top.best[k - 1].costs[start]
+                    c.costs[start] = most
+                    if most != 0 && !before(s, job.order, MOST_RULES, c, top.best[k - 1]) { most -= 1 }
+                }
+                let gaps = crowd.gaps(p, disk, w, chosen(some[at..end], w, rows.bits.len()), most)
+                for x in some[at..end] {
+                    let c = unpacked(base, start, missing, x)
+                    let .Some(far) = gaps.lookup(c.doc) else { continue }
+                    c.costs[start] = far
+                    top.offer(s, job.order, MOST_RULES, k, c)
+                }
+                top.settle(s, job.order, MOST_RULES, k)
+                at = end
+                step *= 2
             }
-            let chosen = Vec.filled<u64>(bits.len(), 0)
-            for x in rows[at..end] {
-                let row = ((x & 0xffffffff).to_u32() - w.start).to_u64()
-                chosen[row >> 6] |= 1u64 << (row & 63)
-            }
-            let gaps = crowd.gaps(p, disk, w, chosen)
-            for x in rows[at..end] {
-                let c = unpacked(base, start, missing, x)
-                let .Some(far) = gaps.lookup(c.doc) else { continue }
-                c.costs[start] = far
-                top.offer(s, job.order, MOST_RULES, k, c)
-            }
-            top.settle(s, job.order, MOST_RULES, k)
-            at = end
-            some *= 2
+            from = to
+            more *= 2
         }
     }
     .Some(top)
+}
+
+// How far the rows from `from` up to `to` can still get on the page, if they had their words side by side. With that a document comes before
+// every one without, so only a page full of those rules any out.
+priv fn Top.leave<S: ?Discard + Source>(top: Top, s: S, order: [str], base: Candidate, start: u64, missing: u64, rows: [u64], from: u64, to: u64, k: u64) -> u64 {
+    let end = to
+    if top.best.len() != k { return end }
+    // They're in order.
+    let least = from
+    while least < end {
+        let middle = (least + end) / 2
+        if before(s, order, MOST_RULES, unpacked(base, start, missing, rows[middle]), top.best[k - 1]) { least = middle + 1 } else { end = middle }
+    }
+    end
 }
 
 priv fn unpacked(base: Candidate, start: u64, missing: u64, x: u64) -> Candidate {
@@ -163,47 +221,54 @@ priv fn unpacked(base: Candidate, start: u64, missing: u64, x: u64) -> Candidate
     c
 }
 
-// What nearness costs in each of these rows.
-priv fn Crowd.gaps(x: Crowd, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64]) -> Map<u32, u32> {
+// What nearness costs in each of these rows, without those where that's more than `most`.
+priv fn Crowd.gaps(x: Crowd, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, move bits: Vec<u64>, most: u32) -> Map<u32, u32> {
     let sums = Map.new<u32, u32>()
-    disk.apart(p.cursors, x.words, x.near, w, bits) { id, gaps =>
-        let sum = 0u32
-        for gap in gaps { sum += gap }
-        let _ = sums.insert(id, sum)
-    }
+    disk.apart(p.cursors, x.words, x.near, most, w, bits) { id, sum => let _ = sums.insert(id, sum) }
     let .Some(before) = x.before else { return sums }
     // Each spelling is only looked for where none was side by side yet.
-    let (least, rest) = (Map.new<u32, u32>(), bits.to_vec())
+    for i in 0..bits.len() { bits[i] = 0 }
+    for (id, _) in sums.entries() {
+        let row = (id - w.start).to_u64()
+        bits[row >> 6] |= 1u64 << (row & 63)
+    }
+    let least = Map.new<u32, u32>()
     for f in x.last {
+        if !bits.any({ b => b != 0 }) { break }
         let found: Vec<(u32, u32)> = []
         if p.cursors[f.slot].one_list() {
-            disk.apart(p.cursors, [before, f.slot], [sic.index.Nearby { left: 0, right: 1, reach: 3, either: f.either }], w, rest) { id, gaps => found.push((id, gaps[0])) }
-        } else { p.cursors[f.slot].follow(disk, p.cursors[before], 3, f.either, w, rest) { id, gap => found.push((id, gap)) } }
+            // The same word twice has its places one after the other in a single list.
+            let twice = !p.same.is_empty() && p.same[before] == p.same[f.slot]
+            let words: Vec<u64> = if twice { [before] } else { [before, f.slot] }
+            disk.apart(p.cursors, words, [sic.index.Nearby { left: 0, right: words.len() - 1, reach: 3, either: f.either }], 2, w, bits) { id, gap => found.push((id, gap)) }
+        } else { p.cursors[f.slot].follow(disk, p.cursors[before], 3, f.either, w, bits) { id, gap => found.push((id, gap)) } }
         for (id, gap) in found {
             if gap < (least.lookup(id) ?? 3) { let _ = least.insert(id, gap) }
             let row = (id - w.start).to_u64()
-            if gap == 0 { rest[row >> 6] &= ~(1u64 << (row & 63)) }
+            if gap == 0 { bits[row >> 6] &= ~(1u64 << (row & 63)) }
         }
-        if !rest.any({ b => b != 0 }) { break }
     }
     let out = Map.new<u32, u32>()
-    for (id, sum) in sums.entries() { let _ = out.insert(id, sum + (least.lookup(id) ?? 3)) }
+    for (id, sum) in sums.entries() {
+        let far = sum + (least.lookup(id) ?? 3)
+        if far <= most { let _ = out.insert(id, far) }
+    }
     out
 }
 
 // Finds out for the rows where every literal word is at its own place somewhere whether a field starts with them all or has no others.
 priv fn Search.whole_fields<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, p: Plan, literal: Literal,
-    w: sic.index.Window, bits: [u64], rank: [u32], own: [u16], ids: [u32], mut exact: Vec<u8>) {
+    w: sic.index.Window, rows: Rows, own: [u16], ids: [u32], mut exact: Vec<u8>) {
     let all = ((1u64 << literal.words.len()) - 1).to_u16()
     let docs: Vec<Document> = []
     let numbers = Map.new<u32, u64>()
-    let some = Vec.filled<u64>(bits.len, 0)
-    for i in 0..own.len {
-        if own[i] != all { continue }
-        let row = (ids[i] - w.start).to_u64()
+    let some = Vec.filled<u64>(rows.bits.len(), 0)
+    for id in ids {
+        if own[rows.number(id)] != all { continue }
+        let row = (id - w.start).to_u64()
         some[row >> 6] |= 1u64 << (row & 63)
-        let _ = numbers.insert(ids[i], docs.len())
-        docs.push(Document.new(ids[i], p))
+        let _ = numbers.insert(id, docs.len())
+        docs.push(Document.new(id, p))
     }
     if docs.is_empty() { return }
     // Up to its own place in each field is as far as that goes.
@@ -215,5 +280,5 @@ priv fn Search.whole_fields<S: ?Discard + Source>(job: Search, s: S, disk: sic.i
             }
         }
     }
-    for d in docs { exact[row_number(rank, bits, (d.id - w.start).to_u64())] = exact_cost(s, d, literal, settings, q).to_u8() }
+    for d in docs { exact[rows.number(d.id)] = exact_cost(s, d, literal, settings, q).to_u8() }
 }
