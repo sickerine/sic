@@ -109,6 +109,7 @@ only the points that weren't there for the one before, of the others all. A poin
 - If the same field appears both as a dotted name and inside an object, changing the searchable fields can still give different matches or scores from rebuilding the index.
 - With `proximityPrecision` set to `byAttribute`, repeated words with a typo or a word with synonyms can get a different score from Meilisearch.
 - Scores for `typo` and `proximity` can still differ from Meilisearch when words can be joined or split, with synonyms of several words, or with a different order of the ranking rules.
+- With ranking rules in the order `attributeRank, sort, wordPosition, typo, exactness, proximity` and more than 4,096 matches, hits that lack the last word of a search can get too low a score for `proximity`, and so a wrong place, if that word begins many others. 0.1.0-nightly.23 has this too. By reading, the default ranking rules can't lead to it.
 - With synonyms and `attributesToSearchOn`, some searches still give different answers from Meilisearch.
 - When ranking rules come before a sort by distance, places less than two metres apart can appear in the wrong order or on the wrong page.
 - The TLS library is still at an early stage and hasn't been audited. Use a proxy for anything important.
