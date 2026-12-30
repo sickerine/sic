@@ -483,6 +483,64 @@ def large_load():
                for n, s in all["searches"].items()])])
 
 
+def pages():
+    data = json.load(open(kept("pages")))
+    if not data["collections"]:
+        return "No timed rounds yet."
+    engines = ["sic", "elasticsearch", "meilisearch"]
+    text = [versions(data, *engines) + ".", f"{data['start']} to {data['end']} UTC. Five rounds in turns."]
+    for collection in data["collections"]:
+        plan, rows = collection["plan"], collection["rows"]
+        names = [n for n in engines if any(row["engine"] == n for row in rows)]
+        text.append(f"## {plan['count']:,} papers")
+        if "meilisearch" not in names:
+            one = next(c for c in data["collections"] if c["plan"]["count"] == 1_000_000)
+            disk = statistics.median(r["disk"] for r in one["rows"] if r["engine"] == "meilisearch")
+            text.append(f"Meilisearch not run: it needs more disk than we had. Its million-paper store used {disk / 1e9:.2f} GB.")
+        if plan["with_references"]:
+            text.append(f"Of {plan['sample']:,} sampled papers, {plan['lists']:,} had references in the index. "
+                        "We kept the first 20 distinct references present, in citation order. Pages without any skip that request.")
+        else:
+            text.append("These records have no reference IDs. Each paper gets 20 other papers drawn uniformly without replacement.")
+        first = rows[0]
+        text.append(f"Each engine had {first['server_threads']} logical CPUs and {first['budget'] / 2**30:g} GiB including files. "
+                    f"Clients used {first['client_threads']} other logical CPUs.")
+        for kind, title in (("paper", "The whole record"), ("references", "References"), ("similar", "Similar papers"), ("page", "The whole page")):
+            meaning = kind in ("similar", "page")
+            if meaning and not plan["vectors"]:
+                continue
+            text.append("### " + title)
+            for cold in (False, True):
+                state = "Cold" if cold else "Warm"
+                for tuned in ([False, True] if meaning else [False]):
+                    label = state + (", at least 90% found" if tuned else ", defaults" if meaning else "")
+                    main, detail = [], []
+                    for clients in (1, 16, 64, 256):
+                        group = [r for r in rows if r["kind"] == kind and r["clients"] == clients and r["cold"] == cold]
+                        samples = []
+                        for name in names:
+                            runs = [r for r in group if r["engine"] == name and r["tuned"] == tuned]
+                            if tuned and not runs:
+                                runs = [r for r in group if r["engine"] == name and not r["tuned"]]
+                            if sorted(x["round"] for x in runs) != [1, 2, 3, 4, 5]:
+                                raise ValueError(f"incomplete {kind} {clients} {label} {name}")
+                            samples.append(runs)
+                        def values(key, fmt=number):
+                            return [fmt(statistics.median(x[key] for x in runs)) for runs in samples]
+                        found = [sum(r["found"] * r["completed"] for r in runs) / sum(r["completed"] for r in runs) for runs in samples] if meaning else []
+                        qualify = [f >= .9 for f in found] if tuned else [True] * len(names)
+                        main.append([str(clients), "pages/s"] + [rate if ok else "missed" for rate, ok in zip(values("rate"), qualify)])
+                        if meaning:
+                            main.append([str(clients), "found"] + [f"{100 * f:.2f}%" for f in found])
+                        detail.append([str(clients), "failed requests"] + [f"{sum(sum(x['failed'].values()) for x in runs):,}" for runs in samples])
+                        for key, unit in (("median_ms", "typical ms"), ("p95_ms", "p95 ms"), ("cpu_ms", "CPU ms"), ("memory", "MiB"), ("bytes", "bytes")):
+                            numbers = values(key, lambda v: number(v / 2**20) if key == "memory" else f"{v:.3f}" if v < 1 else number(v))
+                            detail.append([str(clients), unit] + [v if ok else "–" for v, ok in zip(numbers, qualify)])
+                    headings = ["Clients", label] + [ENGINES[n] for n in names]
+                    text.extend([table(headings, main), folded("Time, memory and reply size", table(["Clients", "Measure", *headings[2:]], detail))])
+    return "\n\n".join(text)
+
+
 def write():
     blocks = {"../README.md": {"short": short, "large": large, "meaning": meaning, "few_boolean": few_boolean},
               "meilisearch.md": {"meilisearch": meilisearch, "facet_search": facet_search, "fetch": fetch},
@@ -490,6 +548,7 @@ def write():
               "boolean.md": {"boolean": boolean},
               "engines.md": {"engines": engines},
               "load.md": {"load": load, "large_load": large_load},
+              "pages.md": {"pages": pages},
               "vectors.md": {"vectors": vectors},
               "retrieval.md": {"retrieval": retrieval, "every": every}}
     for file, parts in blocks.items():
