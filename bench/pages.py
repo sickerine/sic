@@ -8,14 +8,15 @@
 
 Use an empty WORK for each collection. ENGINE is sic, meilisearch or elasticsearch.
 SIC and MEILISEARCH name executables, ENGINES the folder from engines/setup.sh.
-MEMORY (bytes) includes the file cache. Requires cgroup v2, numpy, orjson and pycurl.
+MEMORY (bytes) includes the file cache. Requires cgroup v2, numpy and orjson.
 """
-import argparse, datetime, hashlib, io, math, multiprocessing, os, random, signal, statistics, subprocess, sys, time
+import argparse, datetime, hashlib, http.client, io, select, math, multiprocessing, os, random, signal, statistics, subprocess, sys, time
 from pathlib import Path
 import numpy as np
-import orjson, pycurl
+import orjson
 from bench import to_merge
 from fetch import FIELDS, same
+from load import connect, whole, wire
 from nearest import WANTED, WIDTH
 sys.path.insert(0, str(Path(__file__).resolve().parent / "engines"))
 import engines, machine, race
@@ -48,7 +49,7 @@ def card(doc, fields):
 
 def units(rows):
     values = rows.astype("f8")
-    return values / np.linalg.norm(values, axis=1, keepdims=True)
+    return values / np.linalg.norm(values, axis=-1, keepdims=True)
 
 
 def truth(rows, ids):
@@ -225,82 +226,93 @@ def requests(papers, kind, q, es, tuned, limit):
             body = {"vector": vector, "hybrid": {"embedder": "v", "semanticRatio": 1},
                     "limit": limit, "attributesToRetrieve": fields}
         out.append(("similar", path, orjson.dumps(body)))
-    return out
+    return [(name, wire("POST", path, data.decode()) if data else wire("GET", path)) for name, path, data in out]
+
+
+class Reply:
+    """Let the HTTP library remove chunk framing after the clock has stopped."""
+
+    def __init__(self, raw):
+        self.raw = raw
+
+    def makefile(self, mode):
+        return io.BytesIO(self.raw)
+
+    def body(self):
+        response = http.client.HTTPResponse(self)
+        response.begin()
+        return response.read()
 
 
 def transfer(port, clients, batches, pipe, es):
-    """Drive one group of clients. Build and check JSON outside the measured interval."""
-    pool = pycurl.CurlMulti()
-    pool.setopt(pycurl.M_MAXCONNECTS, 2 * clients)
-    base = f"http://127.0.0.1:{port}"
-    active, waiting, answers = {}, iter(batches), []
-    headers = ["Content-Type: application/json", "Expect:", "Accept-Encoding: identity"]
+    """One or two persistent connections per page. No retries or parsing of documents on the clock."""
+    waiting, answers, active = iter(batches), [], {}
+    connections = 2 if len(batches[0]) > 2 else 1
+    sockets = connect(port, clients * connections)
+    groups = [sockets[i:i + connections] for i in range(0, len(sockets), connections)]
+    poll = select.epoll()
 
-    def send(handle, request, page):
-        kind, path, body = request
-        out = io.BytesIO()
-        handle.setopt(pycurl.URL, base + path)
-        handle.setopt(pycurl.WRITEFUNCTION, out.write)
-        if body is None:
-            handle.setopt(pycurl.HTTPGET, 1)
-        else:
-            handle.setopt(pycurl.POSTFIELDS, body)
-        active[handle] = (page, kind, out)
-        pool.add_handle(handle)
+    def send(sock, request, page):
+        kind, packet = request
+        if sock.send(packet) != len(packet):
+            raise ConnectionError("short write")
+        active[sock.fileno()] = [sock, kind, page, b""]
 
-    def start(handles):
+    def start(group):
         item = next(waiting, None)
         if item:
             q, first, *rest = item
-            send(handles[0], first, (handles, now(), q, rest, []))
+            send(group[0], first, (group, now(), q, rest, []))
 
-    def drive(warming):
-        opened = 0
+    def drive():
         while active:
-            pool.perform()
-            _, done, errors = pool.info_read()
-            failed = {handle: f"curl {code}" for handle, code, _ in errors}
-            for handle in [*done, *failed]:
-                end = now()
-                page, kind, out = active.pop(handle)
-                opened += handle.getinfo(pycurl.NUM_CONNECTS)
-                code = failed.get(handle, handle.getinfo(pycurl.RESPONSE_CODE))
-                if warming and code != 200:
-                    raise ValueError(("connect", code, out.getvalue()[:250]))
-                pool.remove_handle(handle)
-                if warming:
+            events = poll.poll(120)
+            if not events:
+                raise TimeoutError("no replies for two minutes")
+            for fd, _ in events:
+                sock, kind, page, previous = active[fd]
+                part = sock.recv(1 << 18)
+                if not part:
+                    raise ConnectionError("server closed a persistent connection")
+                data = previous + part
+                code = whole(data)
+                if code is None:
+                    active[fd][3] = data
                     continue
-                handles, began, q, rest, replies = page
-                replies.append((kind, code, out.getvalue()))
+                end = now()
+                del active[fd]
+                if not page:
+                    if code != 200:
+                        raise ValueError(("connect", code, data[:250]))
+                    continue
+                group, began, q, rest, replies = page
+                replies.append((kind, code, data))
                 if rest and code == 200:
-                    for h, request in zip(handles, rest):
-                        send(h, request, page)
+                    for handle, request in zip(group, rest):
+                        send(handle, request, page)
                     rest.clear()
-                elif not any(h in active for h in handles):
+                elif not any(h.fileno() in active for h in group):
                     answers.append((q, end - began, replies))
-                    start(handles)
-            if active and not done and not failed:
-                pool.select(0.1)
-        return opened
+                    start(group)
 
-    groups = [[pycurl.Curl() for _ in range(2 if len(batches[0]) > 2 else 1)] for _ in range(clients)]
-    for group in groups:
-        for handle in group:
-            handle.setopt(pycurl.HTTPHEADER, headers)
-            handle.setopt(pycurl.PROXY, "")
-            handle.setopt(pycurl.TIMEOUT, 120)
-            handle.setopt(pycurl.HTTP_VERSION, pycurl.CURL_HTTP_VERSION_1_1)
-            send(handle, ("connect", "/" if es else "/health", None), None)
-    drive(True)
-    pipe.send("ready")
-    pipe.recv()
-    cpu, began = time.process_time(), now()
-    for group in groups:
-        start(group)
-    opened = drive(False)
-    pipe.send((began, now(), time.process_time() - cpu, opened))
-    pool.close()
-    return answers
+    try:
+        health = wire("GET", "/" if es else "/health")
+        for sock in sockets:
+            poll.register(sock.fileno(), select.EPOLLIN)
+            send(sock, ("connect", health), None)
+        drive()
+        pipe.send("ready")
+        pipe.recv()
+        cpu, began = time.process_time(), now()
+        for group in groups:
+            start(group)
+        drive()
+        pipe.send((began, now(), time.process_time() - cpu))
+        return answers
+    finally:
+        poll.close()
+        for sock in sockets:
+            sock.close()
 
 
 def worker(pipe, core, port, count, papers, kind, queries, es, tuned, limit):
@@ -311,6 +323,7 @@ def worker(pipe, core, port, count, papers, kind, queries, es, tuned, limit):
         times, sizes, found, lists, failed, total = [], [], 0, 0, [], 0
         for q, seconds, replies in answers:
             total += len(replies)
+            replies = [(part, code, Reply(raw).body()) for part, code, raw in replies]
             errors = [str(code) for _, code, _ in replies if code != 200]
             hits = 0
             for part, code, data in replies:
@@ -368,9 +381,9 @@ def wave(a, side, papers, kind, clients, queries):
         times, sizes, found, lists, failures, requests, pages = zip(*checked)
         if sum(pages) != len(queries):
             raise ValueError("lost a page")
-        starts, ends, costs, opened = zip(*spans)
+        starts, ends, costs = zip(*spans)
         return dict(seconds=max(ends) - min(starts), cpu=cpu, memory=memory, faults=faults, left=left,
-                    client=sum(costs), busy=max(c / (y - x) for c, x, y in zip(costs, starts, ends)), opened=sum(opened),
+                    client=sum(costs), busy=max(c / (y - x) for c, x, y in zip(costs, starts, ends)),
                     times=sum(times, []), sizes=sum(sizes, []), found=sum(found), lists=sum(lists),
                     requests=sum(requests), failed=sum(failures, []))
     finally:
@@ -396,6 +409,7 @@ def server(a):
         side = engines.Elasticsearch("openalex", str(folder))
     else:
         side = (engines.Sic if a.engine == "sic" else engines.Meilisearch)("openalex", str(folder))
+        side.command += ["--log-level", "WARN"]
         side.program = side.command[0] = os.path.abspath(os.environ.get(a.engine.upper(), side.program))
     side.command = ["taskset", "-c", ",".join(map(str, a.server)), *side.command]
     return side
@@ -499,6 +513,11 @@ def cached(side):
 
 
 def measure(a, side, papers, kind, clients, queries):
+    def cache():
+        stats = side.http.ask("GET", "/docs/_stats/refresh,request_cache,query_cache")["_all"]["primaries"]
+        return [stats["refresh"]["total"], stats["request_cache"]["hit_count"], stats["query_cache"]["hit_count"]]
+
+    before = cache() if a.es else None
     size = clients if a.cold else len(queries)
     waves = [wave(a, side, papers, kind, clients, queries[i:i + size]) for i in range(0, len(queries), size)]
     times = sorted(t for w in waves for t in w["times"])
@@ -515,9 +534,11 @@ def measure(a, side, papers, kind, clients, queries):
                seconds=seconds, rate=n / seconds, median_ms=statistics.median(times), p95_ms=times[math.ceil(n * .95) - 1],
                cpu_ms=1000 * total("cpu") / n, memory=max(w["memory"] for w in waves),
                lists=total("lists"), bytes=sum(sum(w["sizes"]) for w in waves) / n, faults=total("faults"),
-               client_cpu=total("client") / seconds, busiest=max(w["busy"] for w in waves), reconnects=total("opened"),
+               client_cpu=total("client") / seconds, busiest=max(w["busy"] for w in waves), 
                left=max(w["left"] for w in waves) if a.cold else None,
                cached=None if a.cold else cached(side), server_threads=len(a.server), client_threads=len(a.client), budget=machine.MEMORY, disk=sum(machine.sizes(machine.files(side.data)).values()))
+    if a.es:
+        row["refreshes"], row["request_hits"], row["query_hits"] = [y - x for x, y in zip(before, cache())]
     if kind in ("similar", "page"):
         row["found"] = total("found") / (WANTED * n)
     print(orjson.dumps(row).decode(), flush=True)
@@ -569,7 +590,7 @@ def run(a, side, papers):
             finally:
                 if a.profile:
                     proc.send_signal(signal.SIGINT)
-                    if proc.wait():
+                    if proc.wait() not in (0, -signal.SIGINT, 130) or not data.stat().st_size:
                         raise ValueError("profile failed")
             save(file, row)
 
@@ -590,8 +611,10 @@ def report(folders):
             case = row["kind"], row["clients"], row["cold"], row["round"]
             if draws.setdefault(case, row["draw"]) != row["draw"]:
                 raise ValueError(f"different questions for {case}")
-            if row["reconnects"] or (not row["cold"] and row["faults"]):
-                raise ValueError(f"check connections and faults for {engine} {case}")
+            if row.get("request_hits") or row.get("refreshes"):
+                raise ValueError(f"check refreshes and cache hits for {engine} {case}")
+            if not row["cold"] and row["faults"]:
+                raise ValueError(f"check major faults for {engine} {case}")
             if row["cold"] and row["left"] > machine.FEW:
                 raise ValueError(f"cold files still in memory for {engine} {case}")
             if row["busiest"] >= .9:
