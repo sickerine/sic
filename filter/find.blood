@@ -9,7 +9,7 @@ enum Node {
     Or { parts: Vec<Node> }
     Values { field: u16, choice: sic.index.Choice }
     State { field: u16, state: sic.index.State }
-    Circle { lat: u16, lng: u16, near: Box<Node>, center: Place, radius: f64 }
+    Circle { fields: Coordinates, near: Box<Node>, center: Place, radius: f64 }
     Vectors { some: Embedded }
     Rows { rows: Chosen }
 }
@@ -17,9 +17,11 @@ enum Node {
 /// Some rows of a segment: in order, or once those are more than one in 32, a bit for each row there is.
 enum Chosen { Few { rows: Vec<u32> }, Many { bits: Vec<u64> } }
 
-fn Chosen.of(move rows: Vec<u32>, docs: u32) -> Chosen {
-    if rows.len() < docs.to_u64() / 32 {
-        rows.sort_unstable()
+priv fn smaller_as_rows(count: u64, docs: u64) -> bool { count < docs / 32 }
+
+fn Chosen.of(move rows: Vec<u32>, docs: u32, ordered: bool = false) -> Chosen {
+    if smaller_as_rows(rows.len(), docs.to_u64()) {
+        if !ordered { rows.sort_unstable() }
         return .Few(rows)
     }
     let bits = Vec.filled<u64>(docs.to_u64() / 64 + 1, 0)
@@ -119,14 +121,14 @@ fn Room.clear_run(mut r: Room, n: u32) {
 pub fn Filter.prepare(f: Filter, s: sic.index.Snapshot, rules: Rules) -> Finder fails { sic.index.Error } { f.check(s, rules)?.ready(s) }
 
 /// The same, but it first asks the disk for the columns' openings, unless they're in memory.
-pub fn Filter.prepare_cold(f: Filter, s: sic.index.Snapshot, rules: Rules) -> Finder needs { std.sys.Fs } fails { sic.index.Error } {
+pub fn Filter.prepare_cold(f: Filter, s: sic.index.Snapshot, rules: Rules, estimate: bool = true) -> Finder needs { std.sys.Fs } fails { sic.index.Error } {
     let ask = f.check(s, rules)?
     let fields: Vec<u16> = []
     ask.push_fields(mut fields)
     fields.sort_unstable()
     fields.dedup()
     s.prefetch_openings(fields)
-    ask.ready(s)
+    ask.ready(s, estimate)
 }
 
 fn Ask.push_fields(a: Ask, mut all: Vec<u16>) {
@@ -135,7 +137,7 @@ fn Ask.push_fields(a: Ask, mut all: Vec<u16>) {
         .And(parts) => for p in parts { p.push_fields(mut all) }
         .Or(parts) => for p in parts { p.push_fields(mut all) }
         .Field { field, .. } => all.push(field)
-        .Circle { lat, lng, .. } => { all.push(lat); all.push(lng) }
+        .Circle { fields, .. } => fields.include(mut all)
         _ => {}
     }
 }
@@ -143,7 +145,7 @@ fn Ask.push_fields(a: Ask, mut all: Vec<u16>) {
 /// Finds every document.
 pub fn Finder.all(s: sic.index.Snapshot) -> Finder { Ask.All.ready(s) }
 
-fn Ask.ready(a: Ask, s: sic.index.Snapshot) -> Finder { Finder { nodes: [a.at(s.segment(i)) for i in 0..s.segments()], few: .None } }
+fn Ask.ready(a: Ask, s: sic.index.Snapshot, estimate: bool = true) -> Finder { Finder { nodes: [a.at(s.segment(i), estimate) for i in 0..s.segments()], few: .None } }
 
 /// Finds these documents.
 pub fn Finder.of(s: sic.index.Snapshot, docs: [u32]) -> Finder {
@@ -172,19 +174,29 @@ pub fn Finder.among(s: sic.index.Snapshot, windows: [Vec<u64>]) -> Finder {
         f.few = .Some(docs)
         return f
     }
+    // The limit for sorting a short list is independent of the space needed for its rows. Above that
+    // limit a sparse selection can still be far smaller than a bit per row across the whole snapshot.
+    let sparse = smaller_as_rows(count, s.len())
     let nodes: Vec<Node> = []
     let run: Vec<u8> = []
     for i in 0..s.segments() {
         let segment = s.segment(i)
-        let bits = Vec.filled<u64>(segment.docs.to_u64() / 64 + 3, 0)
+        let selected: Vec<u32> = []
+        let bits: Vec<u64> = if sparse { [] } else { Vec.filled<u64>(segment.docs.to_u64() / 64 + 3, 0) }
         for j in 0..std.num.min(windows.len(), s.windows()) {
             let w = sic.index.Window.new(j)
             if windows[j].is_empty() { continue }
             let .Some(rows) = rows_in(segment, w) else { continue }
             rows.of_documents(segment, windows[j], w, mut run)
-            for k in 0..run.len() / 8 { bits[(rows.from >> 6).to_u64() + k] |= std.bytes.load_u64_le(run, k * 8) }
+            if sparse {
+                for k in 0..run.len() / 8 { push_word(std.bytes.load_u64_le(run, k * 8), rows.from.to_u64() + 64 * k, mut selected) }
+            } else {
+                for k in 0..run.len() / 8 { bits[(rows.from >> 6).to_u64() + k] |= std.bytes.load_u64_le(run, k * 8) }
+            }
         }
-        nodes.push(.Rows(.Many(move bits)))
+        if !sparse { nodes.push(.Rows(.Many(move bits))) }
+        else if selected.is_empty() { nodes.push(.Nothing) }
+        else { nodes.push(.Rows(Chosen.of(move selected, segment.docs, true))) }
     }
     Finder { nodes, few: .None, many: .Some((count, true, s.len())) }
 }
@@ -200,10 +212,7 @@ pub fn Finder.marked(move parts: Vec<Vec<u64>>) -> Finder {
         if n == 0 { nodes.push(.Nothing); continue }
         if n >= bits.len() * 2 { nodes.push(.Rows(.Many(bits))); continue }
         let rows = Vec.with_capacity<u32>(n)
-        for i in 0..bits.len() {
-            let word = bits[i]
-            while word != 0 { rows.push((64 * i + word.trailing_zeros()).to_u32()); word &= word - 1 }
-        }
+        for i in 0..bits.len() { push_word(bits[i], 64 * i, mut rows) }
         nodes.push(.Rows(.Few(rows)))
     }
     Finder { nodes, few: .None, many: .Some((count, true, rows_in_all)) }
@@ -262,18 +271,18 @@ fn open(s: sic.index.Segment, field: u16) -> Option<sic.index.Column> {
     if s.column_bytes(field) is .Some(b) { .Some(sic.index.Column.open(b)) } else { .None }
 }
 
-fn Ask.at(a: Ask, s: sic.index.Segment) -> Node {
+fn Ask.at(a: Ask, s: sic.index.Segment, estimate: bool) -> Node {
     match a {
         .Nothing => .Nothing
         .All => .All
         .Not(inner) => {
-            let n = inner.view().at(s)
+            let n = inner.view().at(s, estimate)
             if n is .Nothing { .All } else if n is .All { .Nothing } else { .Not(Box.new(move n)) }
         }
         .And(parts) => {
             let all: Vec<Node> = []
             for p in parts {
-                let n = p.at(s)
+                let n = p.at(s, estimate)
                 if n is .Nothing { return .Nothing }
                 if !(n is .All) { all.push(move n) }
             }
@@ -282,7 +291,7 @@ fn Ask.at(a: Ask, s: sic.index.Segment) -> Node {
         .Or(parts) => {
             let all: Vec<Node> = []
             for p in parts {
-                let n = p.at(s)
+                let n = p.at(s, estimate)
                 if n is .All { return .All }
                 if !(n is .Nothing) { all.push(move n) }
             }
@@ -292,7 +301,7 @@ fn Ask.at(a: Ask, s: sic.index.Segment) -> Node {
             let .Some(c) = open(s, field) else { return .Nothing }
             if what is .State(state) { return .State { field, state } }
             if what is .Values { keys, numbers } { return values_of(c.choose_equal(numbers, keys), field) }
-            values(c, field, places(c, what))
+            values(c, field, places(c, what), estimate)
         }
         .Vectors(some) => {
             let all: Vec<Node> = []
@@ -309,10 +318,10 @@ fn Ask.at(a: Ask, s: sic.index.Segment) -> Node {
             sic.geo.Part.open(bytes).find(area, mut rows)
             if rows.is_empty() { .Nothing } else { .Rows(Chosen.of(move rows, s.docs)) }
         }
-        .Circle { lat, lng, center, radius } => {
-            let (.Some(x), .Some(y)) = (open(s, lat), open(s, lng)) else { return .Nothing }
-            let near = near(x, y, lat, lng, center, radius)
-            if near is .Nothing { near } else { .Circle { lat, lng, near: Box.new(move near), center, radius } }
+        .Circle { fields, center, radius } => {
+            let .Some(c) = fields.opened(s) else { return .Nothing }
+            let near = near(c.lat, c.lng, fields.lat, fields.lng, center, radius, estimate)
+            if near is .Nothing { near } else { .Circle { fields, near: Box.new(move near), center, radius } }
         }
     }
 }
@@ -333,11 +342,19 @@ fn rarest_first(move parts: Vec<Node>, s: sic.index.Segment) -> Vec<Node> {
     [parts[x.1].clone() for x in counts]
 }
 
-fn values(c: sic.index.Column, field: u16, move places: Vec<(u32, u32)>) -> Node {
-    values_of(c.choose(move places), field)
+fn values(c: sic.index.Column, field: u16, move places: Vec<(u32, u32)>, estimate: bool = true) -> Node {
+    values_of(c.choose(move places, true, estimate), field)
 }
 
 fn values_of(move choice: sic.index.Choice, field: u16) -> Node { if choice.is_empty() { .Nothing } else { .Values { field, choice } } }
+
+/// What comes after all texts that start so.
+fn after_start(start: std.bytes.Bytes) -> std.bytes.Bytes {
+    // The last byte of a text can't be the greatest there is.
+    let end = start.clone()
+    end.set(end.len() - 1, end.byte(end.len() - 1) + 1)
+    end
+}
 
 /// Where the values that are asked for are.
 fn places(c: sic.index.Column, what: What) -> Vec<(u32, u32)> {
@@ -349,10 +366,7 @@ fn places(c: sic.index.Column, what: What) -> Vec<(u32, u32)> {
             all
         }
         .Starting(start) => {
-            // The last byte of a text can't be the greatest there is.
-            let end = start.clone()
-            end.set(end.len() - 1, end.byte(end.len() - 1) + 1)
-            [(c.past_key(start, false), c.past_key(end, false))]
+            [(c.past_key(start, false), c.past_key(after_start(start), false))]
         }
         .Containing(part) => {
             let all: Vec<(u32, u32)> = []
@@ -371,20 +385,20 @@ fn places(c: sic.index.Column, what: What) -> Vec<(u32, u32)> {
 /// At least the rows within `radius` metres of `center`. A place can have any numbers: a longitude means the same after a whole turn, and
 /// from a latitude beyond a pole it goes down again on the other side. Turns further out than 540 degrees and all such latitudes are left
 /// to whoever looks at the distance.
-fn near(lat: sic.index.Column, lng: sic.index.Column, lat_field: u16, lng_field: u16, center: Place, radius: f64) -> Node {
+fn near(lat: sic.index.Column, lng: sic.index.Column, lat_field: u16, lng_field: u16, center: Place, radius: f64, estimate: bool = true) -> Node {
     if !(radius >= 0.0) { return .Nothing }
     let angle = (radius + 0.001) / EARTH * 1.000001 + 1e-9
     let (south, north) = (center.lat - angle / sic.geo.RADIAN, center.lat + angle / sic.geo.RADIAN)
     let beyond = [(0u32, lat.past_number(-90.0, false)), (lat.past_number(90.0, true), lat.numbers)]
     let some = (lat.past_number(south, false), lat.past_number(north, true))
-    if south <= -90.0 || north >= 90.0 { return values(lat, lat_field, [beyond[0], some, beyond[1]]) }
+    if south <= -90.0 || north >= 90.0 { return values(lat, lat_field, [beyond[0], some, beyond[1]], estimate) }
     // The furthest to the east and west that the circle gets.
     let wide = (angle.sin() / (center.lat * sic.geo.RADIAN).cos()).asin() / sic.geo.RADIAN + 1e-9
     let all: Vec<(u32, u32)> = [(0, lng.past_number(-540.0, false)), (lng.past_number(540.0, true), lng.numbers)]
     for turn in [-720.0f64, -360.0, 0.0, 360.0, 720.0] { all.push((lng.past_number(center.lng - wide + turn, false), lng.past_number(center.lng + wide + turn, true))) }
-    let (part, other) = (values(lat, lat_field, [some]), values(lng, lng_field, move all))
+    let (part, other) = (values(lat, lat_field, [some], estimate), values(lng, lng_field, move all, estimate))
     let on_map: Node = if part is .Nothing || other is .Nothing { .Nothing } else { .And([part, other]) }
-    let off_map = values(lat, lat_field, [beyond[0], beyond[1]])
+    let off_map = values(lat, lat_field, [beyond[0], beyond[1]], estimate)
     if off_map is .Nothing { on_map } else if on_map is .Nothing { off_map } else { .Or([on_map, off_map]) }
 }
 
@@ -401,25 +415,11 @@ fn Node.add(node: Node, s: sic.index.Segment, from: u32, n: u32, mut room: sic.i
         .Vectors(some) => some.add(s, from, n, mut out)
         .Rows(rows) => rows.add(from, n, mut out)
         .Or(parts) => for p in parts { p.add(s, from, n, mut room, mut out) }
-        .And(_) | .Not(_) => {
+        .And(_) | .Not(_) | .Circle { .. } => {
             let some = Vec.filled<u8>(out.len(), 255)
             sic.index.cut_run(mut some, n.to_u64())
             node.narrow(s, from, n, mut room, mut some)
             for i in 0..out.len() { out[i] |= some[i] }
-        }
-        .Circle { lat, lng, near, center, radius } => {
-            let some = Vec.filled<u8>(out.len(), 0)
-            near.view().add(s, from, n, mut room, mut some)
-            let (.Some(lat), .Some(lng)) = (open(s, lat), open(s, lng)) else { return }
-            for i in 0..out.len() {
-                let b = some[i]
-                while b != 0 {
-                    let k = b.trailing_zeros()
-                    let d = from + (i * 8).to_u32() + k.to_u32()
-                    if place_of(lat, lng, d) is .Some(p) && distance(center, p) <= radius { out[i] |= 1u8 << k }
-                    b &= b - 1
-                }
-            }
         }
     }
 }
@@ -459,15 +459,15 @@ fn Node.narrow(node: Node, s: sic.index.Segment, from: u32, n: u32, mut room: si
             } else { inner.view().add(s, from, n, mut room, mut some) }
             for i in 0..run.len() { run[i] &= ~some[i] }
         }
-        .Circle { lat, lng, near, center, radius } => {
+        .Circle { fields, near, center, radius } => {
             near.view().narrow(s, from, n, mut room, mut run)
-            let (.Some(lat), .Some(lng)) = (open(s, lat), open(s, lng)) else { for i in 0..run.len() { run[i] = 0 }; return }
+            let .Some(c) = fields.opened(s) else { for i in 0..run.len() { run[i] = 0 }; return }
             for i in 0..run.len() {
                 let b = run[i]
                 while b != 0 {
                     let k = b.trailing_zeros()
                     let d = from + (i * 8).to_u32() + k.to_u32()
-                    if !(place_of(lat, lng, d) is .Some(p) && distance(center, p) <= radius) { run[i] &= ~(1u8 << k) }
+                    if !(c.at(d, true) is .Some(p) && distance(center, p) <= radius) { run[i] &= ~(1u8 << k) }
                     b &= b - 1
                 }
             }
@@ -498,11 +498,16 @@ priv fn Node.meet(node: Node, s: sic.index.Segment, from: u32, n: u32, mut room:
 
 /// Where a row is on Earth, if it says so.
 fn place_of(lat: sic.index.Column, lng: sic.index.Column, row: u32) -> Option<Place> {
+    let (x, y) = place_entries(lat, lng, row)?
+    .Some(Place { lat: lat.walk(x).number, lng: lng.walk(y).number })
+}
+
+/// Which of the numbers in both columns say it.
+fn place_entries(lat: sic.index.Column, lng: sic.index.Column, row: u32) -> Option<(u32, u32)> {
     let (a, b) = (lat.of(row), lng.of(row))
     if a.0 == a.1 || b.0 == b.1 { return .None }
     let (x, y) = (lat.entry(a.0), lng.entry(b.0))
-    if x >= lat.numbers || y >= lng.numbers { return .None }
-    .Some(Place { lat: lat.walk(x).number, lng: lng.walk(y).number })
+    if x >= lat.numbers || y >= lng.numbers { .None } else { .Some((x, y)) }
 }
 
 fn ones_in(run: [u8]) -> u64 {
@@ -531,9 +536,8 @@ fn Node.push_fields(node: Node, mut all: Vec<u16>) {
     match node {
         .Values { field, .. } => all.push(field)
         .State { field, .. } => all.push(field)
-        .Circle { lat, lng, near, .. } => {
-            all.push(lat)
-            all.push(lng)
+        .Circle { fields, near, .. } => {
+            fields.include(mut all)
             near.view().push_fields(mut all)
         }
         .Not(inner) => inner.view().push_fields(mut all)
@@ -549,7 +553,13 @@ fn Finder.run_of(f: Finder, segment: sic.index.Segment, number: u64, rows: Rows,
     if run.len() != n { run = Vec.filled<u8>(n, 0) } else { for i in 0..n / 8 { std.bytes.store_u64_le_slice(mut run, i * 8, 0) } }
     if f.nodes[number] is .Nothing { return 0 }
     f.nodes[number].add(segment, rows.from, rows.len(), mut room.inner, mut run)
-    let (removed, skip, count) = (segment.removed(), rows.first - rows.from, 0u64)
+    let count = 0u64
+    segment.removed().with { removed => count = rows.count_live(removed, mut run) }
+    count
+}
+
+priv fn Rows.count_live(rows: Rows, removed: [u64], mut run: Vec<u8>) -> u64 {
+    let (n, skip, count) = (run.len(), rows.first - rows.from, 0u64)
     for i in 0..n / 8 {
         let x = std.bytes.load_u64_le(run, i * 8)
         // The run begins with rows of the window before.
@@ -577,7 +587,12 @@ fn Rows.len(r: Rows) -> u32 { r.end - r.from }
 
 /// Adds the rows in `run` to the documents in `bits`, without those that have been removed. Whether there are any.
 fn Rows.to_documents(r: Rows, s: sic.index.Segment, run: [u8], w: sic.index.Window, mut bits: Vec<u64>) -> bool {
-    let removed = s.removed()
+    let any = false
+    s.removed().with { removed => any = r.add_live(s, removed, run, w, mut bits) }
+    any
+}
+
+priv fn Rows.add_live(r: Rows, s: sic.index.Segment, removed: [u64], run: [u8], w: sic.index.Window, mut bits: Vec<u64>) -> bool {
     let any = false
     // Without gaps between the documents, whole words move by the same distance.
     let dense = s.global(r.end - 1) - s.global(r.first) == r.end - 1 - r.first
@@ -608,7 +623,10 @@ fn Rows.to_documents(r: Rows, s: sic.index.Segment, run: [u8], w: sic.index.Wind
 
 /// The other way: puts those of the documents in `bits` that the segment has in a run. A removed row's document may be elsewhere.
 fn Rows.of_documents(r: Rows, s: sic.index.Segment, bits: [u64], w: sic.index.Window, mut run: Vec<u8>) {
-    let removed = s.removed()
+    s.removed().with { removed => r.write_live(s, removed, bits, w, mut run) }
+}
+
+priv fn Rows.write_live(r: Rows, s: sic.index.Segment, removed: [u64], bits: [u64], w: sic.index.Window, mut run: Vec<u8>) {
     let n = sic.index.run_size(r.len())
     if run.len() != n { run = Vec.filled<u8>(n, 0) }
     let (first, skip) = (s.global(r.first) - w.start, r.first - r.from)
@@ -793,9 +811,10 @@ priv fn Finder.step(f: Finder, segment: sic.index.Segment, p: Stretch, k: u32, m
     for i in 0..some.len { some[i] = 255 }
     sic.index.cut_run(mut some, n.to_u64())
     f.nodes[p.segment].narrow(segment, from, n, mut room, mut some)
-    let removed = segment.removed()
-    if removed.len() > 0 {
-        for i in 0..(n.to_u64() + 63) / 64 { std.bytes.store_u64_le_slice(mut some, i * 8, std.bytes.load_u64_le(some, i * 8) & ~removed[(from >> 6).to_u64() + i]) }
+    if !segment.removed().is_empty() {
+        segment.removed().with { removed =>
+            for i in 0..(n.to_u64() + 63) / 64 { std.bytes.store_u64_le_slice(mut some, i * 8, std.bytes.load_u64_le(some, i * 8) & ~removed[(from >> 6).to_u64() + i]) }
+        }
     }
     (from, n)
 }
@@ -933,12 +952,13 @@ fn lower_bound(all: [u32], x: u64) -> u64 {
 fn rows_of(s: sic.index.Segment, all: [u32]) -> Vec<u32> {
     let out: Vec<u32> = []
     if s.docs == 0 { return out }
-    let removed = s.removed()
-    for i in lower_bound(all, s.global(0).to_u64())..lower_bound(all, s.global(s.docs - 1).to_u64() + 1) {
-        let row = s.lower_bound(all[i])
-        if s.global(row) != all[i] { continue }
-        if removed.len() > 0 && (removed[(row >> 6).to_u64()] >> (row & 63)) & 1 == 1 { continue }
-        out.push(row)
+    s.removed().with { removed =>
+        for i in lower_bound(all, s.global(0).to_u64())..lower_bound(all, s.global(s.docs - 1).to_u64() + 1) {
+            let row = s.lower_bound(all[i])
+            if s.global(row) != all[i] { continue }
+            if removed.len() > 0 && (removed[(row >> 6).to_u64()] >> (row & 63)) & 1 == 1 { continue }
+            out.push(row)
+        }
     }
     out
 }
@@ -952,11 +972,14 @@ fn documents_of(bits: [u64], w: sic.index.Window) -> Vec<u32> {
 
 /// Adds the documents whose bits a window has.
 pub fn push_documents(bits: [u64], w: sic.index.Window, mut out: Vec<u32>) {
-    for i in 0..bits.len() {
-        let x = bits[i]
-        while x != 0 {
-            out.push(w.start + (i * 64 + x.trailing_zeros()).to_u32())
-            x &= x - 1
-        }
+    for i in 0..bits.len() { push_word(bits[i], w.start.to_u64() + 64 * i, mut out) }
+}
+
+@inline
+priv fn push_word(bits: u64, first: u64, mut out: Vec<u32>) {
+    let x = bits
+    while x != 0 {
+        out.push((first + x.trailing_zeros()).to_u32())
+        x &= x - 1
     }
 }

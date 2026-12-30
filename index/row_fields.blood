@@ -2,23 +2,26 @@ namespace sic.index
 
 // Where the fields of rows start, for finding the field of a position. A row has the place of the main field among its fields, from
 // 1, or 0 without it. Then it has the positions that each field takes, except the last one's, which ends the row and is 0 like
-// those that are missing. Many rows are packed in groups of 64, each number as wide as the largest one of its group needs. That's a
-// tenth of the memory but takes longer to read, so fewer rows are a plain table. That one has the ends of the fields instead, and
-// u32.MAX for the last one and those that are missing.
+// those that are missing. Every sixteenth field has its end instead of its span, so we can skip straight to the right sixteen.
+// Many rows are packed in groups of 64, each number as wide as the largest one of its group needs. That's a tenth of the memory but
+// takes longer to read, so fewer rows are a plain table. That one has all ends, and u32.MAX for the last one and those missing.
 
 priv const GROUP_ROWS: u64 = 64
+priv const END_EVERY: u64 = 16
 /// The most that a plain table takes.
 const PLAIN: u64 = 16 << 20
 
 /// `count` numbers a row, whose widths begin at `widths`. A row has so many bits, and the first one's are at byte `at`.
 @derive(Copy)
-priv struct RowGroup { at: u64, widths: u32, count: u32, bits: u32 }
+priv struct RowGroup { at: u64, widths: u32, count: u32, bits: u32, offsets: u32 }
 
 struct RowFields {
     /// How many numbers a row of the plain table has, or 0 if rows are packed.
     stride: u64 = 0
     groups: Vec<RowGroup> = []
     widths: Vec<u8> = []
+    /// Bit offsets in a packed row of the field ends, shared by all rows in a group.
+    offsets: Vec<u32> = []
     data: std.bytes.Bytes = std.bytes.Bytes.new()
     /// The plain table. Or the numbers of the group that isn't full yet, and where each of its rows ends.
     numbers: Vec<u32> = []
@@ -28,6 +31,32 @@ struct RowFields {
 /// The field that has a position: its place among the row's fields, its own positions and whether it's the main one.
 @derive(Copy)
 struct Found { index: u32 = 0, start: u32 = 0, end: u32 = 0, main: bool = false }
+
+/// What letters have to know of each place in the rows of a batch, a byte for each: 1, and 2 more where a field starts, and 4 more in the main field. Going through all
+/// words of a batch takes much less that way than finding the field of each place.
+@derive(std.Default)
+struct RowPlaces {
+    /// Where the bytes of each row begin.
+    starts: Vec<u32> = []
+    kinds: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Adds the next row.
+fn RowPlaces.add(mut p: RowPlaces, row: [Count], main: u16) {
+    let start = p.kinds.len()
+    p.starts.push(start.to_u32())
+    let size = 0u64
+    for c in row { size += c.span.to_u64() }
+    p.kinds.resize(start + size, 1)
+    let kinds = p.kinds.slice_mut(start, start + size)
+    let at = 0u64
+    for c in row {
+        let end = at + c.span.to_u64()
+        if c.field == main { for i in at..end { kinds[i] = 5 } }
+        kinds[at] |= 2
+        at = end
+    }
+}
 
 /// For so many rows with at most so many fields, as a plain table if that takes no more than `most` bytes.
 fn RowFields.new(rows: u64, fields: u64, most: u64) -> RowFields {
@@ -43,7 +72,7 @@ fn RowFields.add(mut f: RowFields, row: [Count], main: u16) {
     for k in 0..row.len() {
         if row[k].field == main { f.numbers[which] = (k + 1).to_u32() }
         end += row[k].span
-        if k + 1 < row.len() { f.numbers.push(if f.stride == 0 { row[k].span } else { end }) }
+        if k + 1 < row.len() { f.numbers.push(if f.stride == 0 && (k + 1) % END_EVERY != 0 { row[k].span } else { end }) }
     }
     if f.stride != 0 {
         while f.numbers.len() < which + f.stride { f.numbers.push(std.u32.MAX) }
@@ -75,9 +104,13 @@ priv fn RowFields.group(mut f: RowFields) {
         at = end
     }
     let count = f.widths.len() - first
+    let offsets = f.offsets.len().to_u32()
     let size = 0u64
-    for i in first..first + count { size += f.widths[i].to_u64() }
-    f.groups.push(RowGroup { at: f.data.len(), widths: first.to_u32(), count: count.to_u32(), bits: size.to_u32() })
+    for k in 0..count {
+        if k != 0 && k % END_EVERY == 0 { f.offsets.push(size.to_u32()) }
+        size += f.widths[first + k].to_u64()
+    }
+    f.groups.push(RowGroup { at: f.data.len(), widths: first.to_u32(), count: count.to_u32(), bits: size.to_u32(), offsets })
     let bits = Bits {}
     at = 0
     for end in f.ends {
@@ -95,7 +128,11 @@ fn RowFields.find(f: RowFields, row: u64, pos: u32) -> Found {
     if f.stride == 0 { return f.find_packed(row, pos) }
     let first = row * f.stride
     let k = first + 1
-    while pos >= f.numbers[k] { k += 1 }
+    if f.stride > END_EVERY + 1 && pos >= END_EVERY.to_u32() {
+        k += f.numbers[k..first + f.stride].partition_point({ end => end <= pos })
+    } else {
+        while pos >= f.numbers[k] { k += 1 }
+    }
     let index = (k - first - 1).to_u32()
     Found { index, start: if index == 0 { 0 } else { f.numbers[k - 1] }, end: f.numbers[k], main: f.numbers[first] == index + 1 }
 }
@@ -104,10 +141,30 @@ priv fn RowFields.find_packed(f: RowFields, row: u64, pos: u32) -> Found {
     let g = f.groups[row / GROUP_ROWS]
     let widths: [u8] = f.widths[g.widths.to_u64()..g.widths.to_u64() + g.count.to_u64()]
     let data = f.data.view_of()
-    let bit = 8 * g.at + row % GROUP_ROWS * g.bits.to_u64()
+    let base = 8 * g.at + row % GROUP_ROWS * g.bits.to_u64()
+    let bit = base
     let main = take_bits(data, mut bit, widths[0].to_u64())
     let (start, k) = (0u32, 1u64)
-    while k < widths.len {
+    let (limit, last) = (widths.len, std.u32.MAX)
+    // The ends up to pos, then larger ones, then zeros for fields this row hasn't got.
+    let (lo, hi) = (0u64, (widths.len - 1) / END_EVERY)
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let i = (m + 1) * END_EVERY
+        let at = base + f.offsets[g.offsets.to_u64() + m].to_u64()
+        let end = take_bits(data, mut at, widths[i].to_u64())
+        if end != 0 && end <= pos {
+            lo = m + 1
+            k = i + 1
+            start = end
+            bit = at
+        } else {
+            hi = m
+            limit = i
+            last = if end == 0 { std.u32.MAX } else { end }
+        }
+    }
+    while k < limit {
         let span = take_bits(data, mut bit, widths[k].to_u64())
         if span == 0 { break }
         let end = start + span
@@ -115,7 +172,7 @@ priv fn RowFields.find_packed(f: RowFields, row: u64, pos: u32) -> Found {
         start = end
         k += 1
     }
-    Found { index: (k - 1).to_u32(), start, end: std.u32.MAX, main: main.to_u64() == k }
+    Found { index: (k - 1).to_u32(), start, end: last, main: main.to_u64() == k }
 }
 
 @inline

@@ -26,17 +26,20 @@ priv fn Result.all_failed(mut r: Result, g: Group, x: Error) {
     for i in 0..g.uids.len() { r.failed(g.uids[i], failed_details(g.jobs[i].details()), x) }
 }
 
-/// Does the tasks as they come, until `stop`. `room` tells whether the disk has room for so many bytes.
-pub fn Engine.work(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+/// Does the tasks as they come, until `stop`. `room` tells whether the disk has room for so many bytes, and `long` after how long
+/// a pause the memory of new columns is given back.
+pub fn Engine.work(e: Engine, long: u64 = LONG_REST, room: (u64) -> bool) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
     if (Shared.with_mutex(e.busy) { mut b => std.mem.take(mut b.unswept) }) is .Some(why) {
         std.Log.error("The disk refused to make the log safe at the start, so nothing was removed that may be left over, and changes are refused: $why")
     }
+    let since = std.sys.Clock.now()
+    let quiet: Option<u64> = .Some(since)
     loop {
         let over: bool = Shared.with_mutex(e.busy) { mut b =>
             b.called_off = b.over
             b.dir = .None
             b.written = 0
-            b.grew = false
+            b.may_learn = false
             b.over
         }
         if over { return }
@@ -47,20 +50,27 @@ pub fn Engine.work(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, http.Clie
             .Err(x) => {
                 // The disk may be full. Nothing is lost by trying again in a while.
                 std.Log.error("${x.message}")
+                if x.code == FULL { let _ = e.ledger.drop_old() }
                 e.recover()
                 std.sys.Clock.sleep(std.time.seconds(1))
                 true
             },
         }
         if again {
+            since = std.sys.Clock.now()
+            quiet = .Some(since)
             if (try e.thin_out(room)) is .Err(x) { std.Log.error("Merging segments: ${x.message}") }
         } else {
             bell.with { f =>
                 if (Shared.with_mutex(e.busy) { mut b => b.over }) { return }
                 e.tidy_up(f, room)
-                if e.has_spare_log() && !f.wait_timeout(QUIET) { e.shorten_log(f) }
-                let _ = f.wait_timeout(if e.crowded() || e.lacks_room() || e.puts_learning_off() { AGAIN } else { 3_600_000_000_000 })
-                Shared.with_mutex(e.shelf) { mut s => s.asleep = false }
+                if (e.has_spare_log() || e.ledger.has_old()) && !f.wait_timeout(e.quiet()) {
+                    // The next load makes itself another.
+                    let _ = e.ledger.drop_old()
+                    e.ledger.trim()
+                    if e.has_spare_log() { e.shorten_log(f) }
+                }
+                quiet = e.sleep(f, room, quiet, long.saturating_sub(std.sys.Clock.now().saturating_sub(since)))
             }
         }
         Shared.release_with(move bell) { move f => std.sync.WaitFlag.close(move f) }
@@ -83,6 +93,67 @@ fn Engine.tidy_up(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool) needs
     }
 }
 
+/// How many nanoseconds a pause must last for each byte that's copied to put a small index into one segment. However small uploads
+/// come, that makes segments of 8.6 GB a day at most. With little memory their lists of words go through other files first, so up to twice
+/// as much is written.
+priv const FOR_A_BYTE: u64 = 10_000
+
+/// For how many nanoseconds nothing should come before it's looked at which small indexes there are. With many open ones that takes up
+/// to half as long as a small change.
+priv const LULL: u64 = 100_000_000
+
+/// Waits for something to do. Nothing has come since `quiet`, and once that's long enough small indexes are put into one segment each.
+/// Returns since when it's quiet, or None once that was done, for one that's damaged stays as it is and isn't tried again in this pause.
+fn Engine.sleep(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool, quiet: Option<u64>, long: u64 = LONG_REST) -> Option<u64> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let rung = bell.wait_timeout(LULL)
+    let (wait, enough, frees): (u64, bool, bool) = if rung { (0, false, false) } else { e.nap(quiet, long.saturating_sub(LULL)) }
+    if wait != 0 { rung = bell.wait_timeout(wait) }
+    let opened: u64 = Shared.with_mutex(e.shelf) { mut s => s.asleep = false; s.opened }
+    if !rung {
+        if enough { e.rest(bell, room, .Whole) }
+        if frees { e.free_columns(bell) }
+        if !enough && !bell.is_set() { return quiet }
+    }
+    // Without room there's another try in a while, also for one whose minute has ended since.
+    if rung || bell.is_set() || e.crowded() || !(Shared.with_mutex(e.busy) { mut b => b.no_room.all.is_empty() }) { return .Some(std.sys.Clock.now()) }
+    let now = std.sys.Clock.now()
+    Shared.with_mutex(e.shelf) { mut s => s.last_whole = .Some((opened, now)) }
+    .None
+}
+
+/// How long to wait, whether to join small indexes then and whether to give back the memory of new columns.
+fn Engine.nap(e: Engine, quiet: Option<u64>, long: u64 = LONG_REST) -> (u64, bool, bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let (most, frees) = e.rests_for(long)
+    // An index opened during the last pass or before the worker fell asleep again rang no bell.
+    let start: Option<u64> = if quiet.is_some() { quiet } else {
+        Shared.with_mutex(e.shelf) { mut s =>
+            if s.last_whole is .Some((seen, at)) && seen != s.opened { Option<u64>.Some(at) } else { .None }
+        }
+    }
+    let .Some(since) = start else { return (most, false, frees) }
+    let left: u64 = if e.crowded() { 0 } else { e.scattered_bytes() }
+    if left == 0 { return (most, false, frees) }
+    let wait: u64 = std.num.max(left.saturating_mul(FOR_A_BYTE), e.patience(.Whole)).saturating_sub(std.sys.Clock.now().saturating_sub(since))
+    (std.num.min(wait, most), wait <= most, frees && most <= wait)
+}
+
+/// The bytes of all small indexes that are open and in more than one segment, but for those that there was no room for.
+fn Engine.scattered_bytes(e: Engine) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let bytes = 0u64
+    let open = Shared.with_mutex(e.shelf) { mut s => s.numbers() }
+    for dir in open {
+        if e.lacks_room(.Some(dir)) { continue }
+        let held = Shared.with_mutex(e.shelf) { mut s => s.held_store(dir) }
+        if move held is .Some(store) {
+            defer sic.index.Store.close(move store)
+            let snap = store.snapshot() ?? continue
+            bytes += snap.scattered(e.options.memory, e.options.broke_down)
+            sic.index.Snapshot.close(move snap)
+        }
+    }
+    bytes
+}
+
 /// Gives a batch up that failed on the way, for it to be done again. One that's only to be written down isn't.
 fn Engine.recover(e: Engine) {
     if (Shared.with_mutex(e.busy) { mut b => b.unfinished is .None }) { Shared.with_mutex(e.ledger.queue) { mut q => q.abandon() } }
@@ -90,7 +161,7 @@ fn Engine.recover(e: Engine) {
 
 /// How long it is, in nanoseconds, until segments are merged after there was no room for it, the disk refused to make an index
 /// safe, or a breakdown.
-priv const AGAIN: u64 = 60_000_000_000
+const AGAIN: u64 = 60_000_000_000
 
 /// Whether that's still to come. A merge may be what the server broke down with, and if it did so again and again within
 /// seconds of its start, it wouldn't be started anymore.
@@ -103,9 +174,21 @@ fn Engine.crowded(e: Engine) -> bool needs { std.sys.Clock } {
 struct Waits { all: Vec<(u32, u64)> = [] }
 
 /// Whether one of them still waits, or any.
-priv fn Waits.has(mut w: Waits, dir: Option<u32>, now: u64) -> bool {
+priv fn Waits.has(w: Waits, dir: Option<u32>, now: u64) -> bool { w.all.any({ x => now < x.1 && (dir is .None || dir == .Some(x.0)) }) }
+
+priv fn Waits.put(mut w: Waits, dir: u32, until: u64) {
+    w.all.retain { x => x.0 != dir }
+    w.all.push((dir, until))
+}
+
+/// How long it is until the first of them is due, if there are any. One that's due already, as something else took so long, is told
+/// that once and then forgotten.
+priv fn Waits.first(mut w: Waits, now: u64) -> Option<u64> {
+    let first: Option<u64> = .None
+    for x in w.all { first = .Some(std.num.min(first ?? x.1, x.1)) }
     w.all.retain { x => now < x.1 }
-    w.all.any({ x => dir is .None || dir == .Some(x.0) })
+    let .Some(at) = first else { return .None }
+    .Some(at.saturating_sub(now))
 }
 
 /// The same for an index that there was no room for, or any. Others may need less.
@@ -124,7 +207,8 @@ fn Engine.puts_learning_off(e: Engine, dir: Option<u32> = .None) -> bool needs {
 // rings the same bell that wakes the worker from its wait.
 fn Engine.rest(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool, chore: Chore = .Learning) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
     let open = Shared.with_mutex(e.shelf) { mut s => s.numbers() }
-    let waits: bool = chore != .Learning && e.waits_to_learn()
+    // At the end of a long pause learning has had its turn, and an index that couldn't isn't left out.
+    let waits: bool = chore != .Learning && chore != .Whole && e.waits_to_learn()
     for dir in open {
         if bell.is_set() { return }
         // A start may have found it like that.
@@ -146,11 +230,12 @@ fn Engine.rest(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool, chore: C
     }
 }
 
-/// What there is to do in a pause: small merges, all merges, and learning models with the merges after it.
+/// What there is to do in a pause: small merges, all merges, learning models with the merges after it, and at last putting each small
+/// index into one segment, for which `sleep` waits.
 @derive(Copy, Eq)
-enum Chore { Little, Merges, Learning }
+enum Chore { Little, Merges, Learning, Whole }
 
-priv fn Chore.place(c: Chore) -> u64 { match c { .Little => 0, .Merges => 1, .Learning => 2 } }
+priv fn Chore.place(c: Chore) -> u64 { match c { .Little => 0, .Merges => 1, .Learning => 2, .Whole => 3 } }
 
 /// What to do in a pause, one after the other. Small merges are only made first while the others have to wait, or what a load
 /// leaves would be merged twice.
@@ -202,36 +287,77 @@ priv fn Engine.learns(e: Engine, store: sic.index.Store, dir: u32, chore: Chore,
 
 /// Which models an index may learn. In a pause that's a chore of its own, which comes last. While `more`
 /// large batches come there may never be one, and an index that has outgrown its model learns in between. That can take ten
-/// seconds, so it's only done after a batch that made the index grow, as a load does. Changes to what's there don't wait for it.
+/// seconds, so it's only done after a batch that made the index grow, as a load does. Changes to what's there don't wait for it,
+/// unless it's `overdue`.
 priv fn Engine.may_learn(e: Engine, dir: u32, chore: Chore, more: bool) -> sic.index.Learn needs { std.sys.Clock } {
-    if e.puts_learning_off(.Some(dir)) { .Never } else if chore == .Learning { .First } else if more && (Shared.with_mutex(e.busy) { mut b => b.grew }) { .Needed } else { .Never }
+    if e.puts_learning_off(.Some(dir)) { .Never } else if chore == .Learning { .First } else if more && (Shared.with_mutex(e.busy) { mut b => b.may_learn && std.sys.Clock.now() >= b.rested }) { .Needed } else { .Never }
 }
 
-/// Between batches segments are merged once there are more than this many that can be. Small batches only get as much
-/// memory for it as makes small merges, so that the next one doesn't wait for long. The others get some for each document.
-priv const SEGMENTS: u64 = 32
+/// Between batches segments are merged once there are more than this many that can be, and only until there aren't any more, as the
+/// next batch waits for it. With more, searches between the batches would take longer. Small batches only get as much memory for it as
+/// makes small merges. The others get some for each document.
+priv const SEGMENTS: u64 = 24
 priv const LITTLE: u64 = 16 << 20
 priv const FOR_EACH: u64 = 20_000
 
-/// Merges what batches leave, as long as tasks keep coming.
+/// How many nanoseconds an index is due to learn before the next batch waits for that, whatever the last one was. All that comes is
+/// packed worse until then.
+priv const OVERDUE: u64 = 3_600_000_000_000
+
+/// Whether an index has been due for that long, with no pause in which it could learn. That's its turn, and however it ends, the next
+/// is only as much later. An index that has learned isn't due again before it's nine times as large.
+priv fn Engine.overdue(e: Engine, store: sic.index.Store, snap: sic.index.Snapshot, dir: u32) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let due: bool = snap.learns(e.options.memory, e.options.broke_down, .Needed)
+    let waits: bool = due && (store.is_uncounted() || e.crowded() || e.lacks_room(.Some(dir)) || e.puts_learning_off(.Some(dir)))
+    let t: u64 = std.sys.Clock.now()
+    Shared.with_mutex(e.busy) { mut b =>
+        let since: u64 = match b.due.find_index({ x => x.0 == dir }) { .Some(i) => b.due[i].1, .None => t }
+        b.due.retain { x => x.0 != dir }
+        let turn: bool = due && !waits && t >= std.num.max(since + OVERDUE, b.rested)
+        if due { b.due.push((dir, if turn { t } else { since })) }
+        turn
+    }
+}
+
+/// Merges what batches leave, as long as tasks keep coming. An index that has outgrown its model learns a new one, however few segments
+/// it has, for a load may bring no pause at all.
 fn Engine.thin_out(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
     let (.Some(dir), written) = Shared.with_mutex(e.busy) { mut b => (b.dir, b.written) } else { return }
-    let memory: u64 = std.num.min(e.options.memory, std.num.max(LITTLE, written.saturating_mul(FOR_EACH)))
     let held = Shared.with_mutex(e.shelf) { mut s => s.held_store(dir) }
     if move held is .Some(store) {
         defer sic.index.Store.close(move store)
         let snap = store.snapshot() catch { x => fail from_index(x) }
-        let many: bool = snap.needs_trim(memory, SEGMENTS)
+        // After a small batch there's too little memory to learn, so then it gets all.
+        let overdue: bool = e.overdue(store, snap, dir)
+        if overdue { Shared.with_mutex(e.busy) { mut b => b.may_learn = true } }
+        let memory: u64 = if overdue { e.options.memory } else { std.num.min(e.options.memory, std.num.max(LITTLE, written.saturating_mul(FOR_EACH))) }
+        let more: bool = overdue || memory > LITTLE
+        let many: bool = !overdue && snap.needs_trim(memory, SEGMENTS)
+        let outgrown: bool = snap.learns(memory, e.options.broke_down, e.may_learn(dir, .Little, more))
+        let small: bool = outgrown && snap.scattered(memory, e.options.broke_down) > 0
         sic.index.Snapshot.close(move snap)
         // For small batches the cost of starting a join outweighs the cost of copying records.
-        if many { e.merge(store, dir, memory, std.sync.WaitFlag.new(), room, .Little, memory > LITTLE)? }
+        if many || outgrown { e.merge(store, dir, memory, std.sync.WaitFlag.new(), room, .Little, more, if many { .Few } else { .Once })? }
+        // All that a small index has was written with the old model or none, and takes little time to write anew. Not if it couldn't
+        // learn, for then it tries again each minute.
+        if small && !e.puts_learning_off(.Some(dir)) { e.merge(store, dir, memory, std.sync.WaitFlag.new(), room, .Whole, more, .Once)? }
     }
 }
 
-/// Merges segments until there's nothing more to merge, no room for it, or something else to do. Asking for room may take
+priv fn are_many(store: sic.index.Store, memory: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let snap = store.snapshot() catch { x => fail from_index(x) }
+    defer sic.index.Snapshot.close(move snap)
+    snap.needs_trim(memory, SEGMENTS)
+}
+
+/// When merging ends: with nothing left to merge, after the first step, or once there are few enough segments, as the next batch waits.
+@derive(Copy, Eq)
+enum Until { Done, Once, Few }
+
+/// Merges segments until there's nothing more to merge, no room for any of it, or something else to do. Asking for room may take
 /// a model that's learned anew, so after a no there's a pause. Nothing that's merged waits for a model that can't be learned.
 /// While `more` large batches come each record is copied as seldom as possible.
-priv fn Engine.merge(e: Engine, store: sic.index.Store, dir: u32, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, chore: Chore, more: bool = false)
+priv fn Engine.merge(e: Engine, store: sic.index.Store, dir: u32, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, chore: Chore, more: bool = false, until: Until = .Done)
     needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
     if e.crowded() || e.lacks_room(.Some(dir)) { return }
     let mark = e.desk.set(dir)
@@ -242,38 +368,111 @@ priv fn Engine.merge(e: Engine, store: sic.index.Store, dir: u32, memory: u64, b
         let began: u64 = std.sys.Clock.now()
         // What isn't in the log yet isn't merged at all.
         let learns: bool = !store.is_uncounted() && e.learns(store, dir, chore, memory, more)
-        let result = try store.merge_with_room(memory, bell, { bytes => if learns { room(bytes) } else { e.asks(dir, bytes, room) } }, e.options.broke_down, chore != .Little, more, e.may_learn(dir, chore, more))
+        let files = sic.index.Abandoned.new()
+        // The last answer is yes if a smaller merge than the first has room. `lacking` is the most that there was none for.
+        let (fits, lacking, last): (Option<bool>, u64, u64) = (.None, 0, 0)
+        let result = try store.join_for(memory, bell, { bytes =>
+            let yes = e.asks(bytes, room)
+            fits = .Some(yes)
+            last = bytes
+            if !yes { lacking = std.num.max(lacking, bytes) }
+            yes
+        }, mut files, e.options.broke_down, chore != .Little, more, e.may_learn(dir, chore, more), chore == .Whole, { => false })
+        if !files.is_empty() { e.leave_files(move files) }
+        // Somebody else may take the room after a yes. To begin again at once would only fill the disk once more.
+        if !learns && fits == .Some(true) && result is .Err(x) && x.code == FULL {
+            e.put_off(dir, std.num.max(lacking, last), std.sys.Clock.now() + AGAIN)
+            return
+        }
+        // If a task has come there may be smaller ones that it wasn't asked for yet.
+        if !learns && fits == .Some(false) && !bell.is_set() { e.put_off(dir, lacking, e.lacks_until()) }
+        if !learns && fits == .Some(true) && lacking == 0 { Shared.with_mutex(e.busy) { mut b => b.crammed.retain { x => x.0 != dir } } }
+        let ran: u64 = std.sys.Clock.now().saturating_sub(began)
+        // Many indexes may be due at once, an hour after a start say. Between batches learning takes at most a tenth of a busy server's time.
+        if learns && chore == .Little { Shared.with_mutex(e.busy) { mut b => b.rested = began + ran + ran * SELDOM } }
         if result is .Err(x) {
             e.found(dir, from_index(x))
-            if !learns { fail from_index(x) }
-            std.Log.error("Merging segments: ${from_index(x).message}")
+            let why = e.not_joined(dir, x)
+            if !learns { fail why }
+            std.Log.error("Merging segments: ${why.message}")
         }
         if result is .Ok(true) {
             e.note_merge(store, dir)?
+            if until == .Once || (until == .Few && !are_many(store, memory)?) { break }
             continue
         }
-        let ran: u64 = std.sys.Clock.now().saturating_sub(began)
         if result is .Ok(_) && (bell.is_set() || !learns) {
             if bell.is_set() { Shared.with_mutex(e.busy) { mut b => b.wasted[chore.place()] += ran } }
             break
         }
         let t: u64 = began + ran
-        Shared.with_mutex(e.busy) { mut b => b.unlearned.all.push((dir, t + std.num.max(AGAIN, ran * SELDOM))) }
+        Shared.with_mutex(e.busy) { mut b => b.unlearned.put(dir, t + std.num.max(AGAIN, ran * SELDOM)) }
+        if until == .Once { break }
     }
 }
 
-/// How many times as long as learning took is waited after it was in vain, if that's more than usual.
+/// How many times as long as learning took is waited after it was in vain, if that's more than usual, or after it held up a batch.
 priv const SELDOM: u64 = 10
 
-priv fn Engine.asks(e: Engine, dir: u32, bytes: u64, room: (u64) -> bool) -> bool needs { std.sys.Clock } {
+// One notice suffices for all the files waiting. A full channel can't take the notice, so the writer does the work.
+fn Engine.leave_files(e: Engine, move files: sic.index.Abandoned) needs { std.sys.Fs } {
+    let first: bool = Shared.with_mutex(e.busy) { mut b =>
+        b.abandoned.push(move files)
+        b.abandoned.len() == 1
+    }
+    if first && !e.hints.with({ c => c.try_send(sic.index.Upcoming.cleanup()) is .Ok(_) }) { e.clear_abandoned() }
+}
+
+// Look before asking the disk. The worker might finish between a refusal and the retry.
+priv fn Engine.has_abandoned(e: Engine) -> bool { Shared.with_mutex(e.busy) { mut b => b.removing || !b.abandoned.is_empty() } }
+
+fn Engine.clear_abandoned(e: Engine) needs { std.sys.Fs } {
+    Shared.with_mutex(e.clearing) { mut unused =>
+        let _ = unused
+        let all: Vec<sic.index.Abandoned> = Shared.with_mutex(e.busy) { mut b =>
+            b.removing = true
+            std.mem.take(mut b.abandoned)
+        }
+        for files in move all { files.clear() }
+        Shared.with_mutex(e.busy) { mut b => b.removing = false }
+    }
+}
+
+/// Whether there's room for so many bytes, if need be without files that nobody needs any more.
+fn Engine.asks(e: Engine, bytes: u64, room: (u64) -> bool) -> bool needs { std.sys.Fs } {
+    // The files still occupy space. If the first reservation fails, finish removing them before putting the join off.
+    let waiting = e.has_abandoned()
     if room(bytes) { return true }
-    let t: u64 = std.sys.Clock.now()
-    Shared.with_mutex(e.busy) { mut b => b.no_room.all.push((dir, t + AGAIN)) }
-    false
+    if e.ledger.drop_old() {
+        e.forget_room()
+        if room(bytes) { return true }
+    }
+    if !waiting { return false }
+    e.clear_abandoned()
+    e.forget_room()
+    room(bytes)
+}
+
+/// Notes that there's no room to merge any segments of an index, of which the next need so many bytes. That's tried again after `until`,
+/// but only told again once more or less is needed, or after there was room.
+priv fn Engine.put_off(e: Engine, dir: u32, bytes: u64, until: u64) needs { std.Log } {
+    let uid = ""
+    Shared.with_mutex(e.ledger.catalog) { mut c => for x in c.indexes.values() { if x.dir == dir { uid = x.uid.clone() } } }
+    let line = "Merging index \"$uid\" needs ${size_in_words(bytes + LEFT)} free on the disk that holds ${sic.text.quoted(e.options.dir)}.\nYou can still search this index. sic will try again within ${AGAIN / 1_000_000_000} seconds."
+    let new: bool = Shared.with_mutex(e.busy) { mut b =>
+        b.no_room.put(dir, until)
+        let known = b.crammed.any({ x => x.0 == dir && x.1 == line })
+        if !known {
+            b.crammed.retain { x => x.0 != dir }
+            b.crammed.push((dir, line.clone()))
+        }
+        !known
+    }
+    if new { std.Log.error(line) }
 }
 
 /// Notes that the disk has refused something that can be tried again in a while.
-priv fn Engine.leave_the_disk(e: Engine) needs { std.sys.Clock } {
+fn Engine.leave_the_disk(e: Engine) needs { std.sys.Clock } {
     let t: u64 = std.sys.Clock.now()
     Shared.with_mutex(e.busy) { mut b => b.refused = .Some(t) }
 }
@@ -304,6 +503,7 @@ struct Done { group: Group, result: Result, started: i64, dir: Option<u32> }
 /// Does a batch, unless it's to be given up.
 fn Engine.outcome(e: Engine, g: Group) -> Option<Done> needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
     let started: i64 = now()
+    Shared.with(e.far) { x => x.store(0, .Relaxed) }
     let _ = Shared.with_mutex(e.ledger.queue) { mut q => q.begin(g.uids, started, g.reason) }
     let tally = sic.embedders.Tally.new()
     Shared.with_mutex(e.asked) { mut t => t = tally }
@@ -314,7 +514,8 @@ fn Engine.outcome(e: Engine, g: Group) -> Option<Done> needs { std.sys.Fs, http.
         .Ok(_) => Shared.with_mutex(e.busy) { mut b => b.hindered = false },
         .Err(x) => {
             e.take_back(dir)
-            if x.code == "aborted" {
+            // On a full disk the room of the file that was the log before may be enough for it.
+            if x.code == "aborted" || x.code == FULL && e.ledger.drop_old() {
                 Shared.with_mutex(e.ledger.queue) { mut q => q.abandon() }
                 return .None
             }
@@ -363,24 +564,43 @@ priv fn Engine.lacks_documents(e: Engine, g: Group) -> bool needs { std.sys.Fs }
 /// what the batch left in its index. Then the files of that are made safe where they are, and if what's left to write is still
 /// too much, nothing of the batch stays and its tasks fail. If it couldn't end, no task that makes room would get its turn.
 priv fn Engine.write_down(e: Engine, mut d: Done, mut gone: Vec<u32>) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
-    if (try e.end(d, mut gone)) is .Err(x) {
+    let waiting = e.has_abandoned()
+    let end = try e.end(d, mut gone)
+    // Trying again wouldn't help, and nothing of it is written.
+    if end is .Err(x) && x == too_deep() {
+        e.take_back(d.dir)
+        d.result.all_failed(d.group, x)
+        end = try e.end(d, mut gone)
+    }
+    // Once the log has the ending only its sync may be retried, by Ledger.finish.
+    if waiting && end is .Err(x) && e.is_too_much(x) {
+        e.clear_abandoned()
+        end = try e.end(d, mut gone)
+    }
+    if end is .Err(x) {
         if !e.is_too_much(x) { fail x }
-        if e.lighten(d.dir) {
+        if e.ledger.drop_old() {
+            match try e.end(d, mut gone) {
+                .Ok(_) => return,
+                .Err(y) => if !e.is_too_much(y) { fail y },
+            }
+        }
+        if e.lighten(d.dir, d.group.leaves()) {
             let again = try e.end(d, mut gone)
             if again is .Ok(_) { return }
             if again is .Err(y) { if !e.is_too_much(y) { fail y } }
         }
         e.take_back(d.dir)
         d.result.all_failed(d.group, x)
-        e.end(d, mut gone)?
+        e.end(d, mut gone, true)?
     }
 }
 
-priv fn Engine.end(e: Engine, d: Done, mut gone: Vec<u32>) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn Engine.end(e: Engine, d: Done, mut gone: Vec<u32>, together: bool = false) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     // Afterwards the catalog doesn't know them any more.
     gone = e.dropped(d.result.effects)
     // The clock may have been set back.
-    e.ledger.finish(d.result.endings, d.result.effects, std.num.max(now(), d.started), object_of(d.result.stats.clone()))?
+    e.ledger.finish(d.result.endings, d.result.effects, std.num.max(now(), d.started), object_of(d.result.stats.clone()), together)?
 }
 
 /// Whether the log had no room for the end of a batch, of which nothing is written then.
@@ -389,8 +609,11 @@ priv fn Engine.is_too_much(e: Engine, x: Error) -> bool { x.code == FULL && (Sha
 /// Does the next batch, if there is one.
 fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
     e.desk.wipe()
+    e.forget_room()
     // The process before this one may have been killed before it made the directory of a new index safe.
     if !(Shared.with_mutex(e.busy) { mut b => b.named }) {
+        // Even an idle worker could save a manifest ahead of a batch found at startup.
+        e.ledger.settle_found()?
         sync_dir("${e.options.dir}/indexes/.")?
         Shared.with_mutex(e.busy) { mut b => b.named = true }
     }
@@ -411,12 +634,13 @@ fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, 
         fail x
     }
     let Done { group: g, result: r, dir, .. } = d
-    if dir is .Some(n) { Shared.with_mutex(e.shelf) { mut s => s.accept(n) } }
+    if dir is .Some(n) { e.accept(n) }
     // From now on a log that doesn't have this index isn't all that was written.
     if r.made is .Some(n) { let _ = try write_quickly("${e.options.dir}/indexes/$n/known", []) }
     for i in 0..g.jobs.len() { e.remove_documents(g.uids[i], g.jobs[i]) }
     if g.step == .Cancel { e.sweep_files(r.endings) }
     if (try e.notify(r.endings)) is .Err(x) { std.Log.error("Telling webhooks: ${x.message}") }
+    if !gone.is_empty() { e.clear_abandoned() }
     for d in gone {
         let path: str = Shared.with_mutex(e.shelf) { mut s =>
             s.drop(d)
@@ -429,8 +653,13 @@ fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, 
     // The tasks are done. If there's no room for any of this, it's for after another batch.
     if (try e.settle_indexes(dir)) is .Err(x) { std.Log.error("Making an index safe: ${x.message}") }
     let (size, living) = e.ledger.size()
-    if size > living * 2 + SLACK && !e.lacks_room(.Some(THE_LOG)) { if (try e.rewrite_log()) is .Err(x) { e.leave_the_log(x) } }
+    if size > living * 2 + SLACK && !e.lacks_room(.Some(THE_LOG)) { if (try e.rewrite_log(0, next_mark())) is .Err(x) { e.leave_the_log(x) } }
     true
+}
+
+/// Retires the reader pool after the catalog has the new settings.
+fn Engine.accept(e: Engine, number: u32) needs { std.sys.Fs } {
+    if move (Shared.with_mutex(e.shelf) { mut s => s.accept(number) }) is .Some(old) { sic.index.Store.close(move old) }
 }
 
 /// How many bytes of the log may be dead without being worth a new one.
@@ -440,40 +669,80 @@ priv const SLACK: u64 = 16 << 20
 priv const TRIFLE: u64 = 256 << 10
 priv const QUIET: u64 = 5_000_000_000
 
+/// How long a pause has to last for it. Each time a task came before the new log was there it's twice as long, up to about five
+/// minutes, or tasks that come just then again and again would each cost most of a log. Once more than [[SLACK]] is dead, the log
+/// is written anew after a batch, and that isn't given up.
+fn Engine.quiet(e: Engine) -> u64 { QUIET << std.num.min(Shared.with_mutex(e.busy) { mut b => b.gave_way }, 6) }
+
+/// After how long a pause new columns are written that are only in memory, however few bytes the log gets rid of by that.
+/// Any task ends the pause, whatever index it's about.
+const LONG_REST: u64 = 300_000_000_000
+
+/// The open indexes with such columns.
+fn Engine.with_columns(e: Engine) -> Vec<u32> { Shared.with_mutex(e.shelf) { mut s => [n for n in s.numbers() if s.held_bytes(n) > 0] } }
+
+/// The open indexes that are made safe to shorten the log. That writes their new columns, which mustn't be more than what the log
+/// gets rid of. Else a few changes now and then would each cost a whole column. The new log keeps the commits of the others.
+priv fn Engine.worth_settling(e: Engine) -> Vec<u32> {
+    let open: Vec<(u32, u64)> = Shared.with_mutex(e.shelf) { mut s => [(n, s.held_bytes(n)) for n in s.numbers()] }
+    Shared.with_mutex(e.ledger.queue) { mut q => [n for (n, held) in open if q.commits.size(.Some([n])) >= std.num.max(held, 1)] }
+}
+
+/// How long the worker sleeps if nothing comes, and whether it gives the memory of new columns back then. What the disk
+/// refused and what was put off is tried again sooner than that.
+fn Engine.rests_for(e: Engine, long: u64 = LONG_REST) -> (u64, bool) needs { std.sys.Clock } {
+    if e.crowded() { return (AGAIN, false) }
+    let t: u64 = std.sys.Clock.now()
+    let (room, learning) = Shared.with_mutex(e.busy) { mut b => (b.no_room.first(t), b.unlearned.first(t)) }
+    if room.is_some() || learning.is_some() { return (std.num.min(room ?? std.u64.MAX, learning ?? std.u64.MAX), false) }
+    if e.with_columns().is_empty() { (3_600_000_000_000, false) } else { (long, true) }
+}
+
+/// Gives the memory of new columns back.
+priv fn Engine.free_columns(e: Engine, bell: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    for dir in e.with_columns() {
+        if bell.is_set() { return }
+        if (try e.settle_index(dir)) is .Err(x) {
+            std.Log.error("Making an index safe: ${x.message}")
+            return e.leave_the_disk()
+        }
+    }
+    if !bell.is_set() && e.has_spare_log() { e.shorten_log(bell) }
+}
+
 /// Stands for the log among the indexes that there was no room for.
 priv const THE_LOG: u32 = 0xffff_ffff
 
 /// Whether it's worth to write the log anew in a pause. The open indexes can do without what it has of them.
 fn Engine.has_spare_log(e: Engine) -> bool needs { std.sys.Clock } {
     if e.crowded() || e.lacks_room(.Some(THE_LOG)) { return false }
-    let open: Vec<u32> = Shared.with_mutex(e.shelf) { mut s => s.numbers() }
+    let open = e.worth_settling()
     let others: u64 = Shared.with_mutex(e.busy) { mut b => b.others }
     Shared.with_mutex(e.ledger.queue) { mut q => q.log.end > (q.living() - q.commits.size(.Some(open)) + others) * 2 + TRIFLE }
 }
 
 /// Makes the open indexes safe without the log, and writes it anew. The others would have to be opened for it, so the new
-/// one has their commits too.
+/// one has their commits too. A task that comes doesn't wait for that: the old log is still whole.
 fn Engine.shorten_log(e: Engine, bell: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Clock, std.Log } {
-    let open: Vec<u32> = Shared.with_mutex(e.shelf) { mut s => s.numbers() }
-    for dir in open {
+    for dir in e.worth_settling() {
         if bell.is_set() { return }
-        if (Shared.with_mutex(e.ledger.queue) { mut q => q.commits.size(.Some([dir])) }) == 0 { continue }
         if (try e.settle_index(dir)) is .Err(x) {
             std.Log.error("Making an index safe: ${x.message}")
             return e.leave_the_disk()
         }
     }
     if bell.is_set() { return }
-    if (try e.rewrite_log(KEPT)) is .Err(x) { e.leave_the_log(x) }
+    if (try e.rewrite_log_unless(KEPT, .None) { => bell.is_set() }) is .Err(x) {
+        if x.code == "aborted" { return Shared.with_mutex(e.busy) { mut b => b.gave_way += 1 } }
+        e.leave_the_log(x)
+    }
 }
 
 /// Notes that the log couldn't be written anew. If it's damaged it stays so, and each try reads all up to there while tasks wait.
 priv fn Engine.leave_the_log(e: Engine, x: Error) needs { std.sys.Fs, std.sys.Clock, std.Log } {
-    // The old one still has everything, and what there is of the new one takes room.
-    let _ = try std.sys.Fs.remove("${e.options.dir}/log.new")
     std.Log.error("Writing the log anew: ${x.message}")
     let t: u64 = std.sys.Clock.now()
-    Shared.with_mutex(e.busy) { mut b => b.no_room.all.push((THE_LOG, t + AGAIN)) }
+    Shared.with_mutex(e.busy) { mut b => b.no_room.put(THE_LOG, t + AGAIN) }
 }
 
 /// The directories of the indexes that go, while they're still in the catalog.
@@ -510,6 +779,7 @@ priv fn Engine.make_room(e: Engine) needs { std.sys.Fs, std.sys.Clock } fails { 
     let last: i64 = 0
     Shared.with_mutex(e.ledger.queue) { mut q =>
         if q.rows.len() >= e.options.max_tasks && q.waiting[Kind.TaskDeletion.number()] == 0 {
+            if (try q.check_numbers(q.next_uid(), false)) is .Err(_) { return }
             for r in q.rows {
                 if !r.is_over() { continue }
                 old.push(r.uid)
@@ -592,7 +862,7 @@ priv fn Queue.next_about(q: Queue, index: str, last: u32, mut at: u64) -> Option
         at += 1
         let .Some(i) = q.find(uid) else { continue }
         let r: Row = q.rows[i]
-        if r.index == place || r.other == place || (q.swaps.lookup(uid) ?? []).contains(place) { return .Some((uid, q.load(r)?.0, r.body.to_u64())) }
+        if r.index == place || r.other == place || (q.swaps.lookup(uid) ?? []).contains(place) { return .Some((uid, q.load(r)?.0, q.plain_size(r)?)) }
     }
     .None
 }
@@ -604,7 +874,18 @@ priv fn Engine.has_rules(e: Engine) -> bool { Shared.with_mutex(e.ledger.catalog
 /// Does what the tasks of a group ask for, unless the server has died of it too often.
 priv fn Engine.attempt(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
     if e.note(g.uids)? is .Some(why) { fail internal(why) }
-    e.carry_out(g, mut r)?
+    // Only unfinished work is retried. An export may have changed another server already.
+    let waiting = e.has_abandoned() && g.step != .Export
+    let done = try e.carry_out(g, mut r)
+    if waiting && done is .Err(x) && x.code == FULL {
+        e.take_back(Shared.with_mutex(e.busy) { mut b => b.dir })
+        e.clear_abandoned()
+        e.desk.wipe()
+        Shared.with_mutex(e.busy) { mut b => b.dir = .None; b.written = 0; b.may_learn = false }
+        r = Result {}
+        return e.carry_out(g, mut r)?
+    }
+    done?
 }
 
 priv fn Engine.carry_out(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
@@ -757,15 +1038,17 @@ priv fn Engine.commit(e: Engine, store: sic.index.Store, batch: sic.index.Batch,
     defer Shared.release_mutex_with(move sampled) { move _ => () }
     let queue = e.ledger.queue.share()
     defer Shared.release_mutex_with(move queue) { move q => Queue.close(move q) }
+    let far = e.far.share()
+    defer Shared.release(move far)
     let course = Shared.new_mutex(e.desk.course(filed))
     defer Shared.release_mutex(move course)
-    let change = provide { StoredFiles(read, sampled, queue, logged, course) } { write_filled(store, batch, settings, e.lenient(), e.asked, e.options) catch { x => fail about(entry.uid, x) } }
+    let change = provide { StoredFiles(read, sampled, queue, logged, course, far) } { write_filled(store, batch, settings, e.lenient(), e.asked, e.options) catch { x => fail about(entry.uid, x) } }
     let written: u64 = 0
     for o in change.outcomes { written += o.documents }
     let grew: bool = written > 0 && 2 * change.documents.saturating_sub(entry.documents) >= written
     Shared.with_mutex(e.busy) { mut b =>
         b.written = written
-        b.grew = grew
+        b.may_learn = grew
     }
     e.keep_commits(entry.dir, store, true)
     let new: Entry = entry.clone()
@@ -876,6 +1159,7 @@ priv fn Engine.do_compact(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs
 priv fn Engine.do_configure(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
     let (entry, settings, store) = e.opened(g, mut r)?
     defer sic.index.Store.close(move store)
+    let before = if g.step == .ClearAndConfigure { settings.clone() } else { std.json.Value.Null }
     let b = sic.index.Batch.new()
     let count: u64 = entry.documents
     if g.step != .Configure { b.clear() }
@@ -911,6 +1195,11 @@ priv fn Engine.do_configure(e: Engine, g: Group, mut r: Result) needs { std.sys.
     if g.step == .Configure && b.settings is .None {
         entry.updated = now()
         r.effects.changes.push(.Index { entry })
+    } else if b.settings.is_some() || g.step == .ClearAndConfigure && before != settings {
+        let version = Shared.with_mutex(e.ledger.catalog) { mut c => c.version }
+        let next = Shared.with_mutex(e.shelf) { mut s => s.changing(entry.dir, version)? }
+        defer sic.index.Store.close(move next)
+        let _ = e.commit(next, b, entry, settings, mut r)?
     } else { let _ = e.commit(store, b, entry, settings, mut r)? }
     if g.step != .Clear { r.effects.changes.push(.Settings { uid: g.index.clone(), settings: settings.clone() }) }
 }
@@ -959,10 +1248,15 @@ priv fn Engine.do_write(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, 
             // What a filter finds is what was there before the batch.
             .DeleteBy { filter, .. } => {
                 b.keeps_primary = true
-                let found: sic.index.Picked = e.chosen(s, g.index, settings, filter)? ?? sic.index.Picked.new()
+                let found: Option<sic.index.Picked> = e.chosen(s, g.index, settings, filter) catch { x => {
+                    // Other tasks of the batch don't need what's damaged there.
+                    Shared.with_mutex(e.asked) { mut t => t.misasked = true }
+                    fail x
+                } }
+                let some = found ?? sic.index.Picked.new()
                 steps.push(1)
-                named.push(found.count)
-                b.remove(move found)
+                named.push(some.count)
+                b.remove(move some)
             },
             _ => {
                 steps.push(0)
@@ -1041,7 +1335,13 @@ priv fn Engine.do_delete(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs,
             let .Do { work } = g.jobs[i] else { continue }
             let before: u64 = count
             match work {
-                .Delete { keys, .. } => { for n in s.numbers(keys) { if n is .Some(doc) { count += mark_gone(mut gone[doc.to_u64() >> 16], (doc & 0xffff).to_u64() >> 6, 1u64 << (doc & 63).to_u64()) } } },
+                .Delete { keys, .. } => match try s.sound_numbers(keys) {
+                    .Ok(all) => for n in all { if n is .Some(doc) { count += mark_gone(mut gone[doc.to_u64() >> 16], (doc & 0xffff).to_u64() >> 6, 1u64 << (doc & 63).to_u64()) } },
+                    .Err(x) => {
+                        r.failed(g.uids[i], failed_details(g.jobs[i].details()), about(entry.uid, x))
+                        continue
+                    },
+                },
                 .DeleteBy { filter, .. } => match try e.chosen(s, g.index, settings, filter) {
                     .Ok(all) => if all is .Some(found) {
                         let bits: Vec<u64> = []
@@ -1088,6 +1388,7 @@ priv fn Engine.do_edit(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, h
     {
         defer sic.index.Snapshot.close(move s)
         let found: Option<sic.index.Picked> = if filter is .Some(f) { e.chosen(s, g.index, settings, f)? } else { .None }
+        if found is .None { s.trust_fields([]) catch { x => fail about(entry.uid, x) } }
         if found is .Some(some) { count = some.count } else { count = s.len() }
         if count > 0 {
             let script = sic.rhai.Script.read(function, context) catch { x => fail bad_edition(entry.uid, "compiling", x.message) }
@@ -1123,6 +1424,8 @@ priv fn bad_edition(uid: str, doing: str, message: str) -> Error {
 
 /// Runs a script on one document and notes what it changed. Tells whether the document is to go.
 priv fn edit_document(s: sic.index.Snapshot, script: sic.rhai.Script, entry: Entry, embedders: [(str, bool, bool)], doc: u32, mut out: Edited) -> bool needs { std.sys.Fs } fails { Error } {
+    // What's taken over gets into a new segment, where nothing could tell anymore that it was damaged.
+    s.trust_document(doc) catch { x => fail about(entry.uid, x) }
     let .Some(json) = s.document(doc) catch { x => fail about(entry.uid, x) } else { return false }
     let key: str = s.key(doc) ?? ""
     let root: std.json.Value = std.json.decode<std.json.Value>(json) ?? fail damaged_file("A document is damaged.")

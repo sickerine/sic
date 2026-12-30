@@ -3,7 +3,7 @@
 
     pieces.py SIC_EMBED TOKENIZER [TEXTS]
 
-SIC_EMBED is the built program (`blood build --release sic.embed.main -o sic-embed`), TOKENIZER a
+SIC_EMBED is the built program (`blood build --release sic.programs.embed.main -o sic-embed`), TOKENIZER a
 model's tokenizer.json and TEXTS a file with a text on each line; without it, every character by
 itself and between letters, and 200,000 random texts.
 """

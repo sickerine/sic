@@ -9,9 +9,13 @@ namespace sic.tasks
 //            length in front as u32
 //
 // The file begins with `TITLE`, by which a snapshot of another version is known too.
-// The mark is a random number that a log keeps when it's written anew. Without it somebody could send a document with the
-// bytes of a frame in it, which would count as one if a crash tears the record that the document is in.
+// The mark is a random number. Without it somebody could send a document with the bytes of a frame in it, which would count as one
+// if a crash tears the record that the document is in. As the seed of the hash it might not help, for a hash as
+// quick as this one can have bytes that make it forget its seed.
 // The title is safe before the first frame is written. So if it isn't whole, there was nothing yet or the file is damaged.
+//
+// A file that was the log before is used again for a later one, so that its blocks don't have to be written with zeros first. What
+// it had stays there behind the end. So that nobody takes it for new, each use has another mark.
 //
 // What a crash left at the end without being whole is cut off when the file is opened, and so are the zeros
 // that the file has behind the last record while it's in use. Only what was never synced may be cut, so syncs
@@ -27,7 +31,8 @@ namespace sic.tasks
 
 const HEAD: u64 = 12
 
-const TITLE: str = "sic log${sic.index.FORMAT}"
+// A mark can itself start with a digit.
+const TITLE: str = "sic log${sic.index.FORMAT}\n"
 
 /// Where the first frame is.
 const START: u64 = TITLE.len() + 16
@@ -44,7 +49,8 @@ linear struct Log {
     start: u64
     /// Where the next frame goes.
     end: u64
-    /// Up to where the file has blocks. Behind the last frame there's nothing but zeros in them, or a start could read what's there.
+    /// Up to where the file has blocks. Behind the last frame there are only zeros in them, and records of earlier uses in a file
+    /// that's used again. Otherwise a start could read what's there.
     priv filled: u64
     /// Unless that's behind `end`: up to here there may be bytes of frames that were taken back. The next write clears them.
     priv stale: u64 = 0
@@ -59,8 +65,13 @@ linear struct Log {
     priv sure: u64 = 0
     /// Up to where the log is known to be safe.
     safe: u64 = 0
+    /// The end of a batch that was refused, by this process or the one before, may be on disk nevertheless, see [[Log.clear]].
+    /// Commits of joins need no file that only they name.
+    left: bool = false
     /// The last sync failed.
     failed: bool = false
+    /// How many logs this process had before this one. The file can't tell, as two of them take turns.
+    turn: u64 = 0
 }
 
 /// The file grows by this much. A record in blocks that are there already is on disk in half the time, for the
@@ -69,16 +80,21 @@ priv const FILL: u64 = 1 << 20
 
 /// How much of these blocks is kept for when the disk is full. Then no more work is taken in, but what's there can still end,
 /// and what makes room may use some of it: deleting documents until `KEPT_LESS` is left, deleting an index until `KEPT_LAST` is.
+/// The commit of a batch may use up as much as the next of these is, until `KEPT_END`, see `Group.leaves`.
 const KEPT: u64 = 512 << 10
 const KEPT_LESS: u64 = 256 << 10
 const KEPT_LAST: u64 = 192 << 10
+const KEPT_END: u64 = 64 << 10
 
 /// How data of the log is made safe. What `.Ordered` does is enough on Linux, where it leaves out the time of the change.
 priv const HOW: std.os.SyncMode = if std.os.linux() { .Ordered } else { .Stable }
 
+/// The same for a file that was the log before. None if the system has no random numbers, and then no file is used again.
+fn next_mark() -> Option<u64> needs { std.sys.Random } { match try new_mark() { .Ok(m) => .Some(m), .Err(_) => .None } }
+
 /// A mark for a new log that nobody can guess.
 fn new_mark() -> u64 needs { std.sys.Random } fails { Error } {
-    let bytes: Vec<u8> = std.sys.Random.bytes(8) catch { _ => fail internal("No random numbers.") }
+    let bytes: Vec<u8> = std.sys.Random.bytes(8) catch { _ => fail no_randomness() }
     std.bytes.load_u64_le(bytes, 0)
 }
 
@@ -98,6 +114,8 @@ fn Log.open(path: str, shown: Option<str> = .None, mark: u64 = 1) -> Log needs {
     errdefer std.sys.Fs.close_quiet(move fd)
     let end: u64 = std.sys.Fs.size(fd) catch { e => fail from_io(e) }
     let first: std.bytes.Bytes = first_of(fd)?
+    let name: str = shown ?? "The file `$path`"
+    check_version(first, name)?
     if mark_in(first) is .Some(own) { return Log { fd, mark: own, start: START, end, filled: end } }
     // Behind a title that isn't whole nothing was ever written, or it was whole once.
     let blank: bool = {
@@ -106,8 +124,6 @@ fn Log.open(path: str, shown: Option<str> = .None, mark: u64 = 1) -> Log needs {
         !rest.view_of().any({ b => b != 0 })
     }
     if !blank {
-        let name: str = shown ?? "The file `$path`"
-        check_version(first, name)?
         fail internal("$name is damaged at byte 0: it doesn't begin as it was written. Nothing was changed. Put back a snapshot or a copy of the whole folder.")
     }
     Log { fd, mark, start: 0, end: 0, filled: end }
@@ -119,6 +135,20 @@ fn Log.create(path: str, mark: u64) -> Log needs { std.sys.Fs } fails { Error } 
     errdefer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.truncate(fd, 0) catch { e => fail from_io(e) }
     Log { fd, mark, start: 0, end: 0, filled: 0 }
+}
+
+/// Opens a file that was the log before as an empty one with a new `mark`, unless it isn't one of ours.
+fn Log.open_again(path: str, mark: u64) -> Option<Log> needs { std.sys.Fs } fails { Error } {
+    let l = match move (try Log.open(path)) { .Ok(l) => move l, .Err(_) => return .None }
+    errdefer Log.close(move l)
+    if l.start == 0 {
+        Log.close(move l)
+        return .None
+    }
+    l.mark = mark
+    write_all_at(l.fd, 0, title_of(mark))?
+    l.end = l.start
+    .Some(move l)
 }
 
 priv fn first_of(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
@@ -137,8 +167,10 @@ priv fn mark_in(first: [u8]) -> Option<u64> {
 /// Refuses a file that begins like the log of another version.
 priv fn check_version(first: [u8], shown: str) fails { Error } {
     let name: [u8] = std.bytes.of_str("sic log")
-    if first.len() <= name.len() || first[..name.len()] != name || first.starts_with(std.bytes.of_str(TITLE)) { return }
-    if first[name.len()] >= '0' && first[name.len()] <= '9' { fail another_version(shown) }
+    if !first.starts_with(name) { return }
+    let end = name.len()
+    while end < first.len() && first[end] >= '0' && first[end] <= '9' { end += 1 }
+    if end > name.len() && first[..end] != std.bytes.of_str(TITLE)[..TITLE.len() - 1] { fail another_version(shown) }
 }
 
 /// Gives a file its title if it has none, and makes that safe.
@@ -164,7 +196,12 @@ fn Log.append(mut l: Log, record: [u8], keep: u64 = 0) -> u64 needs { std.sys.Fs
     l.begin()?
     let at: u64 = l.end + HEAD
     let more: u64 = if l.end + frame.len() + KEPT > l.filled { FILL } else { keep }
-    if (try l.put(frame, more)) is .Err(x) { l.put(frame, keep) catch { _ => fail x } }
+    if (try l.put(frame, more)) is .Err(x) {
+        l.put(frame, keep) catch { _ => {
+            if record[0] == BATCH { l.left = true }
+            fail x
+        } }
+    }
     if l.keeps { l.unsynced.push((at - HEAD, move frame)) }
     at
 }
@@ -193,6 +230,31 @@ priv fn Log.put(mut l: Log, frame: std.bytes.Bytes, more: u64) needs { std.sys.F
     l.stale = 0
 }
 
+/// Makes sure that no start finds the end of a batch that was refused. The disk may have written it before it said no, and then
+/// refused to clear it, or cleared it without a sync. Until this works, the files that the batch has written must stay.
+fn Log.clear(mut l: Log) needs { std.sys.Fs } fails { Error } {
+    if !l.left { return }
+    std.sys.Fs.truncate(l.fd, l.filled) catch { e => fail from_io(e) }
+    // All of it each time, as in `write_again`. The records that wait may be what the refused end is written over with.
+    for (at, frame) in l.unsynced { write_all_at(l.fd, at, frame)? }
+    write_all_at(l.fd, l.end, Vec.filled<u8>(l.filled - l.end, 0))?
+    l.sync() catch { x => {
+        // The next sync for others has to write theirs again too.
+        l.failed = true
+        fail x
+    } }
+    l.stale = 0
+    l.left = false
+}
+
+/// Gives back what the file has behind the room for the next records.
+fn Log.trim(mut l: Log) needs { std.sys.Fs } {
+    let to: u64 = l.end + FILL
+    if to >= l.filled || (try std.sys.Fs.truncate(l.fd, to)) is .Err(_) { return }
+    l.filled = to
+    l.stale = std.num.min(l.stale, to)
+}
+
 /// Takes back everything from a point on that was written since the last sync.
 fn Log.rewind(mut l: Log, at: u64) {
     l.unsynced.retain { x => x.0 < at }
@@ -202,6 +264,12 @@ fn Log.rewind(mut l: Log, at: u64) {
 
 /// Where records are that weren't synced yet, with the byte that tells which. Only for a log that `keep`s them.
 fn Log.pending(l: Log) -> Vec<(u64, u8)> { [(x.0 + HEAD, x.1.view_of()[HEAD]) for x in l.unsynced] }
+
+/// Where the first task that can still be refused begins, or the end if there isn't one.
+fn Log.before_tasks(l: Log) -> u64 {
+    for (at, frame) in l.unsynced { if frame.view_of()[HEAD] == TASK { return at } }
+    l.end
+}
 
 /// Writes over records that start at these places and weren't synced yet, so that no start finds them. The places of the
 /// others stay as they are. What can't be written now is written by the next `write_again`.
@@ -231,6 +299,17 @@ fn Log.synced(mut l: Log, end: u64) {
     l.safe = end
     l.found = 0
     l.failed = false
+}
+
+/// How much of a new log is written before it's synced.
+priv const MUCH: u64 = 1 << 20
+
+/// Syncs a log that's only written so far, but only if there's much. Others sync theirs meanwhile, and one long sync would hold
+/// up all of them.
+fn Log.sync_much(mut l: Log) needs { std.sys.Fs } fails { Error } {
+    if l.end < l.safe + MUCH { return }
+    l.sync()?
+    l.synced(l.end)
 }
 
 /// How much may be safe without a record that says so while others are waiting for the disk.
@@ -304,8 +383,19 @@ fn Log.is_blank(l: Log, at: u64) -> bool needs { std.sys.Fs } fails { Error } {
 fn Log.go_on_from(mut l: Log, at: u64, blank: bool, sure: u64) needs { std.sys.Fs } fails { Error } {
     l.found = at
     l.sure = std.num.min(sure, at)
-    if !blank { return l.cut(at)? }
+    if blank { l.end = at } else if (try l.blank_from(at)) is .Err(_) { l.cut(at)? }
+}
+
+/// Puts zeros behind a point, as many as the file grows by, and drops the rest. Some of what a crash left there may be whole
+/// and have this mark, so no record may come before it until that's gone from the disk too.
+priv fn Log.blank_from(mut l: Log, at: u64) needs { std.sys.Fs } fails { Error } {
+    let to: u64 = std.num.min(l.filled, at + FILL)
+    write_all_at(l.fd, at, Vec.filled<u8>(to - at, 0))?
+    std.sys.Fs.truncate(l.fd, to) catch { e => fail from_io(e) }
+    l.sync()?
     l.end = at
+    l.filled = to
+    l.stale = 0
 }
 
 /// Keeps the last record, which starts at `at`, as if it had been written just now. Its loss alone is no loss.
@@ -356,7 +446,7 @@ fn Log.sound(l: Log, at: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fa
     .Some(record)
 }
 
-priv fn lost() -> Error { internal("The disk has lost some of the log. Start the server again to go on with the rest.") }
+fn lost() -> Error { internal("The disk has lost some of the log. Start the server again to go on with the rest.") }
 
 fn write_all_at(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
     let done: u64 = 0
@@ -379,8 +469,7 @@ fn push_text(mut out: std.bytes.Bytes, s: str) {
     out.push_str(s)
 }
 
-/// Reads the fields of a record. A field that isn't there reads as nothing, for a frame's hash has
-/// already told that the record is as it was written.
+/// Every count must fit the frame, even when its checksum is right.
 struct Fields { r: std.bytes.Reader }
 
 fn Fields.new(record: [u8]) -> Fields { Fields { r: std.bytes.Reader.new(record) } }
@@ -388,14 +477,24 @@ fn Fields.new(record: [u8]) -> Fields { Fields { r: std.bytes.Reader.new(record)
 fn Fields.byte(mut f: Fields) -> u8 { f.r.u8() ?? 0 }
 fn Fields.small(mut f: Fields) -> u32 { f.r.u32_le() ?? 0 }
 fn Fields.moment(mut f: Fields) -> i64 { f.r.i64_le() ?? 0 }
-fn Fields.text(mut f: Fields) -> str {
-    let n: u64 = f.small().to_u64()
-    match f.r.take(n) { .Some(b) => std.text.from_utf8_slice(b) ?? "", .None => "" }
+fn Fields.count(mut f: Fields, least: u64) -> u32 fails { Error } {
+    let n = f.r.u32_le() ?? fail bad_record()
+    if n.to_u64() * least > f.r.remaining() { fail bad_record() }
+    n
 }
-fn Fields.skip_text(mut f: Fields) {
-    let n: u64 = f.small().to_u64()
-    let _ = f.r.skip(n)
+
+fn Fields.text(mut f: Fields) -> str fails { Error } {
+    let n = f.count(1)?
+    let bytes = f.r.take(n.to_u64()) ?? fail bad_record()
+    std.text.from_utf8_slice(bytes) ?? fail bad_record()
 }
+
+fn Fields.skip_text(mut f: Fields) fails { Error } {
+    let n = f.count(1)?
+    let _ = f.r.skip(n.to_u64())
+}
+
+fn bad_record() -> Error { damaged_file("The log has a damaged record.") }
 
 priv const PIECE: u64 = 4 << 20
 
@@ -409,6 +508,7 @@ fn Log.each(l: Log, limit: u64, from: u64 = 0, f: |[u8], u64| -> () fails E) -> 
         let at: u64 = 0
         while next_record(piece, mut at, l.mark) is .Some((from, to)) {
             let bytes: [u8] = piece
+            if from == to { fail bad_record() }
             f(bytes[from..to], start + from)?
         }
         start += at
@@ -466,6 +566,8 @@ linear struct Flusher {
     /// Whether what isn't safe has to be written again first, and whether the name of the file has to be made safe.
     priv lost: bool = false
     priv moved: bool = false
+    /// Whether the next log must have a file of its own.
+    plain: bool = false
 }
 
 /// `found` tells if the log has records of another process. A sync may have failed there, and then the next one says nothing
@@ -480,27 +582,22 @@ fn Flusher.close(move f: Flusher) needs { std.sys.Fs } {
 }
 
 /// Returns once the first `n` records are safe. If a sync fails it tries once more.
-fn Flusher.reach(mut f: Flusher, n: u64, queue: Shared<Mutex<Queue>>) needs { std.sys.Fs } fails { Error } {
-    if f.safe >= n { return }
+fn Flusher.reach(mut f: Flusher, n: u64, queue: Shared<Mutex<Queue>>, name: bool = false) needs { std.sys.Fs } fails { Error } {
+    // An earlier rewrite may have left these records in both logs, but the next rewrite needs to know which log will stay.
+    if f.safe >= n && !(name && f.moved) { return }
     if (try f.sync(queue)) is .Ok(_) { return }
     if (try f.sync(queue)) is .Err(x) {
         // Whoever waits for a task is told that it failed, so it must not be done, now or after a start. If this process is
         // killed now, the next one writes what it finds again.
-        f.lost = Shared.with_mutex(queue) { mut q =>
-            q.refuse_unsafe()
-            (try q.log.write_again()) is .Err(_)
-        }
+        f.lost = Shared.with_mutex(queue) { mut q => (try q.take_back(f.moved)) is .Err(_) }
         fail x
     }
 }
 
 priv fn Flusher.sync(mut f: Flusher, queue: Shared<Mutex<Queue>>) needs { std.sys.Fs } fails { Error } {
-    if f.moved {
-        settle(f.path)?
-        f.moved = false
-    }
+    if f.moved { f.settle()? }
     let (all, end): (u64, u64) = Shared.with_mutex(queue) { mut q =>
-        if f.lost { q.log.write_again()? }
+        if f.lost || q.log.failed { q.log.write_again()? }
         (q.written, q.log.end)
     }
     f.lost = true
@@ -511,6 +608,43 @@ priv fn Flusher.sync(mut f: Flusher, queue: Shared<Mutex<Queue>>) needs { std.sy
         q.log.synced(end)
         // If there's more by now, the next sync says so for all of it, unless that's much already.
         if q.log.end == end || end >= q.log.vouched + UNSAID { q.log.vouch(end) }
+    }
+}
+
+/// Makes the name of the log safe. A disk that refuses that may still have the file before for the log, and may call the next
+/// try a success all the same. So from then on no file is used again.
+fn Flusher.settle(mut f: Flusher) needs { std.sys.Fs } fails { Error } {
+    if (try settle_name(f.path)) is .Err(x) {
+        f.plain = true
+        fail x
+    }
+    f.moved = false
+}
+
+/// Makes a folder that a power cut may take, with those above it. One that's to last is for `keep_dir`.
+fn make_dir(path: str) needs { std.sys.Fs } fails { Error } { std.sys.Fs.make_dir_all(path) catch { e => fail from_io(e) } }
+
+/// Makes a folder that's to last. Without a sync of the folder above, a power cut may take its name, and with that all that's
+/// in it, however safe that is. The same goes for those above that are missing, so they're made one by one from the top. A
+/// folder that's there may be from a server that was killed before the sync, or that the disk refused it, so it's synced as
+/// well unless `again` is false: a start goes on with a disk that refuses, and only the backups need these names later.
+pub fn keep_dir(path: str, again: bool = true) needs { std.sys.Fs } fails { Error } {
+    let above: str = std.path.parent(path) ?? ""
+    let there: bool = is_there(path)?
+    if !there && above != "" { keep_dir(above)? }
+    // Refuses a file in its place.
+    make_dir(path)?
+    if there && !again { return }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(above)) catch { e => if !is_unable(e.kind) { fail from_io(e) } }
+}
+
+/// Whether it's not the disk that failed: we may write to the folder but not read it, or its file system is read-only or has no
+/// such sync. Nothing gets safer by refusing the backup for that.
+priv fn is_unable(k: std.sys.IoKind) -> bool {
+    match k {
+        .Denied | .NotPermitted | .Invalid => true,
+        .Other { code } => code == std.os.EROFS || code == std.os.ENOTSUP || code == std.os.ENOSYS,
+        _ => false,
     }
 }
 
@@ -540,16 +674,40 @@ fn write_quickly(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
 
 /// Puts a log that was written anew in its place. That it's there isn't safe before `settle`, and a file next to it says
 /// so to the next start, which would add to this log without knowing that a power cut can still take it away.
-fn put_log(from: str, path: str) needs { std.sys.Fs } fails { Error } {
-    std.sys.Fs.write("$path.moved", []) catch { e => fail from_io(e) }
-    move_file(from, path)?
+fn put_log(from: str, path: str, swap: bool = false) -> bool needs { std.sys.Fs } fails { Error } {
+    note_move(path)?
+    take_name(from, path, swap)?
 }
 
-fn is_settled(path: str) -> bool needs { std.sys.Fs } { !is_there("$path.moved") }
+/// Gives a file the name of another. With `swap` that one gets the name that this one had, and this tells whether it did, for not
+/// every file system can do that.
+fn take_name(from: str, path: str, swap: bool) -> bool needs { std.sys.Fs } fails { Error } {
+    if swap {
+        match try std.sys.Fs.exchange(from, path) {
+            .Ok(_) => return true,
+            .Err(e) => {
+                let unable: bool = [std.os.EINVAL, std.os.ENOSYS, std.os.ENOTSUP].any({ c => e.kind == std.sys.io_of(c, "").kind })
+                if !unable { fail from_io(e) }
+            },
+        }
+    }
+    move_file(from, path)?
+    false
+}
+
+fn note_move(path: str) needs { std.sys.Fs } fails { Error } { std.sys.Fs.write("$path.moved", []) catch { e => fail from_io(e) } }
+
+// If the disk can't tell, the name needs the same sync as if the marker were there.
+fn is_settled(path: str) -> bool needs { std.sys.Fs } { !(std.sys.Fs.exists("$path.moved") ?? true) }
 
 /// Makes the names of a log and of the directory it's in safe. No task may be acknowledged before that.
 fn settle(path: str) needs { std.sys.Fs } fails { Error } {
-    sync_dir(path)?
     sync_dir(std.path.parent(path) ?? ".")?
+    settle_name(path)?
+}
+
+/// The same for a log that was written anew. The name of its directory is safe since the first start.
+fn settle_name(path: str) needs { std.sys.Fs } fails { Error } {
+    sync_dir(path)?
     let _ = try std.sys.Fs.remove("$path.moved")
 }

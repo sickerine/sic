@@ -170,8 +170,11 @@ priv fn compare_new(file: [u8], from: u64, to: u64) fails { Error } {
 
 /// Fails if a segment's new columns, which are about to be copied, aren't what was written.
 fn Segment.compare_renewed(s: Segment) fails { Error } {
-    if s.is_renewed() { compare_new(s.renewed, 0, std.bytes.load_u64_le(s.renewed, s.renewed.len() - ENDS + 16))? }
+    if s.is_renewed() { compare_new(s.renewed, 0, s.renewed_end())? }
 }
+
+/// Where the sums of its new columns start.
+fn Segment.renewed_end(s: Segment) -> u64 { std.bytes.load_u64_le(s.renewed, s.renewed.len() - ENDS + 16) }
 
 /// Whether a shared file has new columns of a segment.
 fn Asset.is_columns(a: Asset) -> bool { a.owner.is_some() && a.name is .None }
@@ -242,23 +245,94 @@ priv fn Settings.renews(s: Settings, name: str) -> bool {
     s.priority(name) == std.u64.MAX && s.column(name) && !name.contains(".") && !matches_any(name, ["_vectors", "_geo", "_geojson"])
 }
 
+/// Whether all fields of a partial document but its key can change without it.
+fn Manifest.renews(m: Manifest, root: std.json.DocNode) -> bool {
+    let it = root.fields()
+    while it.next(root) is .Some(k) {
+        let name = k.key_str()
+        if m.primary != .Some(name.clone()) && !m.settings.renews(name) { return false }
+    }
+    true
+}
+
 /// The fields that the last partial documents had, to read just these of the stored ones.
 struct Partly { names: Vec<str> = [], fields: sic.documents.Selection = sic.documents.Selection.new([]), read: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// These fields of a stored document.
+priv fn Partly.of(mut f: Partly, st: Generation, p: Place, move names: Vec<str>) -> std.json.Doc fails { Error } {
+    if f.names != names { f = Partly { fields: sic.documents.Selection.new(names), names: move names } }
+    let (model, record) = st.segment(p.piece).stored(p.local, st.model_for(p.piece)?)?
+    try { model.fields(record, mut f.fields, mut f.read)? } catch { _ => fail damaged("document record") }
+    let doc = std.json.Doc.new()
+    parse_object(mut doc, f.read)?
+    doc
+}
 
 /// What finds out whether partial documents only change numbers. The writer has one, and so has each worker that reads lines for it.
 struct Renewing {
     partly: Partly = Partly {}
+    /// The same for the key alone.
+    key: Partly = Partly {}
     /// How much memory a column with new numbers may take, and which ones do with that, by segment and field.
     room: u64
     fitting: Map<u64, bool> = Map.new()
+    /// Which columns can tell the numbers that documents have, by segment and field, while there are so many names.
+    telling: Map<u64, bool> = Map.new()
+    names: u64 = 0
+}
+
+/// What a column says about a field that gets a new number.
+priv enum Before {
+    /// The document has one value there, which is another. How that's written doesn't matter, and neither does whether it's in a list,
+    /// because all of it is replaced.
+    Other
+    /// It has that number already, but it may be written in another way.
+    Equal
+    /// Only the document can tell.
+    Unclear
+}
+
+/// Whether a segment's column says what a field's new number replaces. It doesn't know what's inside of an object in a list next to
+/// a number, as `price.net` in `price`. Such a name has been seen, for names only get more. If the column is damaged nobody asks it.
+fn Renewing.tells(mut r: Renewing, st: Generation, piece: u64, field: u16) -> bool {
+    if r.names != st.info.names.len() {
+        r.names = st.info.names.len()
+        r.telling.clear()
+    }
+    let k = piece << 16 | field.to_u64()
+    if r.telling.get_cloned(k) is .Some(b) { return b }
+    let start = "${st.info.names[field.to_u64()]}."
+    let tells = !st.info.names.any({ n => n.starts_with(start) }) && (try st.trust_column(piece, field)) is .Ok(_)
+    r.telling.insert(k, tells)
+    tells
+}
+
+/// Compares a new number with the one that a row's column has.
+priv fn Segment.before(s: Segment, local: u32, field: u16, x: NewNumber) -> Before {
+    let .Some(bytes) = s.column_bytes(field) else { return .Unclear }
+    let c = Column.open(bytes)
+    if local >= c.docs { return .Unclear }
+    let (from, to) = c.of(local)
+    if to != from + 1 || from >= c.entries { return .Unclear }
+    let place = c.entry(from)
+    if place >= c.values { return .Unclear }
+    let new = truth(x.x)
+    if place < c.numbers { return if new is .Some(_) || c.is_other(place, x.x) { .Other } else { .Equal } }
+    let .Some(text) = new else { return .Other }
+    if c.walk(place).text.view_of().eq(text) { .Equal } else { .Other }
 }
 
 /// What a partial document changes in a stored one, if that's only such numbers, and whether they're others at all.
 fn Renewing.read(mut r: Renewing, fields: Fields, st: Generation, p: Place, root: std.json.DocNode) -> Option<(Vec<(u16, NewNumber)>, bool)> fails { Error } {
     if st.info.settings.embedders != "{}" || sic.documents.doubtful(root.raw_bytes()) { return .None }
+    // Under an empty name, a child has the same column as a top-level field. Even a single value can belong to both.
+    if fields.ids.contains("") { return .None }
     let s = st.segment(p.piece)
     let values: Vec<(u16, NewNumber)> = []
     let names: Vec<str> = []
+    // Stepping over a document's texts to get to its numbers is most of the work, so only its key is read if the columns can tell.
+    // One other number is enough to know that the document isn't the same.
+    let (told, others) = (true, false)
     let it = root.fields()
     while it.next(root) is .Some(k) {
         let name = k.key_str()
@@ -267,13 +341,18 @@ fn Renewing.read(mut r: Renewing, fields: Fields, st: Generation, p: Place, root
         let id = fields.ids.lookup(name) ?? return .None
         let x = NewNumber.of(k.value) ?? return .None
         if !st.info.settings.renews(name) || !r.fits(st, p.piece, id)? { return .None }
+        if told {
+            let was: Before = if r.tells(st, p.piece, id) { s.before(p.local, id, x) } else { .Unclear }
+            match was { .Other => others = true, .Equal => (), .Unclear => told = false }
+        }
         values.push((id, x))
     }
-    if r.partly.names != names { r.partly = Partly { fields: sic.documents.Selection.new(names), names: move names } }
-    let (model, record) = s.stored(p.local, st.model_for(p.piece)?)?
-    let old = std.json.Doc.new()
-    try { model.fields(record, mut r.partly.fields, mut r.partly.read)? } catch { _ => fail damaged("document record") }
-    parse_object(mut old, r.partly.read)?
+    if told && others && st.info.primary is .Some(primary) {
+        let old = r.key.of(st, p, [primary.clone()])?
+        let (now, was) = (root.get(primary) ?? return .None, old.root().get(primary) ?? return .None)
+        return if was.raw_bytes() == now.raw_bytes() { .Some((move values, false)) } else { .None }
+    }
+    let old = r.partly.of(st, p, move names)?
     // What the record has isn't what counts if it changed before.
     let same = !(s.is_renewed() && s.is_changed(p.local))
     let again = root.fields()
@@ -329,10 +408,14 @@ fn Renewals.merged(r: Renewals, i: u64, fields: Fields, m: Manifest, before: str
     fields.object(m, doc.root(), false, before)?.0
 }
 
-/// The new numbers by segment and field.
-fn Renewals.by_field(r: Renewals, st: Generation) -> Vec<NewNumbers> {
+/// The new numbers by segment and field, in order of their rows, of the documents that `which` picks from the list.
+fn Renewals.by_field(r: Renewals, st: Generation, which: (u64) -> bool) -> Vec<NewNumbers> {
     let all: Vec<(u64, u16, u32, NewNumber)> = []
-    for x in r.list { for (field, number) in x.values { all.push((x.place.piece, field, x.place.local, number)) } }
+    for i in 0..r.list.len() {
+        if !which(i) { continue }
+        let p = r.list[i].place
+        for (field, number) in r.list[i].values { all.push((p.piece, field, p.local, number)) }
+    }
     all.sort_unstable_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
     let out: Vec<NewNumbers> = []
     for (piece, field, row, number) in all {
@@ -351,19 +434,141 @@ fn renewal_cost(b: [u8]) -> u64 {
     64 * std.bytes.load_u64_le(b, 16) + 3 * b.len() + 96 * (values - numbers).to_u64()
 }
 
-/// How many rows new columns may have to go through for each worker. That takes about 70 ms, and whoever changed something waits for it, and
-/// so does the next one. Writing documents anew leaves such work to joins, for which nobody waits.
-const SOON: u64 = 500_000
+/// About how many instructions that takes. There's little to do for a row, and much for each different value, which is written again.
+fn renewal_work(b: [u8]) -> u64 { 38 * std.bytes.load_u64_le(b, 16) + VALUE_WORK * std.bytes.load_u32_le(b, 4).to_u64() }
 
-/// Whether a segment's column can get new numbers soon enough and in this much memory. If not, its documents have to be written anew, which
+const VALUE_WORK: u64 = 5_000
+
+/// About how many it takes to write a document anew whose record has so many bytes, and to join it later. Measured in six shops with
+/// records of 23 to 504 bytes, near where a column takes as much. The 70 are for what a document takes however short it is.
+fn rewriting_work(record: u64) -> u64 { 3_000 * (record + 70) }
+
+/// Which fields of a segment get new columns, as bits. `columns` has the work for the column of each, `document` that for a document
+/// that's written anew, and `changes` which fields changed and in how many documents. A document stays as it is only if all fields that it
+/// changes get one, and is written anew otherwise, so a few documents that change another field don't make it worth a column, and don't
+/// keep the others from staying either. What counts is the work of all threads together: a
+/// column made by eight of them is there sooner, but takes no less from the searches meanwhile.
+fn worth_it(columns: [u64], document: u64, changes: [(u64, u64)]) -> u64 {
+    let all = 0u64
+    for (changed, _) in changes { all |= changed }
+    // One field less at a time, the one that is best left out, down to none.
+    let (best, least, now) = (all, work_of(all, columns, document, changes), all)
+    while now != 0 {
+        let (next, price) = (0u64, std.u64.MAX)
+        let left = now
+        while left != 0 {
+            let fields = now & ~(left & (~left + 1))
+            left &= left - 1
+            let c = work_of(fields, columns, document, changes)
+            if c < price { next = fields; price = c }
+        }
+        now = next
+        if price < least { best = now; least = price }
+    }
+    best
+}
+
+/// The same for a column whose values only swap places, see [[Column.swapped]]. Its entries are copied, which takes time by its bytes rather
+/// than by its rows, but its values are written again there too. Measured with columns of 1.4 and 2.9 MB that have few values: one document
+/// takes as long as about 1.7 MB, and ten as 3.8.
+fn swapping_work(b: [u8]) -> u64 { 3 * b.len() + VALUE_WORK * std.bytes.load_u32_le(b, 4).to_u64() }
+
+/// What a small segment takes however few documents it has.
+const SEGMENT_WORK: u64 = 4_500_000
+
+/// How a batch changes a segment: the fields, those that each of the [[Renewals]] changes as bits, how many documents change the same ones,
+/// what [[worth_it]] says, the work for a document that's written anew, and this segment's share of the new one that these go into.
+struct FewChanges { fields: [u16], changed: [u64], all: [(u64, u64)], best: u64, document: u64, share: u64 }
+
+/// A column made already as far as [[Column.renumber]] goes.
+struct Swap { piece: u64, field: u16, made: Option<Renumbering> }
+
+/// What documents of a segment that few changes wrote anew took on the disk, and how many there were.
+struct Spent { piece: u64, bytes: u64, docs: u64 }
+
+fn spent_on(spent: [Spent], id: u64) -> u64 { if spent.find_index({ x => x.piece == id }) is .Some(k) { spent[k].bytes } else { 0 } }
+
+/// What a segment's file takes on the disk. The log has it once more if it isn't safe yet, in blocks that were filled with zeros before.
+fn on_disk(bytes: u64, logged: bool) -> u64 { (bytes + 4095) / 4096 * 4096 + if logged { 2 * bytes } else { 0 } }
+
+/// What was spent up to now. Joins have written such documents again since the last batch. There's no telling which ones of a segment
+/// they are, so as many count as there can be, for each segment that they come from by its share.
+fn Generation.with_joins(st: Generation, last: Carried) -> Vec<Spent> {
+    let (out, all) = (last.spent.clone(), 0u64)
+    for x in out { all += x.docs }
+    if all == 0 { return out }
+    for p in st.info.pieces {
+        if last.known.contains(p.id) || p.docs == 0 { continue }
+        let docs = p.docs.to_u64()
+        let bytes = on_disk(p.bytes, p.bytes <= SMALL_JOIN) * std.num.min(docs, all) / docs
+        for k in 0..out.len() { out[k].bytes += bytes * out[k].docs / all }
+    }
+    out
+}
+
+/// Which more fields get new columns, as bits, though it's less work to write the documents. A small segment goes to the disk with every
+/// batch, and columns in memory only once for many. So that's for columns whose values only swap places, once documents `spent` what the
+/// file will take: whether many batches follow or none, no more than about twice the least possible is written.
+fn Generation.swap_few(st: Generation, i: u64, r: Renewals, few: FewChanges, spent: u64, holding: Shared<Mutex<Holding>>, mut swaps: Vec<Swap>) -> u64 {
+    let s = st.segment(i)
+    let (old, held) = if st.files[i].renewed is .Some(k) { (st.info.assets[k].bytes, st.is_held(st.info.assets[k].id)) } else { (0u64, false) }
+    let may = std.u64.MAX
+    while true {
+        // Those that at least one document needs, which then stays as it is.
+        let (more, documents) = (0u64, 0u64)
+        for (changed, n) in few.all {
+            if changed & ~few.best != 0 && changed & ~(few.best | may) == 0 { more |= changed & ~few.best; documents += n }
+        }
+        if more == 0 { return 0 }
+        let (work, added) = (0u64, 0u64)
+        for k in 0..few.fields.len {
+            if more & (1u64 << k) == 0 { continue }
+            let b = s.column_bytes(few.fields[k]) ?? return 0
+            work += swapping_work(b)
+            if !s.is_renewed() || s.new_column(few.fields[k]) is .None { added += b.len }
+        }
+        // A file that's written in any case only gets longer.
+        if spent < added + (if held || few.best != 0 { 0 } else { old }) { return 0 }
+        if work > few.share + documents * few.document || !has_room(holding, old + added) { return 0 }
+        let (found, not): (Vec<Swap>, u64) = ([], 0)
+        let new = r.by_field(st) { j => r.list[j].place.piece == i && few.changed[j] & ~(few.best | more) == 0 }
+        for x in new {
+            let k = few.fields.find_index({ f => f == x.field }) ?? continue
+            if more & (1u64 << k) == 0 { continue }
+            // Only a column that's as it was written can be opened. With a damaged one the documents are written anew.
+            if (try st.trust_column(i, x.field)) is .Err(_) { not |= 1u64 << k; continue }
+            let c = Column.open(s.column_bytes(x.field) ?? [])
+            match c.swapped(x.rows, [n.x for n in x.numbers]) {
+                .Some(made) => found.push(Swap { piece: x.piece, field: x.field, made: .Some(move made) }),
+                .None => not |= 1u64 << k,
+            }
+        }
+        if not == 0 {
+            swaps.append_move(move found)
+            return more
+        }
+        may = more & ~not
+    }
+    0
+}
+
+/// The work of giving these fields new columns and writing the other documents anew.
+priv fn work_of(fields: u64, columns: [u64], document: u64, changes: [(u64, u64)]) -> u64 {
+    let sum = 0u64
+    for i in 0..columns.len { if fields >> i & 1 == 1 { sum += columns[i] } }
+    for (changed, docs) in changes { if changed & ~fields != 0 { sum += docs * document } }
+    sum
+}
+
+/// Whether a segment's column can get new numbers in this much memory. If not, its documents have to be written anew, which
 /// is decided before the owner's log has anything: with the log the same column is made again, one at a time.
 priv fn Renewing.fits(mut r: Renewing, st: Generation, piece: u64, field: u16) -> bool fails { Error } {
     let k = piece << 16 | field.to_u64()
     if r.fitting.get_cloned(k) is .Some(fits) { return fits }
     let (s, fits) = (st.segment(piece), false)
-    if s.docs.to_u64() <= SOON && s.column_bytes(field) is .Some(b) {
+    if s.column_bytes(field) is .Some(b) {
         // Nothing has compared it with what was written yet.
-        if s.is_renewed() && find_column(s.new_columns(), field) is .Some((from, _)) { compare_new(s.renewed, from, from + 24)? }
+        if s.is_renewed() && s.new_column(field) is .Some(_) { st.compare_renewed(piece)? }
         else if s.column_span(field) is .Some((from, _)) { st.compare(piece, s.columns_start() + from, s.columns_start() + from + 24)? }
         fits = renewal_cost(b) <= r.room
     }
@@ -376,8 +581,9 @@ priv struct Made { first: u64 = 0, columns: Vec<std.bytes.Bytes> = [] }
 
 /// Gives segments new columns with these numbers, which are in order of the segments and fields. `make` makes some of them, as many at a
 /// time as fit in `memory` and at least one, and each goes into its file before the next ones are made. `ids` has numbers for the files of
-/// some of the segments. The others get the next ones.
-fn Generation.put_numbers(mut st: Generation, dir: str, all: [NewNumbers], memory: u64, ids: [(u64, u64)], make: (Generation, [NewNumbers], mut Vec<std.bytes.Bytes>) -> ())
+/// some of the segments. The others get the next ones. `add` adds bytes to sums, and `holding` counts what stays in memory.
+fn Generation.put_numbers(mut st: Generation, dir: str, all: [NewNumbers], memory: u64, ids: [(u64, u64)], holding: Shared<Mutex<Holding>>,
+    make: (Generation, [NewNumbers], mut Vec<std.bytes.Bytes>) -> (), add: (mut Sums, [u8]) -> ())
     needs { std.sys.Fs } fails { Error } {
     if all.is_empty() { return }
     // After a start the columns aren't in memory yet.
@@ -400,29 +606,64 @@ fn Generation.put_numbers(mut st: Generation, dir: str, all: [NewNumbers], memor
         let own = ids.find_index({ x => x.0 == id })
         let number = if own is .Some(k) { ids[k].1 } else { st.info.next }
         if own is .None { st.info.next += 1 }
-        let path = asset_path(dir, number)
-        let out = Output.new(std.sys.AtomicFile.create(path, 420) catch { e => fail io(e) })
-        let written = try st.segment(i).write_columns(st.info.names, all[from..to], mut out) { k =>
-            let at = from + k
-            if at == made.first + made.columns.len() {
-                made.first = at
-                made.columns.clear()
-                make(st, all[at..at + as_many(costs[at..], memory)], mut made.columns)
+        let known: Vec<Checked> = []
+        defer close_checked(move known)
+        let (bytes, hash) = (0u64, 0u64)
+        // About as many bytes as the new file will have.
+        let about = if st.files[i].renewed is .Some(j) { st.info.assets[j].bytes } else { 0 }
+        let own_bytes = 0u64
+        for x in all[from..to] { own_bytes += (st.segment(i).column_bytes(x.field) ?? []).len() }
+        about = std.num.max(about, own_bytes)
+        for in_memory in [true, false] {
+            if in_memory && !has_room(holding, about) { continue }
+            let path = if in_memory { HELD_AT.clone() } else { asset_path(dir, number) }
+            let file = match try std.sys.AtomicFile.create(path, if in_memory { 384 } else { 420 }) {
+                .Ok(f) => move f,
+                .Err(e) => { if in_memory { continue }; fail io(e) },
             }
-            std.mem.replace(mut made.columns[at - made.first], std.bytes.Bytes.new())
+            let reads: Option<std.os.Fd> = if !in_memory { .None } else {
+                match try take_name(file) {
+                    .Ok(fd) => .Some(move fd),
+                    .Err(_) => { std.sys.AtomicFile.abort(move file); continue },
+                }
+            }
+            let out = Output.new(move file)
+            let written = try st.segment(i).write_columns(st.info.names, all[from..to], mut out, add) { k =>
+                let at = from + k
+                if at == made.first + made.columns.len() {
+                    made.first = at
+                    made.columns.clear()
+                    make(st, all[at..at + as_many(costs[at..], memory)], mut made.columns)
+                }
+                std.mem.replace(mut made.columns[at - made.first], std.bytes.Bytes.new())
+            }
+            match move written {
+                .Ok(x) => { bytes = x.0; hash = x.1 },
+                .Err(e) => {
+                    let room = out.sums.size
+                    std.sys.AtomicFile.abort(Output.into_file(move out))
+                    let .Some(fd) = move reads else { fail e }
+                    std.sys.Fs.close_quiet(move fd)
+                    note_full(holding, room)
+                    // The columns that were made are gone.
+                    made = Made { first: from }
+                    continue
+                },
+            }
+            if move reads is .Some(fd) {
+                let (_, written) = std.sys.AtomicFile.into_parts(Output.into_file(move out))
+                std.sys.Fs.close_quiet(move written)
+                known.push_linear(Checked { id: number, model: .None, held: .Some(InMemory.new(number, move fd, bytes, holding)) })
+            } else {
+                // The owner's log has the numbers, so the file needn't be safe before the next manifest names it.
+                finish_part(path, Output.into_file(move out), false)?
+                known.push_linear(Checked { id: number, model: .None })
+            }
+            break
         }
-        let (bytes, hash) = match move written {
-            .Ok(x) => x,
-            .Err(e) => { std.sys.AtomicFile.abort(Output.into_file(move out)); fail e },
-        }
-        // The owner's log has the numbers, so the file needn't be safe before the next manifest names it.
-        finish_part(path, Output.into_file(move out), false)?
         if st.files[i].renewed is .Some(j) { st.drop_asset(j) }
         st.unsynced.push(number)
         let asset = Asset { id: number, owner: .Some(id), name: .None, bytes, hash }
-        let known: Vec<Checked> = []
-        known.push_linear(Checked { id: number, model: .None })
-        defer close_checked(move known)
         st.load_asset(dir, asset, known)?
         st.info.assets.push(move asset)
         st.files[i].renewed = .Some(st.info.assets.len() - 1)
@@ -436,7 +677,7 @@ fn Generation.check_numbers(st: Generation, all: [NewNumbers]) fails { Error } {
         let x = all[k]
         let .Some(i) = st.piece_of(x) else { fail damaged("new numbers") }
         let s = st.segment(i)
-        if k == 0 || all[k - 1].piece != x.piece { s.compare_renewed()? }
+        st.compare_renewed(i)?
         if (!s.is_renewed() || s.new_column(x.field) is .None) && s.column_span(x.field) is .Some((from, to)) { st.compare(i, s.columns_start() + from, s.columns_start() + to)? }
         let .Some(bytes) = s.column_bytes(x.field) else { fail damaged("new numbers") }
         let c = Column.open(bytes)
@@ -456,9 +697,34 @@ fn Generation.new_column(st: Generation, x: NewNumbers) -> std.bytes.Bytes {
     Column.open(bytes).with_numbers(bytes, x.rows, [n.x for n in x.numbers])
 }
 
+/// Several at once, on as many threads as there are. Nearly all of the time goes into the entries of the largest, so these are made in
+/// parts, of all columns together. Takes those of `swaps` that it needs.
+fn Generation.new_columns(st: Generation, all: [NewNumbers], mut swaps: Vec<Swap>, mut out: Vec<std.bytes.Bytes>) needs { std.tasks.Tasks } {
+    let old: [[u8]] = [st.segment(st.piece_of(x) ?? 0).column_bytes(x.field) ?? [] for x in all]
+    let which = [i for i in 0..all.len]
+    let kept: Vec<Option<Renumbering>> = []
+    for x in all {
+        let k = swaps.find_index({ y => y.piece == x.piece && y.field == x.field })
+        kept.push(if k is .Some(k) { swaps[k].made.take() } else { .None })
+    }
+    let others = std.tasks.par_map_dynamic(which, 1) { i =>
+        if kept[i] is .Some(_) { Option<Renumbering>.None } else { Option<Renumbering>.Some(Column.open(old[i]).renumber(all[i].rows, [n.x for n in all[i].numbers])) }
+    }
+    let begun: Vec<Renumbering> = []
+    for i in which { if kept[i].take() is .Some(x) { begun.push(move x) } else if others[i].take() is .Some(x) { begun.push(move x) } }
+    let parts: Vec<(u64, u64, u64)> = []
+    let starts: Vec<u64> = [0]
+    for i in which {
+        for (from, to) in Column.open(old[i]).renumber_parts(begun[i]) { parts.push((i, from, to)) }
+        starts.push(parts.len())
+    }
+    let made = std.tasks.par_map_dynamic(parts, 1) { p => Column.open(old[p.0]).renumbered(begun[p.0], p.1, p.2) }
+    out.append_move(std.tasks.par_map_dynamic(which, 1) { i => begun[i].finish(Column.open(old[i]), old[i], made[starts[i]..starts[i + 1]]) })
+}
+
 // Writes the file with a segment's new columns, some of which come from the one before, and returns its size and hash. `column` gives those
-// for the new numbers, one after the other.
-priv fn Segment.write_columns(s: Segment, names: [str], new: [NewNumbers], mut out: Output, column: u64 -> std.bytes.Bytes)
+// for the new numbers, one after the other, and `add` adds them to sums.
+priv fn Segment.write_columns(s: Segment, names: [str], new: [NewNumbers], mut out: Output, add: (mut Sums, [u8]) -> (), column: u64 -> std.bytes.Bytes)
     -> (u64, u64) needs { std.sys.Fs } fails { Error } {
     let old = s.new_fields()
     let fields = old.clone()
@@ -469,11 +735,11 @@ priv fn Segment.write_columns(s: Segment, names: [str], new: [NewNumbers], mut o
         if new.find_index({ x => x.field == f }) is .Some(k) {
             let bytes = column(k)
             list.add(f, bytes.len())
-            out.write(bytes)?
+            out.write_with(bytes, add)?
         } else {
             let bytes = s.new_column(f) ?? []
             list.add(f, bytes.len)
-            out.write(bytes)?
+            out.write_with(bytes, add)?
         }
     }
     let rest = std.bytes.Bytes.new()
@@ -501,7 +767,7 @@ priv fn Segment.write_columns(s: Segment, names: [str], new: [NewNumbers], mut o
         rest.push_u32_le(names[f.to_u64()].len().to_u32())
         rest.push_str(names[f.to_u64()])
     }
-    out.write(rest)?
+    out.write_with(rest, add)?
     let end = out.sums.size
     rest.clear()
     out.sums.finish(mut rest)
@@ -512,23 +778,74 @@ priv fn Segment.write_columns(s: Segment, names: [str], new: [NewNumbers], mut o
 
 // ---- in the log ----
 
-/// Appends the numbers of one field: its number, the rows, the numbers and a byte for each that says whether it's `dotted`.
+/// Appends the numbers of one field: its number, then for each how far its row is behind the one before, and the number. That's a
+/// whole one with up to two decimals taken off, as nearly all are, or its 8 bytes. The lowest three bits tell which.
 fn NewNumbers.push(x: NewNumbers, mut out: std.bytes.Bytes) {
     out.push_u16_le(x.field)
-    for row in x.rows { out.push_u32_le(row) }
-    for n in x.numbers { out.push_u64_le(n.x.to_bits()) }
-    for n in x.numbers { out.push_byte(if n.dotted { 1 } else { 0 }) }
+    let last: u32 = 0
+    for i in 0..x.rows.len() {
+        push_var(mut out, (x.rows[i] - last).to_u64())
+        last = x.rows[i]
+        let n = x.numbers[i]
+        if n.short() is .Some(v) { push_var(mut out, v) } else {
+            push_var(mut out, if n.dotted { AS_IS + 1 } else { AS_IS })
+            out.push_u64_le(n.x.to_bits())
+        }
+    }
 }
 
-fn NewNumbers.size(x: NewNumbers) -> u64 { 2 + 13 * x.rows.len() }
+/// Stands for a number whose 8 bytes follow, one more if it's `dotted`. Less than that is twice how many decimals were taken off.
+priv const AS_IS: u64 = 6
+
+/// A number in as few bits as it needs, if it comes out of them again just as it is. That leaves out `-0`, `true` and `false`.
+priv fn NewNumber.short(n: NewNumber) -> Option<u64> {
+    for d in 0..3u64 {
+        let m: f64 = (n.x * TENS[d]).round()
+        if !(m.abs() < 1e12) { return .None }
+        let sign: u64 = if m < 0.0 { 1 } else { 0 }
+        let v: u64 = (m.abs().to_u64() * 2 + sign) * 8 + d * 2 + if n.dotted { 1 } else { 0 }
+        if NewNumber.from_short(v).x.to_bits() == n.x.to_bits() { return .Some(v) }
+    }
+    .None
+}
+
+priv fn NewNumber.from_short(v: u64) -> NewNumber {
+    let m: f64 = (v >> 4).to_f64() / TENS[(v & 7) >> 1]
+    NewNumber { x: if v & 8 != 0 { -m } else { m }, dotted: v & 1 != 0 }
+}
+
+/// Exactly as many bytes as [[NewNumbers.push]] appends.
+fn NewNumbers.size(x: NewNumbers) -> u64 {
+    let out = std.bytes.Bytes.new()
+    x.push(mut out)
+    out.len()
+}
 
 fn NewNumbers.read(piece: u64, bytes: [u8]) -> NewNumbers fails { Error } {
-    if bytes.len() < 2 || (bytes.len() - 2) % 13 != 0 { fail damaged("commit record") }
-    let n = (bytes.len() - 2) / 13
-    NewNumbers {
-        piece, field: std.bytes.load_u16_le(bytes, 0), rows: [std.bytes.load_u32_le(bytes, 2 + 4 * i) for i in 0..n]
-        numbers: [NewNumber { x: std.f64.from_bits(std.bytes.load_u64_le(bytes, 2 + 4 * n + 8 * i)), dotted: bytes[2 + 12 * n + i] != 0 } for i in 0..n]
+    let r = std.bytes.Reader.new(bytes)
+    let x = NewNumbers { piece, field: r.u16_le() ?? fail damaged("commit record"), rows: [], numbers: [] }
+    let row: u64 = 0
+    while r.remaining() > 0 {
+        let step: u64 = take_var(mut r) ?? fail damaged("commit record")
+        let v: u64 = take_var(mut r) ?? fail damaged("commit record")
+        // Rows are in order, and none comes twice.
+        if step > std.u32.MAX.to_u64() - row || step == 0 && !x.rows.is_empty() { fail damaged("commit record") }
+        row += step
+        x.rows.push(row.to_u32())
+        x.numbers.push(if v & 7 < AS_IS { NewNumber.from_short(v) } else { NewNumber { x: std.f64.from_bits(r.u64_le() ?? fail damaged("commit record")), dotted: v & 1 != 0 } })
     }
+    x
+}
+
+/// Reads what `push_var` has written, unless it ends before that.
+priv fn take_var(mut r: std.bytes.Reader) -> Option<u64> {
+    let x: u64 = 0
+    for i in 0..10u32 {
+        let b: u8 = r.u8()?
+        x |= (b & 127).to_u64() << (7 * i)
+        if b < 128 { return .Some(x) }
+    }
+    .None
 }
 
 /// Joins numbers that came one after another. For the same row the last one counts.

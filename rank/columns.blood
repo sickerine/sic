@@ -69,6 +69,8 @@ fn Search.tiers<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsho
     let suffix = job.plan.suffix(q, false)
     suffix.windows = std.num.min(suffix.windows, windows)
     let (others, shortest) = (0u64, Vec.new<Vec<u64>>())
+    let chosen = q.fields.is_some()
+    let lead = if chosen { job.plan.lead(s, disk, q) } else { Lead { words: false } }
     for n in from..std.num.min(from + windows, disk.windows()) {
         let w = sic.index.Window.new(n)
         if brief && settings.over(job.start) { break }
@@ -82,9 +84,10 @@ fn Search.tiers<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsho
                 continue
             }
         }
-        let members = job.plan.batch(disk, w, mut suffix, q.strategy, false, q.fields, false, Found {}) { => settings.over(job.start) }
         let allowed: Vec<u64> = []
-        if members.is_empty() || !Source.allows(s, w, mut allowed) { continue }
+        if chosen && !job.plan.passing(s, disk, w, mut lead, mut allowed) { continue }
+        let members = job.plan.batch(disk, w, mut suffix, q.strategy, false, q.fields, false, Found {}, allowed) { => settings.over(job.start) }
+        if members.is_empty() || (!chosen && !Source.allows(s, w, mut allowed)) { continue }
         let used = Vec.filled<u64>(1024, 0)
         for index in 0..paths.len() {
             let path = paths[index]
@@ -143,7 +146,7 @@ fn by_column<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: P
         // Then only the first documents of the sort are looked at, and [[passing]] does the same.
         if early && run.reading && parsed.parts.len() > 1 { return .None }
     }
-    if guess && !often(s, parsed, 4096) { return .None }
+    if guess && !often(s, parsed, settings.room.kept) { return .None }
     let .Some(disk) = Source.disk(s) else { return .None }
     let earlier: Vec<str> = order.slice(0, run.first)
     let (typo, words) = (earlier.contains("typo"), earlier.contains("words"))
@@ -242,7 +245,7 @@ fn by_column<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: P
                 let ids: Vec<u32> = []
                 // A skipped bucket is one tie. As with every other tie,
                 // take distinct values before applying offset and limit.
-                page.seen.take(disk, sic.filter.Finder.among(disk, found), 0, most, mut ids, Source.numbers(s))
+                take_windows(disk, mut page.seen, mut found, most, mut ids, Source.numbers(s))
                 let finder: Option<sic.filter.Finder> = if all { .Some(sic.filter.Finder.of(disk, ids)) } else { .None }
                 page.answer.total = ids.len()
                 return .Some((page.skipped(ids), finder))
@@ -286,14 +289,25 @@ fn by_column<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: P
     .None
 }
 
+/// Take distinct hits in document order from bits that ranking no longer needs. Going through a Finder would turn
+/// every window into segment rows and back, even when the first window fills the page.
+fn take_windows(disk: sic.index.Snapshot, mut seen: sic.filter.Seen, mut windows: Vec<Vec<u64>>, most: u64, mut kept: Vec<u32>, numbers: Option<view sic.filter.Numberings>) {
+    let room = sic.filter.Room.new()
+    for n in 0..windows.len() {
+        if kept.len() >= most { break }
+        if !windows[n].is_empty() { seen.take_window(disk, sic.index.Window.new(n), mut room, mut windows[n], most, mut kept, numbers) }
+    }
+}
+
 /// After the page is found: how many documents count, or at least `most`, and with `all` what finds them.
 fn rest(disk: sic.index.Snapshot, mut seen: sic.filter.Seen, move found: Vec<Vec<u64>>, exhaustive: bool, all: bool, most: u64, numbers: Option<view sic.filter.Numberings>) -> (u64, Option<sic.filter.Finder>) {
+    if !all && seen.docs.len() >= most { return (seen.docs.len(), .None) }
     let left = found
     let ids = seen.docs.clone()
     if exhaustive {
         seen.strike_all(disk, mut left)
-        seen.take(disk, sic.filter.Finder.among(disk, left), 0, most, mut ids, numbers)
-        return (ids.len(), .Some(sic.filter.Finder.of(disk, ids)))
+        take_windows(disk, mut seen, mut left, most, mut ids, numbers)
+        return (ids.len(), if all { .Some(sic.filter.Finder.of(disk, ids)) } else { .None })
     }
     let count = ids.len()
     let room = sic.filter.Room.new()
@@ -311,16 +325,11 @@ struct Sorter {
     run: Sorts
     page: Page
     most: u64
-    /// How many words are left out by those gone through now.
-    dropped: u64 = 0
     /// What's known of them without ranking.
     known: Vec<Detail> = []
     /// Whether it went round without getting through any document, which would go on forever. That's a mistake in here or in a
     /// source, so the answer says it was cut short.
     stuck: bool = false
-    /// Of `of` documents that the sort puts first in the tier, so many can't be put after another by a rule before it.
-    good: u64 = 0
-    of: u64 = 1
     /// What fell short of the threshold in groups too large to be read, besides `Page.removed`.
     low: Vec<Vec<u64>> = []
     /// Whether to give up once the page would take reading very many documents, and how many were read.
@@ -328,11 +337,12 @@ struct Sorter {
     read: u64 = 0
     /// Whether only documents that have all words as they are can reach the threshold.
     literal: bool = false
+    /// With `distinct`: a document of the group that was gone through in part, and what was left when that began.
+    begun: Option<u32> = .None
+    arrival: Vec<Vec<u64>> = []
+    /// What's known of the tier's documents to tell how large a group is.
+    sample: Sample = Sample {}
 }
-
-/// How many documents may have to be read for a page before other ways are tried, and after how many that can be told.
-const MOST_READ: u64 = 8192
-const ENOUGH_READ: u64 = 448
 
 /// Whether a typo already puts a document below the threshold. Then a word less does too, as `words` comes before all rules about words.
 fn Search.literal_only(job: Search, settings: Settings, least: f64) -> bool {
@@ -382,9 +392,8 @@ fn Sorter.fall(mut x: Sorter, move low: Vec<Vec<u64>>) {
 }
 
 fn Sorter.tier<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, parsed: Parsed, mut t: Tier) -> bool {
-    x.dropped = t.dropped
-    x.good = 0
-    x.of = 1
+    x.begun = .None
+    x.sample = Sample {}
     // Reading a few takes no longer than sorting them first.
     if t.count <= std.num.min(job.capacity, if x.run.reading { 1024 } else if t.edits == COSTS { std.u64.MAX } else { 64 }) { return x.read(job, s, disk, settings, q, members_of(t.windows), t.dropped == 0, .None) }
     if x.up_to_all(job, t) { return false }
@@ -449,48 +458,183 @@ fn Sorter.first<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: si
     let rules: Vec<str> = job.order.slice(x.run.first, x.run.last)
     if q.distinct.is_some() { x.page.seen.strike_all(disk, mut t.windows) }
     let rest: Option<sic.filter.Rest> = if whole is .Some(all) { .Some(sic.filter.Rest { all: all.clone(), gone: without(all, t.windows) }) } else { .None }
-    let wanted = sic.filter.Page { rules: rules.clone(), offset: 0, limit: most, most: 1, among: .Some(t.windows.clone()), rest: rest.clone() }
+    let wanted = sic.filter.Page { rules: rules.clone(), offset: 0, limit: most, most: 1, filtered: true, among: .Some(t.windows.clone()), rest: rest.clone(), near: if whole.is_some() && q.distinct.is_none() { most + 1024 } else { 0 } }
     let .Some(list) = Source.sorted(s, wanted) else { return false }
-    let ids = list.docs
+    let ids = list.docs.slice(0, std.num.min(most, list.docs.len()))
+    if q.distinct.is_some() && rest is .Some(r) {
+        let .Some(good) = job.leaders(s, disk, settings, q, x.run, x.page.wins, ids, t.dropped) else { return false }
+        let groups = alike_before(s, rules, ids, windows_with(t.windows.len(), good))
+        if groups.is_empty() { return true }
+        // The last ones are as near as each other and in another order, so all are here only up to the first of those.
+        let last = if list.nearest.len() >= most { list.nearest[most - 1] } else { ids[ids.len() - 1] }
+        let open = ids.len() == most && same_run(s, rules.slice(0, place_in(rules)), groups[groups.len() - 1][0], last)
+        return x.in_lines(job, s, disk, settings, q, mut t, r, rules, groups, if open { .Some(last) } else { .None }).is_some()
+    }
     let end: Option<(u32, f64)> = .None
     if ids.len() == most {
         // The last ones may go on beyond this list.
         let last = ids[most - 1]
-        let place = list.nearest.len() == most
-        for rule in rules { if rule.starts_with("_geoPoint(") && Source.distance(s, rule, last).is_none() { place = false } }
+        let place = list.nearest.len() >= most
+        for rule in rules { if rule.starts_with("_geoPoint(") && !Source.placed(s, rule, last) { place = false } }
         while !ids.is_empty() && (if place { list.nearest[ids.len() - 1] == list.nearest[most - 1] } else { same_run(s, rules, ids[ids.len() - 1], last) }) { let _ = try ids.pop() }
         let by = place_in(rules)
         if place && by != GAP && Source.distance(s, rules[by], list.nearest[most - 1]) is .Some(far) { end = .Some((last, far)) }
     }
-    let .Some(good) = job.leaders(s, disk, settings, q, x.run, x.page.wins, ids, t.dropped) else { return false }
-    x.of = std.num.max(1, x.good + ids.len())
-    x.good += good.len()
-    if good.is_empty() { return true }
-    // How many of all there are like these decides how distances are compared, and nobody counted them.
-    if rest is .Some(r) { rest = .Some(sic.filter.Rest { all: r.all.clone(), gone: r.gone.clone(), good: x.good, of: x.of }) }
+    let read = ids.len()
+    let .Some(held) = x.take(job, s, disk, settings, q, parsed, mut t, move ids, [], end, rest) else { return false }
+    let .Some(m) = list.near else { return true }
+    if x.page.full(q) { return true }
+    // The page needs those that were too near the end. With the ones behind it their groups are whole.
+    let more = [d for d in list.docs.slice(read, list.docs.len()) if holds(t.windows, d)]
+    held = [d for d in held if holds(t.windows, d)]
+    if rest is .Some(r) { rest = .Some(sic.filter.Rest { all: r.all.clone(), gone: without(r.all, t.windows) }) }
+    end = .Some((list.docs[list.docs.len() - 1], (if rules[0].ends_with(":desc") { m - 1 } else { m + 1 }).to_f64()))
+    x.take(job, s, disk, settings, q, parsed, mut t, move more, move held, end, rest).is_some()
+}
+
+/// Goes through those of these documents that no rule before the sort can put after another, and through `good`, which are known to be
+/// like that. Returns those that a document at `end` or behind it may still belong to, and None if it's over.
+fn Sorter.take<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, parsed: Parsed, mut t: Tier, move ids: Vec<u32>, move good: Vec<u32>, end: Option<(u32, f64)>, rest: Option<sic.filter.Rest>) -> Option<Vec<u32>> {
+    let rules: Vec<str> = job.order.slice(x.run.first, x.run.last)
+    let .Some(more) = job.leaders(s, disk, settings, q, x.run, x.page.wins, ids, t.dropped) else { return .None }
+    let listed = good.clone()
+    listed.append_copy(ids)
+    good.append_copy(more)
+    if good.is_empty() { return .Some([]) }
+    let held: Vec<u32> = []
+    let rest: Option<sic.filter.Rest> = if rest is .Some(r) {
+        // How many of all there are like these decides how distances are compared.
+        let groups = alike_before(s, rules, listed, windows_with(t.windows.len(), good))
+        let .Some(counted) = x.counted(job, s, disk, settings, q, t, r, rules, groups) else { return .None }
+        let known = r.clone()
+        for g in counted { for doc in g.docs { known.counted.insert(doc, g.all) } }
+        .Some(known)
+    } else { .None }
     let some = windows_with(t.windows.len(), good)
-    if end is .Some((last, far)) {
-        // Among these alone a group can begin farther on than among all, and then it gets beyond the list.
-        let .Some(own) = Source.sorted(s, sic.filter.Page { rules: rules.clone(), offset: 0, limit: good.len(), most: 1, among: .Some(some.clone()), rest: rest.clone() }) else { return false }
-        good = own.docs.slice(0, ended(s, rules, own, last, far))
-        if good.is_empty() { return true }
+    // Among these alone a group can begin farther on than among all, and then it gets beyond the list. That takes one of them near the end.
+    if end is .Some((last, far)) && good.any({ d => near_end(s, rules, d, d, last, far) }) {
+        let .Some(own) = Source.sorted(s, sic.filter.Page { rules: rules.clone(), offset: 0, limit: good.len(), most: 1, filtered: true, among: .Some(some.clone()), rest: rest.clone() }) else { return .None }
+        let whole = ended(s, rules, own, last, far)
+        good = own.docs.slice(0, whole)
+        held = own.docs.slice(whole, own.docs.len())
+        if good.is_empty() { return .Some(held) }
         some = windows_with(t.windows.len(), good)
     }
     let _ = strike_out(mut t.windows, good)
-    x.sorted(job, s, disk, settings, q, parsed, mut some, t.dropped == 0, rest) || x.leave(move good)
+    if x.sorted(job, s, disk, settings, q, parsed, mut some, t.dropped == 0, rest) || x.leave(move good) { .Some(held) } else { .None }
+}
+
+/// Those of the listed documents that are in `some`, in groups that no rule before the one about a place tells apart.
+fn alike_before<S: ?Discard + Source>(s: S, rules: [str], ids: [u32], some: [Vec<u64>]) -> Vec<Vec<u32>> {
+    let before = rules[0..place_in(rules)]
+    let groups: Vec<Vec<u32>> = []
+    for doc in ids {
+        if !holds(some, doc) { continue }
+        let n = groups.len()
+        if n == 0 || !same_run(s, before, groups[n - 1][0], doc) { groups.push([doc]) } else { groups[n - 1].push(doc) }
+    }
+    groups
+}
+
+/// With `distinct`: goes through groups of documents by their distance as Meilisearch does, see [[Nearest]], and says how many of them it
+/// got through. The groups are all that's left of them, only the last one goes on from about where `open` is.
+fn Sorter.in_lines<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, mut t: Tier, rest: sic.filter.Rest, rules: [str], groups: [Vec<u32>], open: Option<u32>) -> Option<u64> {
+    let rule: str = rules[place_in(rules)].clone()
+    let down = rule.ends_with(":desc")
+    let through = 0u64
+    for i in 0..groups.len {
+        if x.page.full(q) { break }
+        let ids = groups[i].clone()
+        let more = i + 1 == groups.len && open.is_some()
+        if x.begun is .Some(doc) && !x.alike(job, s, disk, settings, q, t, rules[..place_in(rules)], doc, ids[0]) { x.begun = .None }
+        if more || x.begun.is_some() {
+            if x.begun.is_none() {
+                if i != 0 { x.page.seen.strike_all(disk, mut t.windows) }
+                x.arrival = t.windows.clone()
+            }
+            let before = sic.filter.Rest { all: rest.all.clone(), gone: without(rest.all, x.arrival) }
+            let .Some(counted) = x.counted(job, s, disk, settings, q, t, before, rules, [ids.clone()]) else { return .None }
+            let line = far_from(s, rule, ids)
+            let exact = counted.is_empty() || counted[0].all >= FETCHED
+            sic.filter.in_order(mut line, down, if exact { line.len() } else { 0 })
+            if more && open is .Some(last) && Source.distance(s, rule, last) is .Some(far) {
+                line.retain { r => if down { r.distance.floor() > far.floor() } else { r.distance.floor() < far.floor() } }
+            }
+            // Otherwise it's all the same how many are fetched at once.
+            if exact && !counted.is_empty() {
+                let .Some(first) = fetched_first(s, settings, job.start, rule, line, without(x.arrival, t.windows)) else { return .None }
+                // What Meilisearch fetches after that is up to what's left by then.
+                if first < line.len() && !more { return .None }
+                line.truncate(first)
+            }
+            if more { ids = [r.doc for r in line] }
+            if ids.is_empty() { break }
+            x.page.line = .Some(Nearest { down, more, fetched: move line })
+        }
+        if !x.read(job, s, disk, settings, q, ids, t.dropped == 0, .None) { return .None }
+        let done = if more { x.page.done.clone() } else { ids }
+        x.begun = if !more { .None } else if done.is_empty() { x.begun } else { .Some(done[0]) }
+        through += done.len()
+        let _ = strike_out(mut t.windows, done)
+    }
+    .Some(through)
+}
+
+/// Whether neither the rules `before` a distance nor those before the sort tell two documents of a tier apart.
+fn Sorter.alike<S: ?Discard + Source>(x: Sorter, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, t: Tier, before: [str], a: u32, b: u32) -> bool {
+    if !same_run(s, before, a, b) { return false }
+    let .Some(both) = job.judged(s, disk, settings, q, x.run, x.page.wins, [a, b], t.dropped) else { return false }
+    both.len() == 2 && ranks_of(both[0]) == ranks_of(both[1])
+}
+
+/// How many of the `line`, the nearest that are left, are surely among the first thousand of a group, if `gone` were taken out of it or of
+/// others since. None if time runs out.
+fn fetched_first<S: ?Discard + Source>(s: S, settings: Settings, start: u64, rule: str, line: [sic.filter.Far], gone: [Vec<u64>]) -> Option<u64> {
+    if line.len == 0 || line.len + count_of(gone) <= FETCHED { return .Some(line.len) }
+    let down = rule.ends_with(":desc")
+    let worst = line[line.len - 1]
+    let steps = 0u64
+    let others: Vec<sic.filter.Far> = []
+    for w in 0..gone.len {
+        for j in 0..gone[w].len() {
+            let bits = gone[w][j]
+            while bits != 0 {
+                let doc = (w << 16 | j << 6 | bits.trailing_zeros()).to_u32()
+                bits &= bits - 1
+                if settings.due(s, start, mut steps) { return .None }
+                let .Some(distance) = Source.distance(s, rule, doc) else { continue }
+                let r = sic.filter.Far { distance, doc }
+                if !r.before(worst, down) { continue }
+                others.push(r)
+                if others.len() == 2 * FETCHED {
+                    keep_first(mut others, FETCHED, down)
+                    worst = others[FETCHED - 1]
+                }
+            }
+        }
+    }
+    sic.filter.in_order(mut others, down, others.len())
+    let n = 0u64
+    for i in 0..line.len {
+        while n < others.len() && !line[i].before(others[n], down) { n += 1 }
+        if i + n >= FETCHED { return .Some(i) }
+    }
+    .Some(line.len)
 }
 
 /// How many of the listed documents are in groups that none can join which is `far` away or farther. `last` is one of those.
 fn ended<S: ?Discard + Source>(s: S, rules: [str], list: sic.filter.Listed, last: u32, far: f64) -> u64 {
-    let by = place_in(rules)
-    let down = rules[by].ends_with(":desc")
-    for i in 0..list.docs.len() {
-        if !same_run(s, rules[..by], list.docs[i], last) { continue }
-        let .Some(at) = Source.distance(s, rules[by], list.nearest[i]) else { continue }
-        // Those a metre behind the first may go by whole metres.
-        if if down { at < far.floor() + 2.0 } else { at >= far.floor() - 1.0 } { return i }
-    }
+    for i in 0..list.docs.len() { if near_end(s, rules, list.docs[i], list.nearest[i], last, far) { return i } }
     list.docs.len()
+}
+
+/// Whether a group that begins with `first`, and has this document, can have others that are as far away as `far`, where `last` is.
+fn near_end<S: ?Discard + Source>(s: S, rules: [str], id: u32, first: u32, last: u32, far: f64) -> bool {
+    let by = place_in(rules)
+    if !same_run(s, rules[..by], id, last) { return false }
+    let .Some(at) = Source.distance(s, rules[by], first) else { return false }
+    // Those a metre behind the first may go by whole metres.
+    if rules[by].ends_with(":desc") { at < far.floor() + 2.0 } else { at >= far.floor() - 1.0 }
 }
 
 /// The bits of these documents.
@@ -506,6 +650,22 @@ fn windows_with(count: u64, ids: [u32]) -> Vec<Vec<u64>> {
 
 /// Those of the documents, which leave out `dropped` words, that no rule before the sort can put after another. None if time runs out.
 fn Search.leaders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, run: Sorts, wins: Vec<Path>, ids: [u32], dropped: u64) -> Option<Vec<u32>> {
+    let .Some(all) = job.judged(s, disk, settings, q, run, wins, ids, dropped) else { return .None }
+    let best = settings.weightings()[0] * (job.plan.count - dropped)
+    let good: Vec<u32> = []
+    for h in all {
+        let first = true
+        for d in h.details {
+            if d.rule == "words" || d.rule == "typo" { continue }
+            if d.maximum - d.rank > (if d.rule == "attributeRank" { best } else { 0 }) { first = false }
+        }
+        if first { good.push(h.doc) }
+    }
+    .Some(good)
+}
+
+/// The same documents with what the rules before the sort say about them. None if time runs out.
+fn Search.judged<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, run: Sorts, wins: Vec<Path>, ids: [u32], dropped: u64) -> Option<Vec<Hit>> {
     let short = Search { start: job.start, plan: job.plan.clone(), initial: job.initial.clone(), order: job.order.slice(0, run.first), anchors: [], capacity: job.capacity }
     let plain = q.clone()
     plain.distinct = .None
@@ -518,17 +678,136 @@ fn Search.leaders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
     all.page.start = job.start
     all.page.wins = wins.clone()
     if !all.read(short, s, disk, settings, plain, ids, dropped == 0, .None) { return .None }
-    let best = settings.weightings()[0] * (job.plan.count - dropped)
-    let good: Vec<u32> = []
-    for h in all.page.answer.hits {
-        let first = true
-        for d in h.details {
-            if d.rule == "words" || d.rule == "typo" { continue }
-            if d.maximum - d.rank > (if d.rule == "attributeRank" { best } else { 0 }) { first = false }
+    .Some(move all.page.answer.hits)
+}
+
+/// Some documents that no rule before a distance tells apart, how many there are like them, and how many of those are gone already.
+struct Counted {
+    docs: Vec<u32>
+    ranks: Vec<u64> = []
+    all: u64 = 0
+    gone: u64 = 0
+}
+
+/// Documents from all over a tier with what the rules before the sort say about them: `seen` were looked at, and those with a place kept.
+struct Sample {
+    seen: u64 = 0
+    /// How many of the parts that [[Sorter.see_more]] makes were looked at.
+    parts: u64 = 0
+    docs: Vec<u32> = []
+    ranks: Vec<Vec<u64>> = []
+}
+
+/// So many documents are looked at first to tell how large a group is, and at most.
+const FIRST_SEEN: u64 = 256
+const MOST_SEEN: u64 = 1 << 16
+/// Stands for a group that has enough for all that were asked about.
+const PLENTY: u64 = 1 << 40
+
+/// Between which numbers there surely are documents of a kind among `total` if `count` of the ones looked at are: six standard deviations
+/// around what's likely. All of them leave no doubt.
+fn Sample.range(x: Sample, count: u64, total: u64) -> (f64, f64) {
+    let by = total.to_f64() / x.seen.to_f64()
+    let doubt = 1.0 - x.seen.to_f64() / total.to_f64()
+    (by * (count.to_f64() - 6.0 * (count.to_f64() * doubt).sqrt()), by * (count.to_f64() + 6.0 * ((count + 9).to_f64() * doubt).sqrt()))
+}
+
+fn ranks_of(h: Hit) -> Vec<u64> { [d.rank for d in h.details] }
+
+/// Which document of a run a part has. Each part has another one.
+fn picked(run: u64, part: u64, parts: u64) -> u64 requires parts > 1 {
+    let step = std.rand.splitmix_mix(run * 2 + 1) % (parts - 1) + 1
+    (part * step + std.rand.splitmix_mix(run * 2 + 2) % parts) % parts
+}
+
+fn is_prime(n: u64) -> bool {
+    let by = 2u64
+    while by * by <= n { if n % by == 0 { return false }; by += 1 }
+    n > 1
+}
+
+/// Looks at twice as many documents of a tier. False if there's no time for it.
+fn Sorter.see_more<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, t: Tier, all: [Vec<u64>], total: u64, rule: str) -> bool {
+    // Every one of so many parts has one document of each run of as many, unless the last run is too short. Which one is up to a step and a
+    // shift that each run has of its own. As their number is a prime, any two parts are as independent of each other as documents picked at
+    // random, however regularly those of a group come, or in blocks.
+    let parts = (total + FIRST_SEEN - 1) / FIRST_SEEN
+    while !is_prime(parts) { parts += 1 }
+    let done = x.sample.parts
+    let ids: Vec<u32> = []
+    for part in done..std.num.min(parts, std.num.max(1, done * 2)) {
+        let (n, run) = (0u64, 0u64)
+        let next = picked(run, part, parts)
+        for w in 0..all.len {
+            for j in 0..all[w].len() {
+                let bits = all[w][j]
+                let end = n + bits.popcount()
+                while next < end {
+                    while n < next { bits &= bits - 1; n += 1 }
+                    ids.push((w << 16 | j << 6 | bits.trailing_zeros()).to_u32())
+                    run += 1
+                    next = run * parts + picked(run, part, parts)
+                }
+                n = end
+            }
         }
-        if first { good.push(h.doc) }
+        x.sample.parts += 1
     }
-    .Some(good)
+    x.sample.seen += ids.len()
+    ids.retain { d => Source.placed(s, rule, d) }
+    let from = 0u64
+    while from < ids.len() {
+        if settings.over(job.start) { return false }
+        let to = std.num.min(ids.len(), from + 4096)
+        let .Some(hits) = job.judged(s, disk, settings, q, x.run, x.page.wins, ids.slice(from, to), t.dropped) else { return false }
+        for h in hits { x.sample.docs.push(h.doc); x.sample.ranks.push(ranks_of(h)) }
+        from = to
+    }
+    true
+}
+
+/// How large those of the groups of a tier are where it matters whether they go by their exact distance or by whole metres. Which one Meilisearch
+/// goes by depends on that, see [[sic.filter.by_metre_from]]. It looks at more and more documents until that's certain. None if it can't
+/// be told, or not soon.
+fn Sorter.counted<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, t: Tier, rest: sic.filter.Rest, rules: [str], groups: [Vec<u32>]) -> Option<Vec<Counted>> {
+    let place = place_in(rules)
+    let (rule, before): (str, Vec<str>) = (rules[place].clone(), [r.clone() for r in rules[0..place]])
+    let out: Vec<Counted> = []
+    for docs in groups { if turns(s, rule, docs, q.untold) { out.push(Counted { docs: docs.clone() }) } }
+    let total = count_of(rest.all)
+    if out.is_empty() || total < FETCHED { return .Some(out) }
+    let .Some(firsts) = job.judged(s, disk, settings, q, x.run, x.page.wins, [g.docs[0] for g in out], t.dropped) else { return .None }
+    for h in firsts { for i in 0..out.len() { if out[i].docs[0] == h.doc { out[i].ranks = ranks_of(h) } } }
+    let once = q.distinct.is_some()
+    let most_gone = count_of(rest.gone)
+    for i in 0..out.len() {
+        let listed = out[i].docs.len()
+        // With `distinct` it's about those that were left when Meilisearch came to the group, and else each page of a thousand is.
+        let need = if once { FETCHED } else { (most_gone + listed + 999) / 1000 * 1000 }
+        while true {
+            if x.sample.seen != 0 {
+                let (all, gone, left) = (0u64, 0u64, 0u64)
+                for n in 0..x.sample.docs.len() {
+                    let doc = x.sample.docs[n]
+                    if x.sample.ranks[n] != out[i].ranks || !same_run(s, before, out[i].docs[0], doc) { continue }
+                    all += 1
+                    if holds(rest.gone, doc) { gone += 1 } else { left += 1 }
+                }
+                if once { all = left; gone = 0 }
+                let (least, most) = x.sample.range(all, total)
+                if most < FETCHED.to_f64() { break }
+                if least >= need.to_f64() { out[i].all = PLENTY; break }
+                if x.sample.seen == total {
+                    out[i].all = all
+                    out[i].gone = gone
+                    break
+                }
+                if x.sample.seen >= MOST_SEEN { return .None }
+            }
+            if !x.see_more(job, s, disk, settings, q, t, rest.all, total, rule) { return .None }
+        }
+    }
+    .Some(out)
 }
 
 /// Whether the first 1,024 of the sort are likely to have a page of documents that no rule before it can put after another, judged
@@ -608,6 +887,8 @@ fn Sorter.read<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: sic
     x.page.refine(s, settings, q, job.plan, job.order, job.initial, pool.docs, pool.rows, mut [])
     x.page.edge = .None
     x.page.exact = .None
+    // If all of them were duplicates it hasn't been looked at, and it isn't about the next ones.
+    x.page.line = .None
     !x.page.answer.degraded
 }
 
@@ -639,10 +920,10 @@ fn Sorter.sorted<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: s
     while !x.page.full(q) {
         if settings.over(job.start) { return false }
         // As many hits as so far for each document read.
-        if x.early && x.read >= ENOUGH_READ && x.read * (x.page.offset + x.page.limit) > MOST_READ * x.page.visited { return false }
+        if x.early && x.read >= settings.room.enough_read && x.read * (x.page.offset + x.page.limit) > settings.room.most_read * x.page.visited { return false }
         if q.distinct.is_some() && crowded { x.page.seen.strike_all(disk, mut windows) }
         if place != GAP && !begun { whole = windows.clone() }
-        let wanted = sic.filter.Page { rules: rules.clone(), offset: 0, limit: step, most: 1, among: .Some(windows.clone()), rest: if place == GAP { .None } else { left_of(whole, windows, rest, begun) } }
+        let wanted = sic.filter.Page { rules: rules.clone(), offset: 0, limit: step, most: 1, filtered: true, among: .Some(windows.clone()), rest: if place == GAP { .None } else { left_of(whole, windows, rest, begun) } }
         let .Some(list) = Source.sorted(s, wanted) else { return false }
         let ids = list.docs
         if ids.is_empty() { return true }
@@ -688,7 +969,7 @@ fn Sorter.sorted<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: s
             }
             continue
         }
-        let far = place != GAP && Source.distance(s, rules[place], last).is_some()
+        let far = place != GAP && Source.placed(s, rules[place], last)
         if later || far || q.distinct.is_some() {
             // Of those that may go on beyond this list only the first one stays.
             let first = ids.len() - 1
@@ -763,15 +1044,35 @@ priv fn in_places<S: ?Discard + Source>(s: S, rule: str, ids: [u32], exact: u64)
 /// Whether none of the rules tells them apart. For places that's only known if there aren't any.
 fn same_run<S: ?Discard + Source>(s: S, rules: [str], a: u32, b: u32) -> bool {
     for rule in rules {
-        if rule.starts_with("_geoPoint(") { if Source.distance(s, rule, a).is_some() || Source.distance(s, rule, b).is_some() { return false } }
+        if rule.starts_with("_geoPoint(") { if Source.placed(s, rule, a) || Source.placed(s, rule, b) { return false } }
         else if Source.order(s, rule, a, b) != .Equal { return false }
     }
     true
 }
 
+/// Whether documents may tie with others by their exact distance than by whole metres, also when some of them are left out. Those that
+/// follow each other within a metre and all fit into one always tie, in whatever order. But unless it's `untold`, the first one's
+/// distance is in the details of all of them.
+fn turns<S: ?Discard + Source>(s: S, rule: str, ids: [u32], untold: bool) -> bool {
+    let down = rule.ends_with(":desc")
+    let places = far_from(s, rule, ids)
+    sic.filter.in_order(mut places, down, places.len())
+    let from = 0u64
+    for to in 1..places.len() + 1 {
+        if to < places.len() && (places[to].distance - places[to - 1].distance).abs() <= 1.0 { continue }
+        if !untold || (places[to - 1].distance - places[from].distance).abs() > 1.0 || to - from >= FETCHED {
+            let some = places.slice(from, to)
+            sic.filter.in_order(mut some, down, 0)
+            for i in 0..some.len() { if some[i].doc != places[from + i].doc { return true } }
+        }
+        from = to
+    }
+    false
+}
+
 /// Takes those out that `rules` put level with this one, and says how many.
 fn Sorter.taken_out<S: ?Discard + Source>(mut x: Sorter, s: S, disk: sic.index.Snapshot, mut windows: Vec<Vec<u64>>, rules: [str], like: u32) -> Option<(Vec<Vec<u64>>, u64)> {
-    let wanted = sic.filter.Page { rules: rules.to_vec(), offset: 0, limit: 0, most: 0, among: .Some(windows.clone()), like: .Some(like) }
+    let wanted = sic.filter.Page { rules: rules.to_vec(), offset: 0, limit: 0, most: 0, filtered: true, among: .Some(windows.clone()), like: .Some(like) }
     let .Some(list) = Source.sorted(s, wanted) else { return .None }
     let .Some(finder) = list.found else { return .None }
     let tied = Vec.filled<Vec<u64>>(windows.len(), [])
@@ -825,12 +1126,12 @@ fn Sorter.by_place<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk:
             let few = found == 0 && count_of(base) < FETCHED
             let most = if few { FETCHED } else { std.num.min(step, FETCHED - found) }
             let rest: Option<sic.filter.Rest> = if found == 0 { .None } else { .Some(sic.filter.Rest { all: base.clone(), gone: without(base, left) }) }
-            let wanted = sic.filter.Page { rules: [rule.clone()], offset: 0, limit: most, most: 1, among: .Some(left.clone()), rest: move rest }
+            let wanted = sic.filter.Page { rules: [rule.clone()], offset: 0, limit: most, most: 1, filtered: true, among: .Some(left.clone()), rest: move rest }
             let .Some(list) = Source.sorted(s, wanted) else { return false }
             more = !list.exact.is_empty()
             let docs = if more { list.exact } else { list.docs }
             if !more && !few {
-                let all = sic.filter.Page { rules: [rule.clone()], offset: 0, limit: FETCHED, most: 1, among: .Some(left.clone()) }
+                let all = sic.filter.Page { rules: [rule.clone()], offset: 0, limit: FETCHED, most: 1, filtered: true, among: .Some(left.clone()) }
                 let .Some(every) = Source.sorted(s, all) else { return false }
                 docs = every.docs
             }
@@ -897,14 +1198,13 @@ fn Sorter.equal<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: si
         if same.answer.degraded || same.answer.hits.is_empty() { return false }
         let kept: Vec<u32> = []
         // Without any rules Meilisearch stops at the end of the page.
-        x.page.seen.take(disk, sic.filter.Finder.among(disk, tied), 0, if job.order.is_empty() { left } else { x.most }, mut kept, Source.numbers(s))
+        take_windows(disk, mut x.page.seen, mut tied, if job.order.is_empty() { left } else { x.most }, mut kept, Source.numbers(s))
         for id in kept { x.page.put(Hit { doc: id, score: same.answer.hits[0].score, details: same.answer.hits[0].details.clone() }) }
         return true
     }
     // Without a sort among the other rules none of these reaches the threshold after one that doesn't.
     if q.threshold.is_some() && job.order.slice(x.run.last, job.order.len()).any({ rule => rule.contains(":") }) { return false }
-    // The other rules rank them as if there were no sort. That's only so where others that aren't tied can't have paths of their own.
-    if (if x.page.wins.is_empty() { job.initial.paths.len() } else { x.page.wins.count({ path => path.dropped == x.dropped }) }) > 1 { return false }
+    // The other rules rank them as if there were no sort.
     let others = settings.clone()
     others.rules = [rule.clone() for rule in job.order if !(rule == "exactWords" || rules.contains(rule))]
     let plain = q.clone()
@@ -974,19 +1274,28 @@ fn Sorter.nearest<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: 
         if top.best.is_empty() { return false }
         let ids: Vec<u32> = [c.doc for c in top.best]
         let rule = job.order[x.run.first].clone()
-        // The best ones go on by their exact distance if there are many. The others are taken to be few of a kind.
-        let exact = 0u64
-        if t.count * x.good >= 1000 * x.of {
-            let rest = sic.filter.Rest { all: whole.to_vec(), gone: without(whole, t.windows), good: x.good, of: x.of }
-            let wanted = sic.filter.Page { rules: [rule.clone()], offset: 0, limit: step, most: 1, among: .Some(t.windows.clone()), rest: .Some(rest) }
-            let .Some(list) = Source.sorted(s, wanted) else { return false }
-            exact = list.exact.len()
+        // Which of them go by their exact distance is up to how many there are like them.
+        let groups: Vec<Vec<u32>> = []
+        for i in 0..top.best.len() {
+            let n = groups.len()
+            if i == 0 || top.best[i].costs[..x.run.first] != top.best[i - 1].costs[..x.run.first] { groups.push([ids[i]]) } else { groups[n - 1].push(ids[i]) }
         }
-        let best = settings.weightings()[0] * (job.plan.count - t.dropped)
-        let before: Vec<u64> = [i for i in 0..x.run.first]
-        let first: Vec<u32> = [c.doc for c in top.best if before.all({ i => match job.order[i] { "words" | "typo" => true, "attributeRank" => c.costs[i].to_u64() <= best, _ => c.costs[i] == 0 } })]
-        first = in_places(s, rule, first, exact)
-        first.truncate(exact)
+        let rest = sic.filter.Rest { all: whole.to_vec(), gone: without(whole, t.windows) }
+        if q.distinct.is_some() {
+            let open: Option<u32> = if ids.len() == step { .Some(ids[step - 1]) } else { .None }
+            let .Some(through) = x.in_lines(job, s, disk, settings, q, mut t, rest, [rule.clone()], groups, open) else { return false }
+            if open.is_none() { break }
+            if through == 0 && !x.page.full(q) && step == job.capacity { return false }
+            step = std.num.min(job.capacity, step * (if through == 0 { 8 } else { 2 }))
+            continue
+        }
+        let .Some(counted) = x.counted(job, s, disk, settings, q, t, rest, [rule.clone()], groups) else { return false }
+        let first: Vec<u32> = []
+        for g in counted {
+            let some = in_places(s, rule, g.docs, g.docs.len())
+            some.truncate(sic.filter.by_metre_from(g.all).saturating_sub(g.gone))
+            first.append_copy(some)
+        }
         let edge: Option<u32> = .None
         if ids.len() == step {
             let last = top.best[step - 1]

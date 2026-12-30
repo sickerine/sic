@@ -258,7 +258,7 @@ fn Rules.wanted(r: Rules, s: sic.index.Snapshot, faceting: Faceting, patterns: [
     for p in patterns { r.check_facet(p)? }
     let own: Vec<str> = []
     for name in s.fields() {
-        if !r.filters(name) || name == "_vectors" { continue }
+        if !r.filters(name) || sic.index.matches_field(name, "_vectors") { continue }
         for p in patterns { if sic.index.matches_pattern(name, p) { own.push(name.clone()); break } }
     }
     let all: Vec<Wanted> = []
@@ -327,7 +327,7 @@ fn Rules.count_in<C: Documents + std.Shareable>(r: Rules, s: sic.index.Snapshot,
 }
 
 fn count_wanted<C: Documents + std.Shareable>(s: sic.index.Snapshot, faceting: Faceting, wanted: [Wanted], found: C, known: Known, kept: Numberings, uid: str, limits: Bounds) -> Vec<Facet> needs { std.tasks.Tasks } {
-    let (counts, total) = counted(s, wanted, faceting.most, found, known, limits.roomy)
+    let (counts, total) = counted(s, wanted, faceting.most, found, known, limits.roomy, limits.batch)
     [facet(s, kept, uid, wanted[i], columns_of(s, wanted[i].field), counts[i], total, faceting.most, found, limits) for i in 0..wanted.len()]
 }
 
@@ -340,7 +340,7 @@ fn columns_of(s: sic.index.Snapshot, field: u16) -> Vec<Open> {
 
 /// In how many documents that were found each value of each of the columns of some fields is, and how many were found. After the
 /// first `most` texts of a column others may be left out if only the first ones are wanted.
-fn counted<C: Documents + std.Shareable>(s: sic.index.Snapshot, wanted: [Wanted], most: u64, found: C, known: Known, roomy: u64 = ROOMY) -> (Vec<Vec<Counts>>, u64) needs { std.tasks.Tasks } {
+fn counted<C: Documents + std.Shareable>(s: sic.index.Snapshot, wanted: [Wanted], most: u64, found: C, known: Known, roomy: u64 = ROOMY, batch: u64 = std.u64.MAX) -> (Vec<Vec<Counts>>, u64) needs { std.tasks.Tasks } {
     if known is .Few(all) {
         let rows: Vec<Vec<u32>> = [rows_of(s.segment(j), all) for j in 0..s.segments()]
         return ([[count_rows(c.column, rows[c.segment]) for c in columns_of(s, w.field)] for w in wanted], all.len())
@@ -352,15 +352,20 @@ fn counted<C: Documents + std.Shareable>(s: sic.index.Snapshot, wanted: [Wanted]
     let parts: Vec<Part> = []
     let share = usual_share(s, found)
     for i in 0..wanted.len() {
+        let (before, size) = (parts.len(), 0u64)
         for j in 0..s.segments() {
             let segment = s.segment(j)
             let .Some(c) = open(segment, wanted[i].field) else { continue }
+            size += c.values.to_u64()
+            // Leave this field to the walk in key order, which only needs a stretch of each table at once.
+            if size > batch && wanted[i].order == .Count { parts.truncate(before); break }
             let first = if wanted[i].order == .Alpha { enough_places(c, most, share) } else { 0u32 }
             // Reading a value of the dictionary takes as long as counting some twenty documents.
             let saved = (share * 2.0 - 1.0) * c.docs.to_f64()
             parts.push(Part { wanted: i, segment: j, values: c.values, first, rest: first == 0 && saved > c.values.to_f64() * 20.0, tight: false })
         }
     }
+    if parts.is_empty() { return ([[] for _ in wanted], 0) }
     let all = 0u64
     for p in parts { all += p.values.to_u64() }
     if all > roomy { for i in 0..parts.len() { parts[i].tight = true } }
@@ -450,7 +455,7 @@ fn first_places(c: sic.index.Column, end: u32, all: [u32], most: u64) -> Option<
 
 fn removed_rows(s: sic.index.Segment) -> Vec<u32> {
     let out: Vec<u32> = []
-    push_documents(s.removed(), sic.index.Window.new(0), mut out)
+    s.removed().with { bits => push_documents(bits, sic.index.Window.new(0), mut out) }
     out
 }
 
@@ -656,7 +661,7 @@ fn gather(columns: [Open], counts: [Counts], numbers: bool, most: u64) -> Values
         return v
     }
     if most == 0 { return v }
-    each_value(columns, counts, numbers) { count, at, _ =>
+    each_value(columns, counts, numbers) { count, at, _, _ =>
         let from = v.at.len().to_u32()
         for x in at { v.at.push(x) }
         v.list.push(Found { count, rank: 0, from, to: v.at.len().to_u32() })
@@ -666,8 +671,71 @@ fn gather(columns: [Open], counts: [Counts], numbers: bool, most: u64) -> Values
 }
 
 /// Goes through the values with a count in order, or through all if there are no counts, until `visit` says that's enough. It gets how
-/// many documents have it, the columns and places, and the walk that's at it.
-fn each_value(columns: [Open], counts: [Counts], numbers: bool, visit: (u64, [(u32, u32)], sic.index.Walk) -> bool) {
+/// many documents have it, the columns and places, and the number or text key.
+fn each_value(columns: [Open], counts: [Counts], numbers: bool, visit: (u64, [(u32, u32)], f64, [u8]) -> bool) {
+    walk_values(columns, counts, numbers, { i, p, mut w => if counts.is_empty() { 1u32 } else { counts[i].at(columns[i].column, p, mut w) } }, visit)
+}
+
+impl sic.index.TournamentInput for Cursor {
+    fn tournament_key(x: Cursor) -> [u8] { x.walk.key.view_of() }
+}
+
+// One normalized text can have several spellings in the same column.
+@inline
+priv fn Cursor.collect(mut x: Cursor, c: sic.index.Column, i: u64, numbers: bool, mut at: Vec<(u32, u32)>,
+    amount: (u64, u32, mut sic.index.Walk) -> u32) -> u64 {
+    let first = x.walk.place
+    let end = if numbers { first + 1 } else { c.last(first) }
+    let sum = 0u64
+    for p in first..end {
+        let n = amount(i, p, mut x.walk)
+        if n == 0 { continue }
+        sum += n.to_u64()
+        at.push((i.to_u32(), p))
+    }
+    sum
+}
+
+@inline
+priv fn Cursor.advance(mut x: Cursor, c: sic.index.Column, i: u64, counts: [Counts], numbers: bool) {
+    let end = if numbers { x.walk.place + 1 } else { c.last(x.walk.place) }
+    x.seek(c, if counts.is_empty() { end } else { counts[i].next(c, end, x.end) })
+}
+
+// Replay only the columns that contributed. If a key usually occurs in many columns,
+// scanning the heads together takes less work. Resume there at a complete key boundary.
+priv fn ordered_texts(mut all: Vec<Cursor>, columns: [Open], counts: [Counts], amount: (u64, u32, mut sic.index.Walk) -> u32,
+    visit: (u64, [(u32, u32)], f64, [u8]) -> bool) -> bool {
+    let ready = [!x.done for x in all]
+    let order = sic.index.Tournament.new(all, ready)
+    let key = std.bytes.Bytes.new()
+    let at: Vec<(u32, u32)> = []
+    let (keys, advances) = (0u64, 0u64)
+    while order.first != all.len() {
+        key.clear()
+        key.push_bytes(all[order.first].walk.key)
+        at.clear()
+        let sum = 0u64
+        loop {
+            let i = order.first
+            let c = columns[i].column
+            sum += all[i].collect(c, i, false, mut at, amount)
+            all[i].advance(c, i, counts, false)
+            advances += 1
+            if !order.next(all, !all[i].done, key) { break }
+        }
+        if sum > 0 && !visit(sum, at, 0.0, key) { return true }
+        keys += 1
+        if keys == 16 {
+            if advances > 2 * all.len() { return false }
+            keys = 0
+            advances = 0
+        }
+    }
+    true
+}
+
+fn walk_values(columns: [Open], counts: [Counts], numbers: bool, amount: (u64, u32, mut sic.index.Walk) -> u32, visit: (u64, [(u32, u32)], f64, [u8]) -> bool) {
     let all: Vec<Cursor> = []
     for i in 0..columns.len() {
         let c = columns[i].column
@@ -678,6 +746,9 @@ fn each_value(columns: [Open], counts: [Counts], numbers: bool, visit: (u64, [(u
         x.seek(c, if counts.is_empty() { from } else { counts[i].next(c, from, end) })
         all.push(move x)
     }
+    // Start by scanning. Keep doing so when the first keys are common to many columns.
+    let sample = if !numbers && all.len() >= 16 { 16u64 } else { 0 }
+    let advances = 0u64
     let (same, at): (Vec<u64>, Vec<(u32, u32)>) = ([], [])
     loop {
         same.clear()
@@ -693,21 +764,13 @@ fn each_value(columns: [Open], counts: [Counts], numbers: bool, visit: (u64, [(u
         if same.is_empty() { return }
         let sum = 0u64
         at.clear()
-        for i in same {
-            let c = columns[i].column
-            let end = if numbers { all[i].walk.place + 1 } else { c.last(all[i].walk.place) }
-            let first = all[i].walk.place
-            for p in first..end {
-                let n = if counts.is_empty() { 1u32 } else { counts[i].at(c, p, mut all[i].walk) }
-                if n == 0 { continue }
-                sum += n.to_u64()
-                at.push((i.to_u32(), p))
-            }
-        }
-        if !visit(sum, at, all[same[0]].walk) { return }
-        for i in same {
-            let end = if numbers { all[i].walk.place + 1 } else { columns[i].column.last(all[i].walk.place) }
-            all[i].seek(columns[i].column, if counts.is_empty() { end } else { counts[i].next(columns[i].column, end, all[i].end) })
+        for i in same { sum += all[i].collect(columns[i].column, i, numbers, mut at, amount) }
+        if sum > 0 && !visit(sum, at, all[same[0]].walk.number, all[same[0]].walk.key) { return }
+        for i in same { all[i].advance(columns[i].column, i, counts, numbers) }
+        if sample > 0 {
+            advances += same.len()
+            sample -= 1
+            if sample == 0 && advances <= 2 * all.len() && ordered_texts(mut all, columns, counts, amount, visit) { return }
         }
     }
 }
@@ -723,7 +786,7 @@ fn gather_frequent(columns: [Open], counts: [Counts], numbers: bool, most: u64) 
 /// in there, by these counts. They stay 0 if it didn't go through the counts.
 fn gather_noting(columns: [Open], counts: [Counts], numbers: bool, most: u64, mut tops: Vec<Vec<u8>>) -> Values {
     if numbers { return gather(columns, counts, true, std.u64.MAX) }
-    let some = frequent_places(columns, counts, most, mut tops) ?? { return gather(columns, counts, false, std.u64.MAX) }
+    let some = frequent_places(columns, counts, most, std.u64.MAX, mut tops) ?? { return gather(columns, counts, false, std.u64.MAX) }
     gather_places(columns, counts, some)
 }
 
@@ -743,13 +806,14 @@ fn gather_places(columns: [Open], counts: [Counts], some: [(u64, u32, u32)]) -> 
     let texts: Vec<(std.bytes.Bytes, u64, Vec<(u32, u32)>)> = []
     // Those found from another column.
     let met: std.Set<u64> = std.Set.new()
+    let seekers = [Seeker.new(c.column, some.len()) for c in columns]
     for (i, from, to) in some {
         if met.contains((i << 32) | from.to_u64()) { continue }
         let key = columns[i].column.walk(from).key
         let (n, at) = (0u64, Vec.new<(u32, u32)>())
         for j in 0..columns.len() {
             let c = columns[j].column
-            let (from, to) = if j == i { (from, to) } else { c.text_places(key) }
+            let (from, to) = if j == i { (from, to) } else { seekers[j].places(c, key) }
             let w = sic.index.Walk.none()
             if from < to && j > i { met.insert((j << 32) | from.to_u64()) }
             for p in from..to { let k = counts[j].at(c, p, mut w); if k > 0 { n += k.to_u64(); at.push((j.to_u32(), p)) } }
@@ -766,9 +830,36 @@ fn gather_places(columns: [Open], counts: [Counts], some: [(u64, u32, u32)]) -> 
     v
 }
 
+/// Looks texts up in a column, much faster if they come in the order of their keys.
+struct Seeker { walk: sic.index.Walk, last: std.bytes.Bytes, began: bool, past: bool }
+
+/// For about so many texts.
+fn Seeker.new(c: sic.index.Column, many: u64) -> Seeker {
+    let x = Seeker { walk: sic.index.Walk.none(), last: std.bytes.Bytes.new(), began: false, past: false }
+    // Making the tables takes as long as looking up some without them.
+    if many > 8 { c.hurry(mut x.walk) }
+    x
+}
+
+/// All the spellings of a text key, as a half-open range of places.
+fn Seeker.places(mut x: Seeker, c: sic.index.Column, key: [u8]) -> (u32, u32) {
+    if c.numbers == c.values { return (0, 0) }
+    if !x.began || std.bytes.cmp(key, x.last) == .Less {
+        c.go(mut x.walk, c.numbers)
+        x.began = true
+        x.past = false
+    }
+    x.last.clear()
+    x.last.push_bytes(key)
+    if x.past { return (0, 0) }
+    if !c.forward(mut x.walk, key) { x.past = true; return (0, 0) }
+    let _ = c.whole(mut x.walk)
+    if x.walk.key.view_of().eq(key) { (x.walk.place, c.last(x.walk.place)) } else { (0, 0) }
+}
+
 /// The texts of each column, by their first place and the one after the last, without which none of the `most` most frequent is
 /// missed. Nothing if there's nothing to gain.
-fn frequent_places(columns: [Open], counts: [Counts], most: u64, mut tops: Vec<Vec<u8>>) -> Option<Vec<(u64, u32, u32)>> {
+fn frequent_places(columns: [Open], counts: [Counts], most: u64, budget: u64, mut tops: Vec<Vec<u8>>) -> Option<Vec<(u64, u32, u32)>> {
     // How many would be read otherwise.
     let texts = 0u64
     for i in 0..columns.len() {
@@ -794,7 +885,8 @@ fn frequent_places(columns: [Open], counts: [Counts], most: u64, mut tops: Vec<V
     let some: Vec<(u64, u32, u32)> = []
     for i in 0..columns.len() {
         let part = std.num.max(1, (if total == 0.0 { 0.0 } else { least.to_f64() * shares[i] / total }).to_u64())
-        each_text(columns[i].column, counts[i]) { from, to, count => if count >= part { some.push((i, from, to)) } }
+        each_text(columns[i].column, counts[i]) { from, to, count => if count >= part && some.len() <= budget { some.push((i, from, to)) } }
+        if some.len() > budget { return .None }
         // Looking one up in the other columns takes as long as reading some sixteen.
         if columns.len() > 1 && some.len() * columns.len() * 16 > texts { return .None }
     }
@@ -805,7 +897,7 @@ fn frequent_places(columns: [Open], counts: [Counts], most: u64, mut tops: Vec<V
 @inline
 fn note_top(c: sic.index.Column, mut tops: Vec<u8>, from: u32, to: u32, count: u64) {
     let top = sic.index.top_of(count)
-    for g in c.text_group(from)..c.text_group(to - 1) + 1 { if tops[g] < top { tops[g] = top } }
+    for g in c.nth_group(from)..c.nth_group(to - 1) + 1 { if tops[g] < top { tops[g] = top } }
 }
 
 /// Goes through the texts of a column that are in any document: the places of the spellings, and in how many.
@@ -882,6 +974,7 @@ fn least_of(counts: [u64], most: u64) -> u64 {
 /// The values of one field that were found.
 fn facet<C: Documents + std.Shareable>(s: sic.index.Snapshot, kept: Numberings, uid: str, w: Wanted, columns: [Open], counts: [Counts], total: u64, most: u64, found: C, limits: Bounds) -> Facet needs { std.tasks.Tasks } {
     let out = Facet { field: w.name.clone(), values: [], range: .None }
+    if w.name == "_geo" { return out }
     let few = w.order == .Alpha && total <= 3000
     // Up to a thousand documents are the whole sample. Meilisearch then lists the last texts, not the most frequent.
     let whole_sample = w.order == .Sampled && total <= 1000
@@ -890,26 +983,41 @@ fn facet<C: Documents + std.Shareable>(s: sic.index.Snapshot, kept: Numberings, 
         // Meilisearch stops when it has as many as asked for, which it may have gone past with the texts.
         let left = if few || w.order == .Sampled { most - std.num.min(most, out.values.len()) } else if out.values.len() < most { most } else { std.u64.MAX }
         let counted = w.order != .Alpha && !(whole_sample && !numbers)
-        let v = if counted { frequent_first(s, kept, uid, w, columns, counts, numbers, left, found, limits) } else { gather(columns, counts, numbers, if w.order == .Alpha && !(few && numbers) { left } else { std.u64.MAX }) }
-        if numbers { out.range = range(columns, counts) }
+        let large = counts.is_empty() && !columns.is_empty() && w.order == .Count
+        let v = if large { in_batches(s, kept, uid, w, columns, numbers, left, found, limits, mut out.range) }
+            else if counted { frequent_first(s, kept, uid, w, columns, counts, numbers, left, found, limits) } else { gather(columns, counts, numbers, if w.order == .Alpha && !(few && numbers) { left } else { std.u64.MAX }) }
+        if numbers && !large { out.range = range(columns, counts) }
         let named = names(s, columns, numbers, v, found)
         // Here they go by how they're written.
         if few && numbers { named.sort_unstable_by { a, b => a.0.cmp(b.0) }; named.truncate(left) }
         if whole_sample && !numbers { named.sort_unstable_by { a, b => b.0.cmp(a.0) }; named.truncate(left) }
+        // Each text key gives one spelling, which in turn has only that key.
+        // Distinct numbers print distinctly, including 0 and -0. Only the
+        // other pass can have used the same name, even with texts first.
+        let first = out.values.len()
+        let places: std.Map<str, u64> = std.Map.new()
+        let many = first > 16 && named.len() > 16
+        if many {
+            for i in 0..first {
+                if numeric_start(out.values[i].0) { places.insert(out.values[i].0.clone(), i) }
+            }
+        }
         for x in named {
             if left == 0 { break }
-            if !(k == 1 && out.replaces(x)) { out.values.push(x.clone()) }
+            let at: Option<u64> = .None
+            if first != 0 && numeric_start(x.0) {
+                if many { at = places.get_cloned(x.0) }
+                else { for i in 0..first { if out.values[i].0 == x.0 { at = .Some(i); break } } }
+            }
+            if at is .Some(i) { out.values[i].1 = x.1 } else { out.values.push(x.clone()) }
             if !few && w.order != .Sampled && out.values.len() == most { break }
         }
     }
     out
 }
 
-/// Whether there's a value with this name already, which is a number and gets the count.
-fn Facet.replaces(mut f: Facet, x: (str, u64)) -> bool {
-    if x.0.is_empty() || !(x.0.byte(0) == '-' || (x.0.byte(0) >= '0' && x.0.byte(0) <= '9')) { return false }
-    for i in 0..f.values.len() { if f.values[i].0 == x.0 { f.values[i].1 = x.1; return true } }
-    false
+priv fn numeric_start(name: str) -> bool {
+    !name.is_empty() && (name.byte(0) == '-' || (name.byte(0) >= '0' && name.byte(0) <= '9'))
 }
 
 fn range(columns: [Open], counts: [Counts]) -> Option<(f64, f64)> {

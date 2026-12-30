@@ -27,6 +27,8 @@ priv fn a_value(mut r: std.rand.Rng) -> str {
         13 => "123456789012345678",
         14 => "0.${1 + r.below(9)}",
         x if x < 19 => "${r.below(40)}.0",
+        19 => "[${r.below(9)},\"many\"]",
+        20 => ["\"many\"", "[true]", "[true,${r.below(9)}]"][r.below(3)].clone(),
         _ => "${r.below(40)}",
     }
 }
@@ -44,6 +46,10 @@ priv fn is_in_order(c: Column) -> bool {
 priv fn agrees(store: Store, model: std.OrderedMap<u64, Shown>) -> bool needs { std.sys.Fs } fails { Error } {
     let s = store.snapshot()?
     defer Snapshot.close(move s)
+    s.agrees(model)?
+}
+
+priv fn Snapshot.agrees(s: Snapshot, model: std.OrderedMap<u64, Shown>) -> bool fails { Error } {
     if s.len() != model.len() { return false }
     let red = 0u64
     let docs: Vec<(u32, Shown)> = []
@@ -53,7 +59,7 @@ priv fn agrees(store: Store, model: std.OrderedMap<u64, Shown>) -> bool needs { 
         if d.text == "red" { red += 1 }
         docs.push((n, d.clone()))
     }
-    if s.df("red") != red { return false }
+    if s.df("red") != red || !alive_once(s) { return false }
     let doc = std.json.Doc.new()
     for f in 0..2u64 {
         let .Some(field) = s.field(FIELDS[f]) else { continue }
@@ -76,10 +82,13 @@ priv fn agrees(store: Store, model: std.OrderedMap<u64, Shown>) -> bool needs { 
                 parse_object(mut doc, "{\"x\":${d.numbers[f]}}")?
                 let x = doc.root().get("x") ?? return false
                 if x.as_bool() is .Some(b) { wanted.push("$b") } else if x.as_f64() is .Some(y) { wanted.push("$y") } else if x.as_str() is .Some(t) { wanted.push(t.clone()) } else if x.is_array() {
-                    // Of one digit each, so their texts are in order too.
-                    let it = x.elems()
-                    while it.next(x) is .Some(e) { if e.as_f64() is .Some(y) { wanted.push("$y") } }
+                    // Numbers come first. They have one digit each, so their texts are in order too, and there's one text at most.
+                    let (it, text) = (x.elems(), "")
+                    while it.next(x) is .Some(e) {
+                        if e.as_bool() is .Some(b) { text = "$b" } else if e.as_f64() is .Some(y) { wanted.push("$y") } else if e.as_str() is .Some(t) { text = t.clone() }
+                    }
                     wanted.sort()
+                    if !text.is_empty() { wanted.push(text) }
                     wanted.dedup()
                 }
             }
@@ -120,8 +129,11 @@ test "numbers that change without their documents survive joins, every power cut
         let whole: std.OrderedMap<u64, Shown> = std.OrderedMap.new()
         let log: Vec<std.bytes.Bytes> = []
         let synced = 0u64
+        // Some systems have no file system in memory.
+        let in_memory = rng.below(3) > 0
         for _ in 0..16 {
             provide { std.sys.SimFs } {
+                if in_memory { std.sys.Fs.make_dir_all("/dev/shm")? }
                 let store = Store.open_logged("/data/db", log)?
                 defer Store.close(move store)
                 assert agrees(store, model)?
@@ -241,6 +253,23 @@ test "numbers that change without their documents survive joins, every power cut
             let store = Store.open_logged("/data/db", log)?
             defer Store.close(move store)
             assert agrees(store, model)?
+            // Whatever happened so far, one number changes here in a segment that's small enough for new columns.
+            for price in ["3", "4"] {
+                let d = Shown { text: "red", tag: "", numbers: [price.clone(), ""] }
+                let b = Batch.new()
+                if price == "3" {
+                    b.settings = .Some(Settings { searchable: ["text"], filterable: ["price", "stock"], sortable: ["price"] })
+                    b.put(d.json(501))
+                } else { b.update("{\"id\":501,\"price\":$price}") }
+                model.insert(501, d)
+                let _ = store.write(b, ROOM)?
+                assert agrees(store, model)?
+                log.append_move(store.records())
+                store.accept()
+            }
+            renewed += Shared.with_mutex(store.pool) { mut p => p.info.assets.filter({ a => a.is_columns() }).len() }
+            reopen(mut store, log)?
+            assert agrees(store, model)?
         }
     }
     assert renewed > 0
@@ -255,6 +284,8 @@ test "new numbers are not copied out of damaged columns" (seed: u64) {
         let settings = Settings { searchable: ["text"], filterable: ["price"] }
         let prices: Vec<u64> = []
         let path = ""
+        // What the log has after the manifest that names the new columns.
+        let later: Vec<std.bytes.Bytes> = []
         {
             let store = Store.open_logged("db", log)?
             defer Store.close(move store)
@@ -264,7 +295,7 @@ test "new numbers are not copied out of damaged columns" (seed: u64) {
                 if part < 2 { for _ in 0..20_000 {
                     prices.push(r.below(5000))
                     b.put("{\"id\":${prices.len() - 1},\"text\":\"red\",\"price\":${prices[prices.len() - 1]}}")
-                } } else { for id in 0..40 {
+                } } else { for id in 0..200 {
                     prices[id] = r.below(9000)
                     b.update("{\"id\":$id,\"price\":${prices[id]}}")
                 } }
@@ -273,10 +304,17 @@ test "new numbers are not copied out of damaged columns" (seed: u64) {
                 store.accept()
             }
             store.settle()?
-            let s = store.snapshot()?
-            defer Snapshot.close(move s)
-            assert s.segments() == 2 && s.state.info.assets.filter({ a => a.is_columns() }).len() == 1
-            for a in s.state.info.assets { if a.is_columns() { path = asset_path("db", a.id) } }
+            {
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                assert s.segments() == 2 && s.state.info.assets.filter({ a => a.is_columns() }).len() == 1
+                for a in s.state.info.assets { if a.is_columns() { path = asset_path("db", a.id) } }
+            }
+            let b = Batch.new()
+            for id in 0..200 { b.update("{\"id\":$id,\"price\":9500}") }
+            let _ = store.write(b, room)?
+            later.append_move(store.records())
+            store.accept()
         }
         let whole = std.sys.Fs.read(path)?
         assert whole.len() > 2 * 16384
@@ -287,6 +325,15 @@ test "new numbers are not copied out of damaged columns" (seed: u64) {
             let at = if turn == 0 { r.below(24) } else if turn < 9 { r.below(whole.len() / 2) } else { r.below(whole.len()) }
             bad[at] ^= 1u8 << r.below(8).to_u8()
             std.sys.Fs.write(path, bad)?
+            // The log's numbers go into a copy of them, wherever they are damaged.
+            let opened = match try Store.open_logged("db", later) {
+                .Err(_) => false,
+                .Ok(store) => {
+                    Store.close(move store)
+                    true
+                },
+            }
+            assert !opened
             let .Ok(store) = try Store.open_logged("db", []) else { continue }
             defer Store.close(move store)
             tried += 1
@@ -331,15 +378,17 @@ test "a document replaced or deleted after its number changed in the same batch 
         let store = Store.open_logged("db", [])?
         defer Store.close(move store)
         let b = Batch.new()
-        b.settings = .Some(Settings { searchable: ["text"], filterable: ["price"] })
-        // So many that one change isn't worth new columns, and its document is written anew.
-        let docs = WORTH + 100
-        for id in 0..docs { b.put("{\"id\":$id,\"text\":\"red\",\"price\":1}") }
+        // So many that one change of nine fields isn't worth new columns, and its document is written anew.
+        let docs = 4600u64
+        let names: Vec<str> = ["price"]
+        for i in 0..8 { names.push("stock$i") }
+        b.settings = .Some(Settings { searchable: ["text"], filterable: move names })
+        for id in 0..docs { b.put("{\"id\":$id,\"text\":\"red\",\"price\":1,${stocks(1)}}") }
         let _ = store.write(b, 256 << 20)?
         store.accept()
         for what in 0..4u64 {
             let c = Batch.new()
-            c.update("{\"id\":$what,\"price\":2}")
+            c.update("{\"id\":$what,\"price\":2,${stocks(2)}}")
             if what == 1 { c.put("{\"id\":1,\"text\":\"green\",\"price\":3}") }
             if what == 2 { c.delete("2") }
             if what == 3 { c.remove(numbers_of(store) { id => id == 3 }?) }
@@ -350,7 +399,7 @@ test "a document replaced or deleted after its number changed in the same batch 
         defer Snapshot.close(move s)
         assert s.state.info.assets.filter({ a => a.is_columns() }).is_empty()
         assert s.len() == docs - 2 && s.df("red") == docs - 3 && s.df("green") == 1 && s.number("2") is .None && s.number("3") is .None
-        for (id, wanted) in [("0", "{\"id\":0,\"text\":\"red\",\"price\":2}"), ("1", "{\"id\":1,\"text\":\"green\",\"price\":3}")] {
+        for (id, wanted) in [("0", "{\"id\":0,\"text\":\"red\",\"price\":2,${stocks(2)}}"), ("1", "{\"id\":1,\"text\":\"green\",\"price\":3}")] {
             let .Some(n) = s.number(id) else { fail damaged("number") }
             assert s.document(n)? == .Some(wanted.clone())
         }
@@ -480,6 +529,69 @@ test "documents are written anew if new columns would take more memory than ther
     }
 }
 
+test "large documents written again for small changes still fit a run" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open_logged("/data/db", [])?
+        defer Store.close(move store)
+        let note = "x".repeat(32 << 10)
+        let fields = ["stock$i" for i in 0..64u64]
+        let stocks = std.text.join(["\"$name\":0" for name in fields], ",")
+        let b = Batch.new()
+        b.settings = .Some(Settings { searchable: ["text"], filterable: move fields })
+        for id in 0..4096u64 { b.put("{\"id\":$id,\"note\":\"$note\",$stocks}") }
+        let _ = store.write(b, 512 << 20)?
+        store.accept()
+        while store.merge(512 << 20)? { }
+        store.settle()?
+        // Each line changes just one number. Across the segment there are too many fields to keep as columns.
+        let lines = ["{\"id\":$id,\"stock${id % 64}\":1}\n" for id in 0..4096u64]
+        std.sys.write_text("/data/lines", std.text.join(lines, ""))?
+        let c = Batch.new()
+        c.load("/data/lines", true)
+        let memory = 64u64 << 20
+        assert store.write(c, memory)?.outcomes == [Outcome { documents: 4096, error: .None }]
+        store.accept()
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.len() == 4096
+        // A run ends as soon as the last row fills it. The notes alone are a lower bound.
+        for p in s.pieces() { assert (p.docs.to_u64() - 1) * note.len() < run_budget(memory) }
+        for id in 0..4096u64 {
+            let n = s.number("$id") ?? fail damaged("number")
+            let values = std.text.join(["\"stock$i\":${if i == id % 64 { 1u64 } else { 0u64 }}" for i in 0..64u64], ",")
+            assert s.document(n)? == .Some("{\"id\":$id,\"note\":\"$note\",$values}")
+        }
+    }
+}
+
+test "a small file of prices stops a run after a document larger than the run" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open_logged("/data/db", [])?
+        defer Store.close(move store)
+        let memory = 256u64 << 10
+        let note = "x".repeat(run_budget(memory) + 1)
+        let b = Batch.new()
+        b.settings = .Some(Settings { searchable: ["text"], filterable: ["price"] })
+        b.put("{\"id\":1,\"note\":\"$note\",\"price\":1}")
+        b.put("{\"id\":2,\"price\":2}")
+        let _ = store.write(b, 32 << 20)?
+        store.accept()
+        // These prices need their records to keep the last zero.
+        std.sys.write_text("/data/lines", "{\"id\":1,\"price\":9.90}\n{\"id\":2,\"price\":8.80}\n")?
+        let c = Batch.new()
+        c.load("/data/lines", true)
+        assert store.write(c, memory)?.outcomes == [Outcome { documents: 2, error: .None }]
+        store.accept()
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        let id = s.number("1") ?? fail damaged("number")
+        assert s.document(id)? == .Some("{\"id\":1,\"note\":\"$note\",\"price\":9.90}")
+        assert s.document(s.number("2") ?? fail damaged("number"))? == .Some("{\"id\":2,\"price\":8.80}")
+        let place = s.place(id) ?? fail damaged("place")
+        assert s.segment(place.piece).docs == 1
+    }
+}
+
 test "a large file that only changes numbers leaves the documents where they are" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let store = Store.open_logged("/data/db", [])?
@@ -512,59 +624,97 @@ test "a large file that only changes numbers leaves the documents where they are
     }
 }
 
-test "new columns have to be worth it for all fields that change" {
+test "a field gets a new column if that costs less than writing the documents anew that change it" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    // Price and stock are the first two bits. A column costs as much as four documents.
+    let two: Vec<u64> = [4000, 4000]
+    // The largest segment of a shop with 1,859,578 products of 323 bytes, 3,246 different prices, 651 stocks, and whether there is any.
+    let shop: Vec<u64> = [86_893_964, 73_918_964, 70_673_964]
+    // One with 2,200,000 products of 27 bytes and 99,900 prices.
+    let small: Vec<u64> = [583_100_000]
+    let cases: Vec<(Vec<u64>, u64, Vec<(u64, u64)>, u64)> = [(two.clone(), 1000, [(1, 4)], 1), (two.clone(), 1000, [(1, 3)], 0), (two.clone(), 1000, [(3, 8)], 3), (two.clone(), 1000, [(3, 7)], 0),
+        // A few that change the stock don't send all others the old way, unless there are too few of those as well.
+        (two.clone(), 1000, [(1, 100), (2, 3)], 1), (two.clone(), 1000, [(1, 100), (3, 3)], 1), (two.clone(), 1000, [(1, 100), (2, 4)], 3), (two.clone(), 1000, [(1, 3), (2, 3)], 0), (two.clone(), 1000, [(1, 3), (3, 5)], 3), (move two, 1000, [], 0),
+        // 30 prices, 70 and 100, then 50 changes a round, 100, 300 and 1,000, two thirds of them prices and the others the stock and whether there is any.
+        (shop.clone(), rewriting_work(323), [(1, 30)], 0), (shop.clone(), rewriting_work(323), [(1, 70)], 0), (shop.clone(), rewriting_work(323), [(1, 100)], 1),
+        (shop.clone(), rewriting_work(323), [(1, 33), (6, 14)], 0), (shop.clone(), rewriting_work(323), [(1, 65), (6, 28)], 0), (shop.clone(), rewriting_work(323), [(1, 195), (6, 84)], 1), (move shop, rewriting_work(323), [(1, 650), (6, 280)], 7),
+        (small.clone(), rewriting_work(27), [(1, 1667)], 0), (move small, rewriting_work(27), [(1, 3000)], 1),
+        // 1M products with 100 different prices, of 23 bytes and 71.
+        ([38_500_000], rewriting_work(23), [(1, 100)], 0), ([38_500_000], rewriting_work(23), [(1, 300)], 1), ([38_500_000], rewriting_work(71), [(1, 30)], 0), ([38_500_000], rewriting_work(71), [(1, 100)], 1)]
+    for (columns, document, changes, wanted) in cases {
+        let found = worth_it(columns, document, changes)
+        if found != wanted { std.test.fail_msg("$found and not $wanted for $columns, $document and $changes") }
+    }
+    // Never dearer than all new columns or none.
+    for _ in 0..200 {
+        let (columns, document): (Vec<u64>, u64) = ([r.below(300_000_000) for _ in 0..5], 1 + r.below(2_000_000))
+        let changes: Vec<(u64, u64)> = [(1 + r.below(31), 1 + r.below(300)) for _ in 0..1 + r.below(6)]
+        let found = work_of(worth_it(columns, document, changes), columns, document, changes)
+        assert found <= work_of(31, columns, document, changes) && found <= work_of(0, columns, document, changes)
+    }
+}
+
+test "whether a segment gets a new column goes by its different values and by how long its documents are" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
-        for both in [false, true] {
-            let store = Store.open_logged("/data/db", [])?
+        let r = std.rand.seeded(seed)
+        // How many letters without any order a document has, how many change, whether that's the field where all values differ, and what's expected.
+        for (letters, changed, differ, column) in [(0u64, 10u64, false, true), (0, 10, true, false), (0, 120, true, false), (0, 1, false, false), (400, 1, false, true)] {
+            let store = Store.open_logged("db$letters$changed$differ", [])?
             defer Store.close(move store)
             let b = Batch.new()
-            b.settings = .Some(Settings { searchable: ["text"], filterable: ["price", "stock"] })
-            for id in 0..WORTH + 100 { b.put("{\"id\":$id,\"text\":\"red\",\"price\":1,\"stock\":1}") }
+            b.settings = .Some(Settings { searchable: ["text"], filterable: ["few", "many"] })
+            for id in 0..20_000u64 {
+                let text = std.bytes.Bytes.new()
+                for _ in 0..letters { text.push_byte(97 + r.below(26).to_u8()) }
+                b.put("{\"id\":$id,\"note\":\"${text.view_of().to_str() ?? ""}\",\"few\":${id % 10},\"many\":$id}")
+            }
             let _ = store.write(b, 256 << 20)?
             store.accept()
-            // Two documents pay for a bit less than two columns.
             let c = Batch.new()
-            c.update("{\"id\":5,\"price\":2}")
-            c.update("{\"id\":6,\"${if both { "stock" } else { "price" }}\":2}")
+            for id in 0..changed { c.update("{\"id\":$id,\"${if differ { "many" } else { "few" }}\":77}") }
             let _ = store.write(c, 256 << 20)?
             store.accept()
             let s = store.snapshot()?
             defer Snapshot.close(move s)
-            assert s.state.info.assets.any({ a => a.is_columns() }) == !both && s.df("red") == WORTH + 100
-            let .Some(n) = s.number("6") else { fail damaged("number") }
-            assert s.document(n)? == .Some("{\"id\":6,\"text\":\"red\",\"price\":${if both { 1u64 } else { 2 }},\"stock\":${if both { 2u64 } else { 1 }}}")
-            std.sys.Fs.remove_tree("/data/db")?
+            let found = s.state.info.assets.any({ a => a.is_columns() })
+            if found != column { std.test.fail_msg("$found for $changed documents with $letters letters more, all values differ: $differ") }
         }
     }
 }
 
-test "a segment so large that new columns take long gets its changed documents anew" {
+priv fn stocks(n: u64) -> str {
+    let out = ""
+    for i in 0..8 { out = "$out${if i == 0 { "" } else { "," }}\"stock$i\":$n" }
+    out
+}
+
+test "documents that change fields which few change are written anew, and the others stay" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let store = Store.open_logged("/data/db", [])?
         defer Store.close(move store)
-        for docs in [SOON - 100, SOON] {
-            // The second segment is one document too large.
-            let b = Batch.new()
-            b.settings = .Some(Settings { searchable: ["text"], filterable: ["price"] })
-            let first = if docs == SOON { SOON } else { 0u64 }
-            let lines = std.bytes.Bytes.new()
-            for id in 0..if docs == SOON { SOON + 1 } else { docs } { lines.push_str("{\"id\":${first + id},\"price\":1}\n") }
-            std.sys.write_text("/data/lines", lines.view_of().to_str() ?? "")?
-            b.load("/data/lines", false)
-            let _ = store.write(b, 1 << 30)?
-            store.accept()
-        }
+        // One document that changes eight more fields isn't worth eight columns.
+        let docs = 9000u64
+        let names: Vec<str> = ["price"]
+        for i in 0..8 { names.push("stock$i") }
+        let b = Batch.new()
+        b.settings = .Some(Settings { searchable: ["text"], filterable: move names })
+        for id in 0..docs { b.put("{\"id\":$id,\"text\":\"red\",\"price\":1,${stocks(1)}}") }
+        let _ = store.write(b, 256 << 20)?
+        store.accept()
         let c = Batch.new()
-        for i in 0..100 { c.update("{\"id\":${i * 9973},\"price\":2}") }
-        let _ = store.write(c, 1 << 30)?
+        for id in 0..20 { c.update("{\"id\":$id,\"price\":2}") }
+        c.update("{\"id\":20,${stocks(2)}}")
+        c.update("{\"id\":21,\"price\":2,${stocks(2)}}")
+        let _ = store.write(c, 256 << 20)?
         store.accept()
         let s = store.snapshot()?
         defer Snapshot.close(move s)
-        assert [p.docs.to_u64() for p in s.state.info.pieces] == [SOON - 100, SOON + 1, 49]
-        assert s.state.info.assets.filter({ a => a.is_columns() }).len() == 1
-        for i in 0..100u64 {
-            let .Some(n) = s.number("${i * 9973}") else { fail damaged("number") }
-            assert s.document(n)? == .Some("{\"id\":${i * 9973},\"price\":2}")
+        assert s.state.info.assets.any({ a => a.is_columns() }) && s.df("red") == docs
+        for id in 0..23u64 {
+            let .Some(n) = s.number("$id") else { fail damaged("number") }
+            let (price, others) = (if id < 20 || id == 21 { 2u64 } else { 1 }, if id == 20 || id == 21 { 2u64 } else { 1 })
+            assert s.document(n)? == .Some("{\"id\":$id,\"text\":\"red\",\"price\":$price,${stocks(others)}}")
+            assert ((s.state.place(n) ?? fail damaged("place")).piece == 0) == (others == 1)
         }
     }
 }
@@ -617,5 +767,1361 @@ test "replay changed columns after renumbering and discarding an unpublished rep
                 if i == 1 { store.settle()?; log.clear() }
             }
         }
+    }
+}
+
+priv fn column_numbers(s: Snapshot, n: u32, name: str) -> Vec<f64> fails { Error } {
+    let p = s.place(n) ?? fail damaged("row")
+    let field = s.field(name) ?? fail damaged("name")
+    let c = Column.open(s.segment(p.piece).column_bytes(field) ?? fail damaged("column"))
+    let (from, to) = c.of(p.local)
+    [c.walk(c.entry(i)).number for i in from..to]
+}
+
+// A store without a log writes every changed document anew.
+priv fn same_as_rewrite(before: Batch, changes: Batch, count: u64, names: [str]) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let store = Store.open_logged("db", [])?
+    defer Store.close(move store)
+    let full = Store.open("full")?
+    defer Store.close(move full)
+    let _ = store.write(before, 256 << 20)?
+    store.accept()
+    let _ = full.write(before, 256 << 20)?
+    if store.write(changes, 256 << 20)?.outcomes.any({ o => o.error.is_some() }) { return false }
+    store.accept()
+    if full.write(changes, 256 << 20)?.outcomes.any({ o => o.error.is_some() }) { return false }
+    let a = store.snapshot()?
+    defer Snapshot.close(move a)
+    let b = full.snapshot()?
+    defer Snapshot.close(move b)
+    if a.len() != count || b.len() != count { return false }
+    for id in 0..count {
+        let x = a.number("$id") ?? return false
+        let y = b.number("$id") ?? return false
+        if a.document(x)? != b.document(y)? { return false }
+        for name in names { if column_numbers(a, x, name)? != column_numbers(b, y, name)? { return false } }
+    }
+    true
+}
+
+test "a number added beside an empty name leaves its namesake inside" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let b = Batch.new()
+        b.settings = .Some(Settings { searchable: ["id"], patterns: ["*"] })
+        b.put("{\"id\":0,\"\":{\"x\":1}}")
+        let c = Batch.new()
+        c.update("{\"id\":0,\"x\":2}")
+        assert same_as_rewrite(b, c, 1, ["x"])?
+    }
+}
+
+test "numbers beside an empty name or a dotted name agree with rewriting the documents" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for empty in [false, true] { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let b = Batch.new()
+        b.settings = .Some(Settings { searchable: ["id"], patterns: ["*"] })
+        let c = Batch.new()
+        let count = 5 + r.below(20)
+        for id in 0..count {
+            let v = r.below(4)
+            let outer = match id % 3 { 0 => "", 1 => ",\"x\":$v", _ => ",\"x\":4" }
+            let inside = if r.below(2) == 0 { "{\"x\":$v}" } else { "[{\"x\":$v},{\"x\":$v}]" }
+            let x = if empty { "\"\":$inside$outer" } else { "\"x\":$v" }
+            let a = if id % 2 == 0 { "{\"b\":$v}" } else { "[{\"b\":$v},{\"b\":${r.below(4)}}]" }
+            b.put("{\"id\":$id,$x,\"a.b\":$v,\"a\":$a}")
+            if id % 5 < 3 { c.update("{\"id\":$id,\"x\":${5 + r.below(5)}}") }
+            else { c.update("{\"id\":$id,\"a.b\":${5 + r.below(5)}}") }
+        }
+        assert same_as_rewrite(b, c, count, ["x", "a.b"])?
+    } }
+}
+
+test "new numbers come out of the log as they went in, bit for bit, and most take few bytes" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let odd: Vec<f64> = [0.0, -0.0, 0.1 + 0.2, 1e300, -1e300, 5e-324, 1e12, 1e12 - 1.0, -1e12, 9007199254740993.0, std.f64.from_bits(0x7ff8_0000_0000_0001), std.f64.from_bits(rng.next()), 0.005, 1.0 / 3.0]
+    for kind in 0..4u64 {
+        let x = NewNumbers { piece: 7, field: rng.below(65536).to_u16(), rows: [], numbers: [] }
+        let row: u64 = rng.below(1000)
+        for i in 0..rng.below(300) {
+            let cents: f64 = rng.below(100_000).to_f64()
+            let n: f64 = match kind { 0 => cents / 100.0, 1 => -cents, 2 => cents / 10.0, _ => odd[rng.below(odd.len())] }
+            x.rows.push(row.to_u32())
+            x.numbers.push(NewNumber { x: n, dotted: rng.below(2) == 0 })
+            row += 1 + rng.below(if i % 50 == 0 { 10_000_000 } else { 2000 })
+        }
+        let out = std.bytes.Bytes.new()
+        x.push(mut out)
+        assert x.size() == out.len() && (kind == 3 || out.len() <= 2 + 8 * x.rows.len())
+        let back = NewNumbers.read(7, out)?
+        assert back.piece == 7 && back.field == x.field && back.rows == x.rows && back.numbers.len() == x.numbers.len()
+        for i in 0..x.numbers.len() { assert back.numbers[i].x.to_bits() == x.numbers[i].x.to_bits() && back.numbers[i].dotted == x.numbers[i].dotted }
+        // One that's cut short has fewer, or is refused.
+        if x.rows.len() > 0 {
+            let cut = try NewNumbers.read(7, out.view_of()[..rng.below(out.len())])
+            assert cut is .Err(_) || cut is .Ok(y) && y.rows.len() < x.rows.len()
+        }
+    }
+}
+
+test "a new number replaces whatever a document had, and its texts aren't read if the column can tell that it's another" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open_logged("db", [])?
+        defer Store.close(move store)
+        // What a document has, what it gets, and whether its column can tell.
+        let cases: Vec<(str, str, bool)> = [
+            ("5", "6", true), ("5.0", "6.0", true), ("9.90", "8", true), ("1e1", "8", true), ("[5]", "6", true), ("[5,5]", "6", true), ("[null,5]", "6", true),
+            ("\"5\"", "5", true), ("true", "false", true), ("true", "3", true), ("3", "true", true), ("\"many\"", "3", true), ("-0", "0", true), ("0", "-0", true),
+            // The same number may be written in another way, and a text may be one that says what a value does.
+            ("5", "5", false), ("9.90", "9.9", false), ("1e1", "10", false), ("5", "5.0", false), ("true", "true", false), ("\"true\"", "true", false),
+            // There's no value, or not just one.
+            ("null", "6", false), ("\"\"", "6", false), ("[]", "6", false), ("", "6", false), ("[5,7]", "6", false), ("{\"net\":5}", "6", false),
+        ]
+        // Its column doesn't have what's inside, which has to go too.
+        cases.push(("[5,{\"net\":1}]", "6", false))
+        cases.push(("5", "6", false))
+        let field: Vec<str> = [if i >= cases.len() - 2 { "cost" } else if cases[i].0.contains("net") { "weight" } else { "price" } for i in 0..cases.len()]
+        let b = Batch.new()
+        b.settings = .Some(Settings { searchable: ["text"], filterable: ["price", "cost", "cost.net", "weight"] })
+        for i in 0..cases.len() {
+            let own = if cases[i].0.is_empty() { "" } else { ",\"${field[i]}\":${cases[i].0}" }
+            b.put("{\"id\":$i,\"text\":\"red\"$own}")
+        }
+        // A name that comes twice counts once, the last time.
+        let twice = cases.len()
+        b.put("{\"id\":$twice,\"text\":\"red\",\"price\":1,\"price\":2}")
+        // A key can be a text as well.
+        b.put("{\"id\":${twice + 1},\"text\":\"red\",\"price\":1}")
+        let _ = store.write(b, 256 << 20)?
+        store.accept()
+        {
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.document(s.number("$twice") ?? 0)? == .Some("{\"id\":$twice,\"text\":\"red\",\"price\":2}")
+            for i in 0..cases.len() {
+                let doc = std.json.Doc.new()
+                parse_object(mut doc, "{\"id\":$i,\"${field[i]}\":${cases[i].1}}")?
+                let r = Renewing { room: 1 << 30 }
+                let _ = r.read(Fields.new(s.state.info.names), s.state, s.state.place(s.number("$i") ?? 0) ?? fail damaged("place"), doc.root())?
+                if r.partly.names.is_empty() != cases[i].2 { std.test.fail_msg("${cases[i].0} to ${cases[i].1}: it read ${r.partly.names.len()} fields") }
+            }
+        }
+        let c = Batch.new()
+        for i in 0..cases.len() { c.update("{\"id\":$i,\"${field[i]}\":${cases[i].1}}") }
+        c.update("{\"id\":$twice,\"price\":3,\"price\":4}")
+        c.update("{\"id\":\"${twice + 1}\",\"price\":4}")
+        let _ = store.write(c, 256 << 20)?
+        store.accept()
+        for joined in [false, true] {
+            if joined {
+                store.settle()?
+                let _ = store.merge(256 << 20)?
+            }
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.len() == twice + 2
+            for i in 0..cases.len() { assert s.document(s.number("$i") ?? 0)? == .Some("{\"id\":$i,\"text\":\"red\",\"${field[i]}\":${cases[i].1}}") }
+            assert s.document(s.number("$twice") ?? 0)? == .Some("{\"id\":$twice,\"text\":\"red\",\"price\":4}")
+            assert s.document(s.number("${twice + 1}") ?? 0)? == .Some("{\"id\":\"${twice + 1}\",\"text\":\"red\",\"price\":4}")
+            // Nobody has what was inside anymore.
+            for i in 0..s.segments() { if s.field("cost.net") is .Some(f) && s.segment(i).column_bytes(f) is .Some(bytes) { assert !joined || Column.open(bytes).values == 0 } }
+        }
+    }
+}
+
+priv const DAMAGED: u64 = 9000
+
+test "a new number isn't compared with one from a damaged column" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let (path, from, to) = ("", 0u64, 0u64)
+        {
+            let store = Store.open_logged("db", [])?
+            defer Store.close(move store)
+            let b = Batch.new()
+            b.settings = .Some(Settings { searchable: ["text"], filterable: ["price"] })
+            // Many different ones, so that they fill some blocks by themselves. That takes many changes to be worth a new column.
+            for id in 0..DAMAGED { b.put("{\"id\":$id,\"text\":\"red\",\"price\":$id.${r.below(1 << 40)}7}") }
+            let _ = store.write(b, 256 << 20)?
+            store.accept()
+            store.settle()?
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.segments() == 1
+            let x = s.segment(0)
+            path = segment_path("db", s.state.info.pieces[0].id)
+            let .Some((a, b)) = x.column_span(s.field("price") ?? 0) else { fail damaged("column") }
+            from = x.columns_start() + a
+            to = x.columns_start() + b
+        }
+        let whole = std.sys.Fs.read(path)?
+        for turn in 0..40 {
+            let bad = whole.clone()
+            // Half of them where the last values are. They are read past the end if they say so.
+            let at = if turn % 2 == 0 { from + r.below(to - from) } else { to - 1 - r.below(100) }
+            bad[at] ^= 1u8 << r.below(8).to_u8()
+            std.sys.Fs.write(path, bad)?
+            let .Ok(store) = try Store.open_logged("db", []) else { continue }
+            defer Store.close(move store)
+            {
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                let r = Renewing { room: 1 << 30 }
+                assert !r.tells(s.state, 0, s.field("price") ?? 0)
+            }
+            let b = Batch.new()
+            for id in 0..200 { b.update("{\"id\":${if id < 32 { DAMAGED - 1 - id } else { r.below(DAMAGED) }},\"price\":800}") }
+            assert (try store.write(b, 256 << 20)) is .Err(_)
+        }
+    }
+}
+
+test "one other number is enough to leave a document's texts unread, whatever comes with it" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open_logged("db", [])?
+        defer Store.close(move store)
+        // What's sent for a price of 2, a stock of 9.90 and no weight, whether nothing but the key is read for it, and what's there then.
+        // A column can't show 9.90 as it was written, so such a number is refused without a look at the document.
+        let cases: Vec<(str, bool, str)> = [
+            ("\"price\":3,\"stock\":4", true, "\"price\":3,\"stock\":4"), ("\"price\":2,\"stock\":4", true, "\"price\":2,\"stock\":4"),
+            ("\"price\":3,\"stock\":9.9", true, "\"price\":3,\"stock\":9.9"), ("\"price\":2.0,\"stock\":4", true, "\"price\":2.0,\"stock\":4"),
+            ("\"price\":2,\"stock\":9.9", false, "\"price\":2,\"stock\":9.9"), ("\"price\":2,\"stock\":9.90", true, "\"price\":2,\"stock\":9.90"),
+            ("\"price\":3,\"weight\":1", false, "\"price\":3,\"stock\":9.90,\"weight\":1"), ("\"weight\":1,\"price\":3", false, "\"price\":3,\"stock\":9.90,\"weight\":1"),
+        ]
+        let b = Batch.new()
+        b.settings = .Some(Settings { searchable: ["text"], filterable: ["price", "stock", "weight"] })
+        for i in 0..cases.len() { b.put("{\"id\":$i,\"text\":\"red\",\"price\":2,\"stock\":9.90}") }
+        b.put("{\"id\":100,\"text\":\"red\",\"price\":2,\"stock\":9.90,\"weight\":7}")
+        let _ = store.write(b, 256 << 20)?
+        store.accept()
+        {
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            for i in 0..cases.len() {
+                let doc = std.json.Doc.new()
+                parse_object(mut doc, "{\"id\":$i,${cases[i].0}}")?
+                let r = Renewing { room: 1 << 30 }
+                let _ = r.read(Fields.new(s.state.info.names), s.state, s.state.place(s.number("$i") ?? 0) ?? fail damaged("place"), doc.root())?
+                if r.partly.names.is_empty() != cases[i].1 { std.test.fail_msg("${cases[i].0}: it read ${r.partly.names.len()} fields") }
+            }
+        }
+        let c = Batch.new()
+        for i in 0..cases.len() { c.update("{\"id\":$i,${cases[i].0}}") }
+        let _ = store.write(c, 256 << 20)?
+        store.accept()
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        for i in 0..cases.len() { assert s.document(s.number("$i") ?? 0)? == .Some("{\"id\":$i,\"text\":\"red\",${cases[i].2}}") }
+    }
+}
+
+test "new columns are written, read and made safe with real files, which tell apart what they were opened for" {
+    // The file systems of the other tests also map a file that's open for writing only.
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let db = dir.join("db")?
+        // Only Linux has this directory. Elsewhere new columns go into the index right away.
+        let in_memory = std.sys.Fs.exists("/dev/shm")?
+        {
+            let store = Store.open_logged(db, [])?
+            defer Store.close(move store)
+            fifty(store)?
+            for price in 2..5u64 { assert set_price(store, price)? == in_memory }
+            store.settle()?
+            assert set_price(store, 5)? == in_memory
+            store.settle()?
+        }
+        let store = Store.open_logged(db, [])?
+        defer Store.close(move store)
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.document(s.number("1") ?? 0)? == .Some("{\"id\":1,\"text\":\"red\",\"price\":5}")
+    }
+}
+
+test "new columns that go bad after they were compared are compared again by the next batch that copies from them" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    // The second is large enough to be compared on several threads.
+    for docs in [DAMAGED, 150_000] { provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let db = dir.join("db")?
+        let store = Store.open_logged(db, [])?
+        defer Store.close(move store)
+        let b = Batch.new()
+        b.settings = .Some(Settings { searchable: ["text"], filterable: ["price", "stock"] })
+        for id in 0..docs { b.put("{\"id\":$id,\"text\":\"red\",\"price\":$id,\"stock\":$id}") }
+        let _ = store.write(b, 1 << 30)?
+        store.accept()
+        for price in [7u64, 8] {
+            let c = Batch.new()
+            // All values differ, so it takes many changes to be worth new columns.
+            for id in 0..docs / 12 { c.update("{\"id\":$id,\"price\":$price,\"stock\":$price}") }
+            let _ = store.write(c, 256 << 20)?
+            store.accept()
+        }
+        // Before that they're only in memory.
+        store.settle()?
+        let path = ""
+        {
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.segments() == 1
+            for a in s.state.info.assets { if a.is_columns() { path = asset_path(db, a.id) } }
+            // As a search or a document that's shown does.
+            s.state.trust_column(0, s.field("price") ?? 0)?
+            let x = s.segment(0)
+            let end = x.renewed_end()
+            assert (end > 1 << 20) == (docs > DAMAGED)
+            let at = r.below(end)
+            let fd = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let _ = std.sys.Fs.write_at(fd, at, [x.renewed[at] ^ 1u8 << r.below(8).to_u8()])?
+            assert (try x.compare_renewed()) is .Err(_)
+        }
+        // Neither column is taken before it was compared again, whether it's for a new one or only to see what the number was.
+        let d = Batch.new()
+        d.update("{\"id\":50,\"price\":9}")
+        assert (try store.write(d, 256 << 20)) is .Err(e) && e.message.contains("new columns at byte")
+    } }
+}
+
+test "small files that are read ahead change what they would one after the other" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open_logged("/data/db", [])?
+        defer Store.close(move store)
+        let model: std.OrderedMap<u64, Shown> = std.OrderedMap.new()
+        let b = Batch.new()
+        b.settings = .Some(Settings { searchable: ["text"], filterable: ["price", "stock"], sortable: ["price"] })
+        for id in 0..60u64 {
+            let d = Shown { text: "red", tag: if id == 0 { "[1]" } else { "" }, numbers: ["$id", "${r.below(9)}"] }
+            b.put(d.json(id))
+            model.insert(id, d)
+        }
+        let _ = store.write(b, ROOM)?
+        store.accept()
+        {
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            let (fields, origin) = (Fields.new(s.state.info.names), s.state.info.pieces.len())
+            // Which lines only change numbers. Those between them are read again.
+            for (lines, only) in [("{\"id\":3,\"price\":99}\n{\"id\":4,\"stock\":true}\n", "11"), ("{\"id\":3,\"price\":3}", "1"), ("\n", ""),
+                ("{\"id\":3,\"price\":99}\n{\"id\":400,\"price\":1}\n\n{\"id\":4,\"price\":1}", "101"), ("{\"id\":3,\"price\":99,\"text\":\"red\"}", "0"), ("{\"id\":3,\"price\":99}\n{\"id\":\n", "10"), ("{\"id\":3,\"price\":9.90}", "0")] {
+                let text = std.bytes.of_str(lines)
+                let found = lines_of(fields, s.state, origin, text, 0, text.len(), 1 << 30)
+                assert std.text.join([if x.renewed is .Some(_) { "1" } else { "0" } for x in found], "") == only
+            }
+        }
+        for turn in 0..25 {
+            let c = Batch.new()
+            let wanted: Vec<u64> = []
+            for step in 0..1 + r.below(12) {
+                let kind = r.below(10)
+                let id = r.below(70)
+                if kind == 0 { wanted.push(if model.remove(id).is_some() { 1 } else { 0 }); c.delete("$id"); continue }
+                if kind == 2 && r.below(8) == 0 { wanted.push(model.len()); c.clear(); model.clear(); continue }
+                if kind == 1 {
+                    let d = Shown { text: "blue", tag: "", numbers: ["${r.below(99)}", ""] }
+                    c.put(d.json(id))
+                    model.insert(id, d)
+                    wanted.push(1)
+                    continue
+                }
+                // Most files only change numbers. Some name a document that isn't there, change a text, or are refused at their end.
+                let (odd, create, after, lines, seen) = (r.below(4) == 0, r.below(3) > 0, model.clone(), "", Map<u64, bool>.new())
+                for _ in 0..r.below(if r.below(4) == 0 { 300 } else { 8 }) {
+                    let id = r.below(if odd { 70 } else { 60 })
+                    let missing = after.get_cloned(id) is .None
+                    if missing && !create {
+                        // It counts all the same.
+                        lines = "$lines{\"id\":$id,\"price\":1}\n"
+                        seen.insert(id, true)
+                        continue
+                    }
+                    let d: Shown = after.get_cloned(id) ?? Shown { text: "green", tag: "", numbers: ["", ""] }
+                    let f = r.below(2)
+                    d.numbers[f] = if r.below(3) > 0 { "${r.below(50)}" } else { a_value(mut r) }
+                    let text = missing || odd && r.below(20) == 0
+                    if text { d.text = "green" }
+                    lines = "$lines{\"id\":$id${if text { ",\"text\":\"green\"" } else { "" }},\"${FIELDS[f]}\":${d.numbers[f]}}\n"
+                    seen.insert(id, true)
+                    after.insert(id, d)
+                }
+                let refused = r.below(8) == 0
+                if refused { lines = "$lines{\"id\":\n" }
+                std.sys.write_text("/data/$step", lines)?
+                c.load("/data/$step", true, create)
+                wanted.push(if refused { std.u64.MAX } else { seen.len() })
+                if !refused { model = move after }
+            }
+            // With little memory only one file is read ahead at a time.
+            let change = store.write(c, if r.below(4) == 0 { ROOM } else { 256 << 20 })?
+            store.accept()
+            for i in 0..wanted.len() {
+                let o = change.outcomes[i]
+                if o.error.is_some() != (wanted[i] == std.u64.MAX) || o.error is .None && o.documents != wanted[i] { std.test.fail_msg("turn $turn, operation $i: ${o.documents} documents and not ${wanted[i]}") }
+            }
+            assert agrees(store, model)?
+            if r.below(4) == 0 { let _ = store.merge(ROOM)? }
+        }
+    }
+}
+
+/// Notes which files are asked for their size and which are read, from their beginning.
+priv layer Reading(seen: Shared<Mutex<Vec<str>>>): Files needs { std.sys.Fs } {
+    fn size(path: str) -> u64 fails { Error } {
+        Shared.with_mutex(seen) { mut all => all.push("size") }
+        (std.sys.Fs.stat(path) catch { e => fail io(e) }).len
+    }
+    fn read(path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 fails { Error } {
+        if at == 0 { Shared.with_mutex(seen) { mut all => all.push(path.clone()) } }
+        read_file(path, at, size, mut out)?
+    }
+    fn sample(path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 fails { Error } { read_file(path, at, size, mut out)? }
+}
+
+test "small files with new documents and deletions between them are read once, and all before the first one's turn" {
+    let seen: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+    defer Shared.release_mutex(move seen)
+    provide { std.sys.MemFs, std.tasks.PoolTasks, Reading(seen) } {
+        let store = Store.open_logged("/data/db", [])?
+        defer Store.close(move store)
+        let b = Batch.new()
+        b.settings = .Some(Settings { searchable: ["text"], filterable: ["price"] })
+        for id in 0..50 { b.put("{\"id\":$id,\"text\":\"red\",\"price\":1}") }
+        let _ = store.write(b, ROOM)?
+        store.accept()
+        let c = Batch.new()
+        for i in 0..5u64 {
+            std.sys.write_text("/data/$i", "{\"id\":$i,\"price\":7}\n{\"id\":${100 + i},\"text\":\"new\",\"price\":2}\n{\"id\":${10 + i},\"price\":8}\n")?
+            c.load("/data/$i", true)
+            c.delete("${20 + i}")
+        }
+        let change = store.write_with(c, 256 << 20) { _ => .Ok([]) }?
+        store.accept()
+        assert [o.documents for o in change.outcomes] == [3, 1, 3, 1, 3, 1, 3, 1, 3, 1]
+        let all: Vec<str> = Shared.with_mutex(seen) { mut x => x.clone() }
+        assert all.filter({ x => x != "size" }) == ["/data/0", "/data/1", "/data/2", "/data/3", "/data/4"]
+        // Only the other four still tell their sizes when it's their turn.
+        assert !all[all.len() - 4..].any({ x => x != "size" })
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.len() == 50 && s.document(s.number("14") ?? 0)? == .Some("{\"id\":14,\"text\":\"red\",\"price\":8}")
+        assert s.document(s.number("104") ?? 0)? == .Some("{\"id\":104,\"text\":\"new\",\"price\":2}")
+    }
+}
+
+/// How many files a folder has whose names end like this.
+priv fn files_of(dir: str, end: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let all = std.sys.Fs.list(dir) catch { e => fail io(e) }
+    all.filter({ f => f.name.ends_with(end) }).len()
+}
+
+test "new columns stay in memory until a manifest names them, whoever searches meanwhile" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for in_memory in [true, false] { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        if in_memory { std.sys.Fs.make_dir_all("/dev/shm")? }
+        let model: std.OrderedMap<u64, Shown> = std.OrderedMap.new()
+        let log: Vec<std.bytes.Bytes> = []
+        let store = Store.open_logged("/data/db", [])?
+        defer Store.close(move store)
+        let b = Batch.new()
+        b.settings = .Some(Settings { searchable: ["text"], filterable: ["price", "stock"], sortable: ["price"] })
+        for id in 0..50u64 {
+            let d = Shown { text: "red", tag: "\"${std.text.join(["${r.next()}" for _ in 0..12u64], "")}\"", numbers: ["$id", "$id"] }
+            b.put(d.json(id))
+            model.insert(id, d)
+        }
+        let _ = store.write(b, ROOM)?
+        log.append_move(store.records())
+        store.accept()
+        // Somebody who began before the changes still sees the old numbers.
+        let first = store.snapshot()?
+        defer Snapshot.close(move first)
+        let old = model.clone()
+        // How many the manifest names.
+        let named = 0u64
+        for turn in 0..12 {
+            let c = Batch.new()
+            for _ in 0..1 + r.below(5) {
+                let (id, f) = (r.below(50), r.below(2))
+                let d: Shown = model.get_cloned(id) ?? fail damaged("model")
+                // Never one that it has had, for that wouldn't need a new column.
+                d.numbers[f] = "${1000 + turn * 1000 + r.below(900)}"
+                c.update("{\"id\":$id,\"${FIELDS[f]}\":${d.numbers[f]}}")
+                model.insert(id, d)
+            }
+            let _ = store.write(c, ROOM)?
+            log.append_move(store.records())
+            store.accept()
+            assert agrees(store, model)?
+            {
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                assert s.state.info.assets.any({ a => a.is_columns() }) && s.state.held.is_empty() != in_memory
+            }
+            // Nothing is left behind where they are, not even while they're there.
+            assert files_of("/data/db", ".part")? == if in_memory { named } else { named + 1 }
+            if in_memory { assert std.sys.Fs.list("/dev/shm")?.is_empty() }
+            let what = r.below(4)
+            // Only the log has them now.
+            if what == 0 { reopen(mut store, log)?; assert agrees(store, model)? }
+            if what == 1 {
+                store.settle()?
+                log.clear()
+                named = 1
+                assert files_of("/data/db", ".part")? == 1 && agrees(store, model)?
+                {
+                    let s = store.snapshot()?
+                    defer Snapshot.close(move s)
+                    assert s.state.held.is_empty()
+                }
+                reopen(mut store, [])?
+                assert agrees(store, model)?
+                // The next batch replaces what the manifest names, which stays until there's another.
+                let d = Batch.new()
+                d.update("{\"id\":1,\"price\":${1900 + turn * 1000}}")
+                let x: Shown = model.get_cloned(1) ?? fail damaged("model")
+                x.numbers[0] = "${1900 + turn * 1000}"
+                model.insert(1, x)
+                let _ = store.write(d, ROOM)?
+                log.append_move(store.records())
+                store.accept()
+                assert files_of("/data/db", ".part")? == if in_memory { 1u64 } else { 2 } && agrees(store, model)?
+                store.settle()?
+                log.clear()
+                assert files_of("/data/db", ".part")? == 1
+            }
+        }
+        for (id, d) in old.entries() {
+            let .Some(n) = first.number("$id") else { fail damaged("number") }
+            assert first.document(n)? == .Some(d.json(id))
+        }
+    } }
+}
+
+/// Has as many searches begin before any of them ends, so that each has its own mappings.
+priv fn search_at_once(store: Store, many: u64) needs { std.sys.Fs } fails { Error } {
+    if many == 0 { return }
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    search_at_once(store, many - 1)?
+}
+
+/// Whether nobody who searches now, alone or beside others, has columns in memory that are safe in a file.
+priv fn all_let_go(store: Store, many: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    if many == 0 { return true }
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    s.state.held.is_empty() && all_let_go(store, many - 1)?
+}
+
+test "a kill and a power cut at any write while an index is made safe again lose no new number, however many searched before" (seed: u64) {
+    let (at, edges) = (0u64, 0u64)
+    // The first pass only counts the writes of the second settling. Each of the others ends at one of them.
+    while at <= edges {
+        let rng = std.rand.seeded(seed)
+        let disk: Shared<Mutex<Illness>> = Illness.new(0, true)
+        defer Shared.release_mutex(move disk)
+        provide { std.sim.SimDisk, std.sys.SimFs, Ill(disk), std.tasks.PoolTasks } {
+            std.sys.Fs.make_dir_all("/data")?
+            std.sys.Fs.make_dir_all("/dev/shm")?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+            let model: std.OrderedMap<u64, Shown> = std.OrderedMap.new()
+            let log: Vec<std.bytes.Bytes> = []
+            let readers = 1 + rng.below(3)
+            let store = Store.open_logged("/data/db", [])?
+            defer Store.close(move store)
+            let b = Batch.new()
+            b.settings = .Some(Settings { searchable: ["text"], filterable: ["price", "stock"], sortable: ["price"] })
+            for id in 0..50u64 {
+                let d = Shown { text: "red", tag: "", numbers: ["$id", "$id"] }
+                b.put(d.json(id))
+                model.insert(id, d)
+            }
+            let _ = store.write(b, ROOM)?
+            let _ = store.records()
+            store.accept()
+            store.settle()?
+            let c = Batch.new()
+            for id in 0..1 + rng.below(9) {
+                let d: Shown = model.get_cloned(id) ?? fail damaged("model")
+                d.numbers[0] = "${100 + rng.below(900)}"
+                c.update("{\"id\":$id,\"price\":${d.numbers[0]}}")
+                model.insert(id, d)
+            }
+            let _ = store.write(c, ROOM)?
+            let _ = store.records()
+            store.accept()
+            search_at_once(store, readers)?
+            // From here on the log has nothing any more.
+            store.settle()?
+            assert agrees(store, model)?
+            let e = Batch.new()
+            let d = Shown { text: "red", tag: "", numbers: ["1", "2"] }
+            e.put(d.json(77))
+            model.insert(77, d)
+            let _ = store.write(e, ROOM)?
+            log.append_move(store.records())
+            store.accept()
+            let before = requests_of(disk)
+            fail_after(disk, at)
+            let done = (try store.settle()) is .Ok(_)
+            if at == 0 { edges = requests_of(disk) - before }
+            if done && rng.below(2) == 0 { log.clear() }
+            cut_power(disk, rng.next())?
+            let next = match try Store.open_logged("/data/db", log) { .Ok(s) => move s, .Err(x) => { std.test.fail_msg("$readers at once, write $at of $edges: ${x.message}"); return } }
+            defer Store.close(move next)
+            if !agrees(next, model)? { std.test.fail_msg("$readers at once, write $at of $edges: other documents or numbers") }
+        }
+        at += 1
+    }
+    assert edges > 2
+}
+
+test "once an index is safe no search has its new columns in memory, however many searched before" {
+    for readers in 1..4u64 { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/dev/shm")?
+        let store = Store.open_logged("/data/db", [])?
+        defer Store.close(move store)
+        let b = Batch.new()
+        b.settings = .Some(Settings { searchable: ["text"], filterable: ["price"] })
+        for id in 0..50 { b.put("{\"id\":$id,\"text\":\"red\",\"price\":1}") }
+        let _ = store.write(b, ROOM)?
+        store.accept()
+        let c = Batch.new()
+        c.update("{\"id\":1,\"price\":2}")
+        let _ = store.write(c, ROOM)?
+        store.accept()
+        search_at_once(store, readers)?
+        assert !all_let_go(store, 1)?
+        store.settle()?
+        if !all_let_go(store, readers)? { std.test.fail_msg("$readers at once") }
+    } }
+}
+
+/// Notes the names that files are given, and maps no columns by their names while `refuses` is set.
+priv layer Naming(names: Shared<Mutex<Vec<str>>>, refuses: Shared<Mutex<bool>>): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let name = std.path.OsPath.display_safe(to)
+        std.sys.Fs.rename_os(from, to)?
+        Shared.with_mutex(names) { mut all => all.push(name) }
+    }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
+        let refused = std.path.OsPath.display_safe(path).ends_with(".part") && Shared.with_mutex(refuses) { mut r => r }
+        std.sys.Fs.mmap_ro_os(if refused { std.path.OsPath.from_str("/missing") } else { path })?
+    }
+    ..
+}
+
+test "a new column that has its file isn't written again when the index is made safe the next time" {
+    // Without another change in between only the mapping is left to do.
+    for changes in [true, false] {
+        let names: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+        defer Shared.release_mutex(move names)
+        let refuses: Shared<Mutex<bool>> = Shared.new_mutex(false)
+        defer Shared.release_mutex(move refuses)
+        provide { std.sys.MemFs, std.tasks.PoolTasks, Naming(names, refuses) } {
+            std.sys.Fs.make_dir_all("/dev/shm")?
+            let all = Holding.new()
+            defer Shared.release_mutex(move all)
+            let store = open_counting("/data/db", all)?
+            defer Store.close(move store)
+            fifty(store)?
+            assert set_price(store, 7)?
+            // The file is written, but then it can't be mapped, so the index goes on with what's in memory.
+            Shared.with_mutex(names) { mut x => x.clear() }
+            Shared.with_mutex(refuses) { mut r => r = true }
+            store.settle()?
+            Shared.with_mutex(refuses) { mut r => r = false }
+            let files: Vec<str> = Shared.with_mutex(names) { mut x => [f.clone() for f in x if f.ends_with(".part")] }
+            assert files.len() == 1 && Shared.with_mutex(all) { mut h => h.used } > 0
+            if changes {
+                let b = Batch.new()
+                b.put("{\"id\":77,\"text\":\"red\",\"price\":1}")
+                let _ = store.write(b, ROOM)?
+                store.accept()
+            }
+            Shared.with_mutex(names) { mut x => x.clear() }
+            store.settle()?
+            assert !Shared.with_mutex(names) { mut x => x.contains(files[0]) }
+            // By now it could be mapped.
+            assert Shared.with_mutex(all) { mut h => h.used } == 0
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert price_in(s)? == "7"
+        }
+    }
+}
+
+/// Opens an index whose new columns count with those of others.
+priv fn open_counting(dir: str, all: Shared<Mutex<Holding>>) -> Store needs { std.sys.Fs } fails { Error } {
+    Store.open_logged(dir, [], false, .None, true, all.share())?
+}
+
+/// Gives a new index 50 documents that are safe, with the text red and these prices.
+priv fn fifty(store: Store) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let b = Batch.new()
+    b.settings = .Some(Settings { searchable: ["text"], filterable: ["price"] })
+    for id in 0..50 { b.put("{\"id\":$id,\"text\":\"red\",\"price\":1}") }
+    let _ = store.write(b, ROOM)?
+    store.accept()
+    store.settle()?
+}
+
+/// Changes one price and says whether the new column is in memory.
+priv fn set_price(store: Store, price: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let c = Batch.new()
+    c.update("{\"id\":1,\"price\":$price}")
+    let _ = store.write(c, ROOM)?
+    store.accept()
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    assert s.document(s.number("1") ?? 0)? == .Some("{\"id\":1,\"text\":\"red\",\"price\":$price}")
+    !s.state.held.is_empty()
+}
+
+test "all new columns in memory together have a limit, which counts them for as long as somebody uses them" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/dev/shm")?
+        let size = {
+            let all = Holding.new()
+            defer Shared.release_mutex(move all)
+            let one = {
+                let store = open_counting("/data/first", all)?
+                defer Store.close(move store)
+                fifty(store)?
+                assert set_price(store, 2)?
+                let n = Shared.with_mutex(all) { mut h => h.used }
+                // The one before it is gone once nobody has it any more.
+                for price in 3..9 { assert set_price(store, price)? }
+                assert n > 0 && Shared.with_mutex(all, { mut h => h.used }) <= 2 * n
+                store.settle()?
+                assert Shared.with_mutex(all, { mut h => h.used }) == 0
+                assert set_price(store, 20)?
+                n
+            }
+            assert Shared.with_mutex(all, { mut h => h.used }) == 0
+            one
+        }
+        // Room for two and a bit, of all indexes.
+        let all = Holding.new(size * 5 / 2)
+        defer Shared.release_mutex(move all)
+        let (a, b) = (open_counting("/data/a", all)?, open_counting("/data/b", all)?)
+        defer Store.close(move a)
+        defer Store.close(move b)
+        fifty(a)?
+        fifty(b)?
+        assert set_price(a, 2)?
+        // Somebody searches with that one until the end of this.
+        {
+            let s = a.snapshot()?
+            defer Snapshot.close(move s)
+            assert set_price(a, 3)? && !set_price(b, 2)?
+            assert files_of("/data/b", ".part")? == 1
+        }
+        a.settle()?
+        b.settle()?
+        assert Shared.with_mutex(all, { mut h => h.used }) == 0 && set_price(b, 3)?
+    }
+}
+
+test "new columns go into the index where there's no room in memory, and a kill leaves nothing there" {
+    for kills in [false, true] {
+        let (at, edges, moved) = (0u64, 0u64, 0u64)
+        // The first pass only counts the writes.
+        while at <= edges {
+            let disk: Shared<Mutex<Illness>> = Illness.new(0, kills)
+            defer Shared.release_mutex(move disk)
+            provide { std.sim.SimDisk, std.sys.SimFs, Ill(disk), std.tasks.PoolTasks } {
+                std.sys.Fs.make_dir_all("/data")?
+                std.sys.Fs.make_dir_all("/dev/shm")?
+                let all = Holding.new()
+                defer Shared.release_mutex(move all)
+                let store = open_counting("/data/db", all)?
+                defer Store.close(move store)
+                fifty(store)?
+                let before = requests_of(disk)
+                fail_after(disk, at)
+                let inside = try set_price(store, 2)
+                if at == 0 { edges = requests_of(disk) - before }
+                fail_after(disk, 0)
+                // At most a file that has nothing yet.
+                for f in std.sys.Fs.list("/dev/shm")? { assert std.sys.Fs.stat("/dev/shm/${f.name}")?.len == 0 }
+                if !kills {
+                    assert std.sys.Fs.list("/dev/shm")?.is_empty()
+                    let .Ok(yes) = inside else { std.test.fail_msg("write $at of $edges failed the change"); return }
+                    if !yes {
+                        moved += 1
+                        // The next one doesn't try again to put as much there.
+                        assert files_of("/data/db", ".part")? == 1 && !has_room(all, HOLDING)
+                    }
+                }
+            }
+            at += 1
+        }
+        assert edges > 1 && (kills || moved > 0)
+    }
+}
+
+test "several large columns that are made in parts at once are what each would be alone" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // More entries than one thread takes at a time, and other numbers of parts in each.
+        let (rows, few) = (2 * GROUPS_AT_ONCE * GROUP + 5000, GROUPS_AT_ONCE * GROUP + 3000)
+        let store = Store.open_logged("/data/db", [])?
+        defer Store.close(move store)
+        let b = Batch.new()
+        b.settings = .Some(Settings { searchable: ["text"], filterable: ["price", "stock", "kind"] })
+        for id in 0..rows { b.put(if id < few { "{\"id\":$id,\"price\":$id,\"stock\":${id * 3},\"kind\":${id % 7}}" } else { "{\"id\":$id,\"price\":$id}" }) }
+        let _ = store.write(b, 256 << 20)?
+        store.accept()
+        let _ = store.merge(256 << 20)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.segments() == 1
+        let piece = s.state.info.pieces[0].id
+        let all: Vec<NewNumbers> = []
+        for (name, has) in [("price", rows), ("stock", few), ("kind", few)] {
+            let at: Vec<u32> = [0, 1000, (GROUPS_AT_ONCE * GROUP - 1).to_u32(), (GROUPS_AT_ONCE * GROUP).to_u32(), (has - 1).to_u32()]
+            all.push(NewNumbers { piece, field: s.field(name) ?? 0, numbers: [NewNumber { x: 0.5 + row.to_f64() } for row in at], rows: move at })
+        }
+        let (swaps, made): (Vec<Swap>, Vec<std.bytes.Bytes>) = ([], [])
+        s.state.new_columns(all, mut swaps, mut made)
+        assert made.len() == 3
+        for k in 0..3u64 {
+            let alone = s.state.new_column(all[k])
+            let old = Column.open(s.state.segment(0).column_bytes(all[k].field) ?? [])
+            // With so few kinds, documents without one have an entry too.
+            assert old.renumber_parts(old.renumber(all[k].rows, [n.x for n in all[k].numbers])).len() == [3u64, 2, 3][k] && std.bytes.eq(made[k], alone)
+        }
+    }
+}
+
+/// Changes the price of document 1 and keeps the record, as the owner's log does.
+priv fn log_price(store: Store, price: u64, more: bool, mut log: Vec<std.bytes.Bytes>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let c = Batch.new()
+    c.update("{\"id\":1,\"price\":$price}")
+    if more { c.put("{\"id\":77,\"text\":\"red\",\"price\":$price}") }
+    let _ = store.write(c, ROOM)?
+    log.append_move(store.records())
+    store.accept()
+}
+
+priv fn price_in(s: Snapshot) -> str fails { Error } { (s.document(s.number("1") ?? 0)? ?? "").replace("{\"id\":1,\"text\":\"red\",\"price\":", "").replace("}", "") }
+
+test "making an index safe can fail at any write and be done again, whoever searches meanwhile" (seed: u64) {
+    let (at, edges, again) = (0u64, 0u64, 0u64)
+    while at <= edges {
+        let rng = std.rand.seeded(seed)
+        let disk: Shared<Mutex<Illness>> = Illness.new(at % 3)
+        defer Shared.release_mutex(move disk)
+        provide { std.sim.SimDisk, std.sys.SimFs, Ill(disk), std.tasks.PoolTasks } {
+            std.sys.Fs.make_dir_all("/data")?
+            std.sys.Fs.make_dir_all("/dev/shm")?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+            let all = Holding.new()
+            defer Shared.release_mutex(move all)
+            let log: Vec<std.bytes.Bytes> = []
+            let last = 2u64
+            {
+                let store = open_counting("/data/db", all)?
+                defer Store.close(move store)
+                fifty(store)?
+                let _ = store.records()
+                log_price(store, last, rng.below(2) == 0, mut log)?
+                {
+                    let first = store.snapshot()?
+                    defer Snapshot.close(move first)
+                    if rng.below(2) == 0 { last = 3; log_price(store, last, false, mut log)? }
+                    let before = requests_of(disk)
+                    fail_after(disk, at)
+                    let done = (try store.settle()) is .Ok(_)
+                    if at == 0 { edges = requests_of(disk) - before; assert done }
+                    heal(disk)
+                    assert price_in(first)? == "2"
+                    if !store.is_lost() {
+                        let second = store.snapshot()?
+                        defer Snapshot.close(move second)
+                        assert price_in(second)? == "$last"
+                        let was = last
+                        if rng.below(2) == 0 { last = 4; log_price(store, last, false, mut log)? }
+                        if !done { again += 1 }
+                        store.settle()?
+                        log.clear()
+                        assert price_in(first)? == "2" && price_in(second)? == "$was"
+                    }
+                }
+                if !store.is_lost() {
+                    let used = Shared.with_mutex(all) { mut h => h.used }
+                    if used != 0 { std.test.fail_msg("write $at of $edges: $used bytes are still taken") }
+                    if rng.below(2) == 0 { last = 5; log_price(store, last, false, mut log)? }
+                }
+            }
+            cut_power(disk, rng.next())?
+            let next = match try Store.open_logged("/data/db", log) { .Ok(s) => move s, .Err(x) => { std.test.fail_msg("write $at of $edges: ${x.message}"); return } }
+            defer Store.close(move next)
+            let s = next.snapshot()?
+            defer Snapshot.close(move s)
+            if price_in(s)? != "$last" { std.test.fail_msg("write $at of $edges: ${price_in(s)?} instead of $last") }
+        }
+        at += 1
+    }
+    assert edges > 2 && again > 0
+}
+
+test "mappings that are put back for the second time still give new columns back that have a file by then" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/dev/shm")?
+        let all = Holding.new()
+        defer Shared.release_mutex(move all)
+        let store = open_counting("/data/db", all)?
+        defer Store.close(move store)
+        fifty(store)?
+        assert set_price(store, 7)?
+        let was = Shared.with_mutex(all) { mut h => h.used }
+        {
+            let state = store.acquire()?
+            errdefer Generation.close(move state)
+            store.settle()?
+            // Whoever puts them back has just cleaned up for this generation, and the index was made safe after that.
+            let now = Shared.with_mutex(store.pool) { mut p => p.info.generation }
+            keep(store.pool, move state, .Some(now))
+        }
+        assert was > 0 && Shared.with_mutex(all) { mut h => h.used } == 0
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert price_in(s)? == "7"
+    }
+}
+
+test "searches that begin and end while an index is made safe leave none of its new columns in memory" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/dev/shm")?
+        let all = Holding.new()
+        defer Shared.release_mutex(move all)
+        let store = open_counting("/data/db", all)?
+        defer Store.close(move store)
+        fifty(store)?
+        for round in 0..400u64 {
+            let price = 10 + 10 * round
+            assert set_price(store, price)?
+            let well = std.tasks.run_workers<bool>(4) { k =>
+                let ok = try {
+                    if k == 0 {
+                        store.settle()?
+                        // The next batch comes while some of the searches still go on.
+                        if round % 2 == 1 { let _ = set_price(store, price + 1)? }
+                        true
+                    } else {
+                        let same = true
+                        for _ in 0..k {
+                            let s = store.snapshot()?
+                            defer Snapshot.close(move s)
+                            let p = price_in(s)?
+                            if p != "$price" && p != "${price + 1}" { same = false }
+                        }
+                        same
+                    }
+                }
+                ok is .Ok(true)
+            }
+            assert well.all({ x => x })
+            store.settle()?
+            let used = Shared.with_mutex(all) { mut h => h.used }
+            if used != 0 { std.test.fail_msg("round $round: $used bytes are still taken") }
+            assert files_of("/data/db", ".part")? == 1
+        }
+    }
+}
+
+test "stock that moves between products keeps its column, for whoever began before, after any cut and when a value comes or goes" (seed: u64) {
+    let (at, edges, kept, made) = (0u64, 0u64, 0u64, 0u64)
+    // The first pass only counts the writes. Each of the others ends at one of them.
+    while at <= edges {
+        let rng = std.rand.seeded(seed)
+        let disk: Shared<Mutex<Illness>> = Illness.new(0, true)
+        defer Shared.release_mutex(move disk)
+        provide { std.sim.SimDisk, std.sys.SimFs, Ill(disk), std.tasks.PoolTasks } {
+            std.sys.Fs.make_dir_all("/data")?
+            if rng.below(3) > 0 { std.sys.Fs.make_dir_all("/dev/shm")? }
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+            let model: std.OrderedMap<u64, Shown> = std.OrderedMap.new()
+            let log: Vec<std.bytes.Bytes> = []
+            let store = Store.open_logged("/data/db", [])?
+            defer Store.close(move store)
+            let b = Batch.new()
+            b.settings = .Some(Settings { searchable: ["text"], filterable: ["price", "stock"], sortable: ["price"] })
+            for id in 0..300u64 {
+                let d = Shown { text: "red", tag: "\"${"some words that make it longer ".repeat(20)}\"", numbers: ["${rng.below(8)}", if rng.below(2) == 0 { "true" } else { "false" }] }
+                b.put(d.json(id))
+                model.insert(id, d)
+            }
+            let _ = store.write(b, ROOM)?
+            log.append_move(store.records())
+            store.accept()
+            let first = store.snapshot()?
+            defer Snapshot.close(move first)
+            let before = model.clone()
+            let start = requests_of(disk)
+            fail_after(disk, at)
+            let rows: Vec<u64> = [rng.below(300) for _ in 0..12]
+            let whole = true
+            for turn in 0..6 {
+                // The same rows twice, others, then a value comes, goes again, and only one product is left with one.
+                if turn == 2 { rows = [rng.below(300) for _ in 0..1 + rng.below(30)] }
+                let after = model.clone()
+                let c = Batch.new()
+                let some: Vec<u64> = if turn == 4 { [7] } else { rows.clone() }
+                for id in some {
+                    let d: Shown = after.get_cloned(id) ?? fail damaged("model")
+                    d.numbers = [match turn { 3 => if id == rows[0] { "99" } else { "${rng.below(8)}" }, _ => "${rng.below(8)}" }, if rng.below(2) == 0 { "true" } else { "false" }]
+                    c.update("{\"id\":$id,\"price\":${d.numbers[0]},\"stock\":${d.numbers[1]}}")
+                    after.insert(id, d)
+                }
+                {
+                    let s = store.snapshot()?
+                    defer Snapshot.close(move s)
+                    let field = s.field("price") ?? 0
+                    let changed: Vec<(u32, f64)> = []
+                    for (id, d) in after.entries() {
+                        if (model.get_cloned(id) ?? fail damaged("model")).numbers[0] == d.numbers[0] { continue }
+                        let p = s.state.place(s.number("$id") ?? 0) ?? fail damaged("place")
+                        if p.piece == 0 { changed.push((p.local, (std.num.parse_u64(d.numbers[0]) ?? 0).to_f64())) }
+                    }
+                    changed.sort_unstable_by { a, b => a.0.cmp(b.0) }
+                    let old = Column.open(s.segment(0).column_bytes(field) ?? [])
+                    if old.swapped([x.0 for x in changed], [x.1 for x in changed]) is .Some(_) { kept += 1 } else { made += 1 }
+                }
+                if (try store.write(c, ROOM)) is .Err(_) { whole = false; break }
+                log.append_move(store.records())
+                store.accept()
+                model = move after
+                assert agrees(store, model)?
+            }
+            if at == 0 { edges = requests_of(disk) - start }
+            assert first.agrees(before)?
+            if whole && (try store.settle()) is .Ok(_) && rng.below(2) == 0 { log.clear() }
+            cut_power(disk, rng.next())?
+            let next = match try Store.open_logged("/data/db", log) { .Ok(s) => move s, .Err(x) => { std.test.fail_msg("write $at of $edges: ${x.message}"); return } }
+            defer Store.close(move next)
+            if !agrees(next, model)? { std.test.fail_msg("write $at of $edges: other documents or numbers") }
+        }
+        at += 1
+    }
+    assert kept > 0 && made > 0
+}
+
+/// What decides where few changes go: the bytes of the first segment's new columns and of each field's column, which of them are new, and
+/// the bytes and documents of all segments.
+priv struct Sizes { id: u64, renewed: u64, columns: Vec<u64>, new: Vec<bool>, pieces: Vec<(u64, u64, u64)> }
+
+priv fn sizes_of(store: Store) -> Sizes needs { std.sys.Fs } fails { Error } {
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    let first = s.segment(0)
+    let of = [s.field(name) ?? 0 for name in FIELDS]
+    Sizes {
+        id: s.state.info.pieces[0].id, renewed: if s.state.files[0].renewed is .Some(k) { s.state.info.assets[k].bytes } else { 0 }
+        columns: [(first.column_bytes(f) ?? []).len() for f in of], new: [first.is_renewed() && first.new_column(f) is .Some(_) for f in of]
+        pieces: [(p.id, p.bytes, p.docs.to_u64()) for p in s.state.info.pieces]
+    }
+}
+
+priv fn pages(bytes: u64) -> u64 { (bytes + 4095) / 4096 * 4096 }
+
+/// Whether a document is still in the first segment.
+priv fn has_stayed(store: Store, id: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    let p = s.state.place(s.number("$id") ?? 0) ?? fail damaged("place")
+    p.piece == 0
+}
+
+test "few changes are written with their documents until these have taken what the columns would, and then into the columns in memory" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    // With most prices the same, a load writes them in layers, where no entry can change by itself.
+    for (uneven, shared, room) in [(false, rng.below(3) > 0, rng.below(4) > 0), (true, true, true)] { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/data")?
+        if shared { std.sys.Fs.make_dir_all("/dev/shm")? }
+        let model: std.OrderedMap<u64, Shown> = std.OrderedMap.new()
+        let log: Vec<std.bytes.Bytes> = []
+        let (next, held, stayed, written, joined, first) = (0u64, false, 0u64, 0u64, 0u64, 0u64)
+        let order = [id for id in 0..10_000u64]
+        rng.shuffle(mut order)
+        for life in 0..2 {
+            // Only the columns are left of the last one, if the log still has their numbers.
+            let (spent, moved, known): (u64, u64, Vec<u64>) = (0, 0, [])
+            let store = Store.open_logged("/data/db", log, false, .None, true, Holding.new(if room { HOLDING } else { 0 }))?
+            defer Store.close(move store)
+            if life == 0 {
+                let b = Batch.new()
+                b.settings = .Some(Settings { searchable: ["text"], filterable: ["price", "stock"] })
+                for id in 0..20_000u64 {
+                    let d = Shown { text: "red", tag: "", numbers: ["${if !uneven { id % 40 } else if id % 8 == 0 { id / 8 % 40 } else { 1 }}", "${id % 7}"] }
+                    b.put(d.json(id))
+                    model.insert(id, d)
+                }
+                let _ = store.write(b, 256 << 20)?
+                store.accept()
+                store.settle()?
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                assert Column.open(s.segment(0).column_bytes(s.field("price") ?? 0) ?? []).is_flat() != uneven
+            }
+            for _ in 0..40 {
+                // Joins of small segments, which write such documents once more.
+                if rng.below(6) == 0 {
+                    if store.merge_with_room(256 << 20, std.sync.WaitFlag.new(), { _ => true }, false, false, false, .First, false)? { joined += 1 }
+                    log.append_move(store.records())
+                }
+                let before = sizes_of(store)?
+                assert before.id == first || first == 0
+                first = before.id
+                for (id, bytes, docs) in before.pieces {
+                    if moved != 0 && !known.contains(id) { spent += (pages(bytes) + if bytes <= 256 << 10 { 2 * bytes } else { 0 }) * std.num.min(docs, moved) / docs }
+                }
+                // One or two documents, each with one of the fields or both, now and then with a value that nobody has. Sometimes ten more
+                // with new prices, which are worth a column in any case.
+                let c = Batch.new()
+                let (some, all, fresh): (Vec<(u64, u64)>, u64, u64) = ([], 0, 0)
+                let (few, best) = (1 + rng.below(2), if rng.below(8) == 0 { 1u64 } else { 0 })
+                for k in 0..few + 10 * best {
+                    let id = order[next]
+                    let (d, fields) = (model.get_cloned(id) ?? fail damaged("model"), if k < few { 1 + rng.below(3) } else { 1 })
+                    let parts = ""
+                    for f in 0..2u64 {
+                        if fields & (1u64 << f) == 0 { continue }
+                        let many = [40u64, 7][f]
+                        let new = rng.below(12) == 0
+                        d.numbers[f] = if new { "${1000 + next}" } else { "${((std.num.parse_u64(d.numbers[f]) ?? 0) + 1 + rng.below(many - 1)) % many}" }
+                        if new { fresh |= 1u64 << f }
+                        parts = "$parts,\"${FIELDS[f]}\":${d.numbers[f]}"
+                    }
+                    c.update("{\"id\":$id$parts}")
+                    model.insert(id, d)
+                    some.push((id, fields))
+                    all |= fields
+                    next += 1
+                }
+                if rng.below(4) == 0 {
+                    let d = Shown { text: "blue ".repeat(rng.below(300)), tag: "", numbers: ["1", "2"] }
+                    c.put(d.json(100_000 + next))
+                    model.insert(100_000 + next, d)
+                }
+                let _ = store.write(c, 256 << 20)?
+                log.append_move(store.records())
+                store.accept()
+                // The file is as long as the columns that it has, and it's written again unless it still waits in memory.
+                let due = if held || best != 0 { 0 } else { before.renewed }
+                for f in 0..2u64 { if all & ~best & (1u64 << f) != 0 && !before.new[f] { due += before.columns[f] } }
+                let (stay, go, swapped) = (0u64, 0u64, 0u64)
+                for (id, fields) in some {
+                    let more = fields & ~best
+                    let expected = more == 0 || room && spent >= due && more & fresh == 0
+                    if has_stayed(store, id)? != expected { std.test.fail_msg("document $id changed $fields, new values in $fresh, $spent spent of $due: expected to stay $expected") }
+                    if expected { stay += 1 } else { go += 1 }
+                    if expected && more != 0 { swapped += 1 }
+                }
+                let (bytes, docs) = (0u64, 0u64)
+                let after = sizes_of(store)?
+                for (id, size, n) in after.pieces { if !before.pieces.any({ x => x.0 == id }) { bytes += pages(size) + 2 * size; docs += n } }
+                known = [x.0 for x in after.pieces]
+                spent = if stay > 0 { 0 } else { spent + go * bytes / docs }
+                moved = if stay > 0 { 0 } else { moved + go }
+                held = stay > 0 && shared && room || stay == 0 && held
+                stayed += swapped
+                written += go
+                if rng.below(15) == 0 {
+                    store.settle()?
+                    log.clear()
+                    held = false
+                }
+            }
+            assert agrees(store, model)?
+            if life == 0 { continue }
+            // Whoever began before the last change goes on with the columns that there were, while others come and all segments are joined.
+            let (old, before) = (store.snapshot()?, model.clone())
+            defer Snapshot.close(move old)
+            let c = Batch.new()
+            let some = [id for id in 10_000..10_500u64]
+            rng.shuffle(mut some)
+            for id in some {
+                let d = model.get_cloned(id) ?? fail damaged("model")
+                d.numbers[1] = "${((std.num.parse_u64(d.numbers[1]) ?? 0) + 1) % 7}"
+                c.update("{\"id\":$id,\"stock\":${d.numbers[1]}}")
+                model.insert(id, d)
+            }
+            let _ = store.write(c, 256 << 20)?
+            store.accept()
+            assert old.agrees(before)? && agrees(store, model)?
+            let _ = store.merge(256 << 20)?
+            assert sizes_of(store)?.pieces.len() == 1 && old.agrees(before)? && agrees(store, model)?
+        }
+        assert written > 0 && joined > 0 && (stayed > 0) == room
+    } }
+}
+
+test "few changes in any order go into a column in layers, also past the entries that one thread makes at a time" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/dev/shm")?
+        let part = GROUPS_AT_ONCE * GROUP
+        let model: std.OrderedMap<u64, Shown> = std.OrderedMap.new()
+        {
+            let store = Store.open_logged("/data/db", [])?
+            defer Store.close(move store)
+            let b = Batch.new()
+            b.settings = .Some(Settings { searchable: ["text"], filterable: ["price", "stock"] })
+            for id in 0..part + 4000 {
+                let d = Shown { text: "red", tag: "", numbers: ["${if id % 8 == 0 { id / 8 % 40 } else { 1 }}", "${if id % 16 == 0 { id / 16 % 7 } else { 3 }}"] }
+                b.put(d.json(id))
+                model.insert(id, d)
+            }
+            let _ = store.write(b, 256 << 20)?
+            store.accept()
+            store.settle()?
+            {
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                assert s.segments() == 1
+                for name in FIELDS { assert !Column.open(s.segment(0).column_bytes(s.field(name) ?? 0) ?? []).is_flat() }
+            }
+            // The first ones are written anew. Once a column takes them it's in layers for the last time.
+            let (turn, stayed) = (0u64, false)
+            while !stayed {
+                assert turn < 40
+                let some: Vec<u64> = [turn * 1000 + rng.below(500), turn * 1000 + 500 + rng.below(500), 40_000 + turn * 600 + rng.below(600), part + turn * 100 + rng.below(100)]
+                rng.shuffle(mut some)
+                // The same one again, for which the last line counts.
+                if rng.below(2) == 0 { some.push(some[rng.below(4)]) }
+                let c = Batch.new()
+                for id in some {
+                    let (d, fields, parts) = (model.get_cloned(id) ?? fail damaged("model"), 1 + rng.below(3), "")
+                    for f in 0..2u64 {
+                        if fields & (1u64 << f) == 0 { continue }
+                        let many = [40u64, 7][f]
+                        d.numbers[f] = "${((std.num.parse_u64(d.numbers[f]) ?? 0) + 1 + rng.below(many - 1)) % many}"
+                        parts = "$parts,\"${FIELDS[f]}\":${d.numbers[f]}"
+                    }
+                    c.update("{\"id\":$id$parts}")
+                    model.insert(id, d)
+                }
+                let _ = store.write(c, 256 << 20)?
+                store.accept()
+                stayed = has_stayed(store, some[0])?
+                turn += 1
+            }
+            assert turn > 1 && agrees(store, model)?
+            store.settle()?
+        }
+        // Without the log there's only what the index has in its own files.
+        let store = Store.open_logged("/data/db", [])?
+        defer Store.close(move store)
+        assert agrees(store, model)?
+    }
+}
+
+test "few changes stay with their documents where there's no room or a column has so many values that swapping them is more work" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/dev/shm")?
+        let rng = std.rand.seeded(1)
+        for (changed, most, expected) in [(1u64, HOLDING, false), (8, HOLDING, true), (8, 0, false)] {
+            let store = Store.open_logged("/data/db$changed$most", [], false, .None, true, Holding.new(most))?
+            defer Store.close(move store)
+            let b = Batch.new()
+            b.settings = .Some(Settings { searchable: ["text"], filterable: ["price"] })
+            for id in 0..30_000u64 { b.put("{\"id\":$id,\"price\":${id % 1_100}}") }
+            let _ = store.write(b, 256 << 20)?
+            store.accept()
+            let stayed = false
+            for turn in 0..150u64 {
+                let c = Batch.new()
+                let some = [id for id in turn * changed..(turn + 1) * changed]
+                rng.shuffle(mut some)
+                for id in some { c.update("{\"id\":$id,\"price\":${(id + 300) % 1_100}}") }
+                let _ = store.write(c, 256 << 20)?
+                store.accept()
+                if has_stayed(store, turn * changed)? { stayed = true; break }
+            }
+            if stayed != expected { std.test.fail_msg("$changed at a time, room for $most: stayed $stayed") }
+        }
+    }
+}
+
+/// An index in which one document in three has a price that no other has, so that the price's column begins with who has one. `from` is
+/// where the column starts in the file at `path`, and `places` where its places do. `few` documents are just too few to be worth a new column.
+priv struct Thirds { path: str, from: u64, places: u64, few: u64 }
+
+priv fn Thirds.make(db: str, note: str) -> Thirds needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let store = Store.open_logged(db, [])?
+    defer Store.close(move store)
+    let b = Batch.new()
+    b.settings = .Some(Settings { searchable: ["text"], filterable: ["price"] })
+    for id in 0..27_000u64 { b.put(if id == 0 { "{\"id\":0,\"note\":\"$note\"}" } else if id % 3 == 1 { "{\"id\":$id,\"price\":$id}" } else { "{\"id\":$id}" }) }
+    let _ = store.write(b, 256 << 20)?
+    store.accept()
+    store.settle()?
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    let (field, first) = (s.field("price") ?? 0, s.segment(0))
+    let from = first.columns_start() + (first.column_span(field) ?? fail damaged("column")).0
+    let bytes = first.column_bytes(field) ?? []
+    let few = renewal_work(bytes) / rewriting_work(first.record_size() / first.docs.to_u64()) - 2
+    Thirds { path: segment_path(db, s.state.info.pieces[0].id), from, places: from + std.bytes.load_u64_le(bytes, 64), few }
+}
+
+test "few changes go with their documents for good where the column that would take them is damaged" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/dev/shm")?
+        // The first document gets longer until the column's head and its places have different sums. Otherwise the head's shows the damage.
+        let note = ""
+        let x = Thirds { path: "", from: 0, places: 0, few: 0 }
+        while x.from / SUMMED == x.places / SUMMED {
+            assert note.len() < 100_000
+            for _ in 0..150 { note.push("${rng.next()}") }
+            x = Thirds.make("/data/${note.len()}", note)?
+        }
+        // First whole, to see when the column takes them.
+        let turns = 0u64
+        for hurt in [false, true] {
+            let db = if hurt { "/data/${note.len()}" } else { "/data/whole" }
+            if hurt {
+                let bytes = std.sys.Fs.read(x.path)?
+                for i in 0..8 { bytes[x.places + i] = 0 }
+                std.sys.Fs.write(x.path, bytes)?
+            } else { let _ = Thirds.make(db, note)? }
+            let store = Store.open_logged(db, [], false, .None, true, Holding.new(HOLDING))?
+            defer Store.close(move store)
+            let (turn, most, stayed) = (0u64, if hurt { turns + 3 } else { 30 }, false)
+            // Every two documents exchange their prices, so that none goes away.
+            let pairs = x.few / 2
+            while turn < most && !stayed {
+                let lines: Vec<str> = []
+                for k in turn * pairs..(turn + 1) * pairs {
+                    let (a, b) = (k * 6 + 1, k * 6 + 4)
+                    lines.push("{\"id\":$a,\"price\":$b}")
+                    lines.push("{\"id\":$b,\"price\":$a}")
+                }
+                rng.shuffle(mut lines)
+                let c = Batch.new()
+                for line in lines { c.update(line) }
+                let _ = store.write(c, 256 << 20)?
+                store.accept()
+                stayed = has_stayed(store, turn * pairs * 6 + 1)?
+                turn += 1
+            }
+            assert stayed == !hurt
+            if !hurt { turns = turn }
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            for k in 0..turn * pairs {
+                let (a, b) = (k * 6 + 1, k * 6 + 4)
+                assert s.document(s.number("$a") ?? 0)? == .Some("{\"id\":$a,\"price\":$b}") && s.document(s.number("$b") ?? 0)? == .Some("{\"id\":$b,\"price\":$a}")
+            }
+        }
+        // The first ones went with their documents there too.
+        assert turns > 1
     }
 }

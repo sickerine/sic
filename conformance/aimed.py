@@ -18,7 +18,8 @@ compare.py tries everything in small indexes. These need many documents of one s
                with more than 65,536 documents, which it then loads at once, a wrong place in the later parts of a column.
     rivals     `distinct` on a field with several values, in small indexes with a few words that are typos, halves and joins of each other.
                A record that loses its place to another leaves its other values to the rest, and those tell which spellings are left when
-               it's ranked how near words are. Notices values taken from a record that isn't placed.
+               it's ranked how near words are. Notices values taken from a record that isn't placed. Some indexes have thousands of records,
+               most of them equal, for what's only done with whole groups.
 
 Each program starts with an empty folder of its own. The same seed gives the same documents, and the same searches in the same order.
 It ends with 1 if a program differs from Meilisearch or doesn't answer any more.
@@ -363,26 +364,36 @@ def numbers(p, r, args):
 
 
 def rivals(p, r, args):
+    common = ["proximity", "proximity exactness", "proximity sort", "sort proximity", "typo proximity wordPosition", "proximity typo exactness", "proximity attributeRank typo", "proximity wordPosition typo"]
     while True:
-        words, size = r.choice(["red map redmap reds mad re", "sun day sunday suns dry su", "red mad reds re"]).split(), args.documents or r.randint(5, 90)
-        text = lambda least, most: " ".join(r.choices(words, k=r.randint(least, most)))
-        values, several = 2 + size // r.choice([2, 4, 8]), r.choice([.3, .6, 1])
+        words = r.choice(["red map redmap reds mad re", "sun day sunday suns dry su", "red mad reds re"]).split()
+        # So many equal records are ranked as sets, not one by one. In a tenth of the indexes nearly all have one of two values, with their words
+        # far apart, and only a few have other values, or a word or two that the rest don't have.
+        filled = r.random() < .1
+        size = args.documents or (r.choice([5000, 6000, 9000]) if filled else r.randint(5, 90))
+        few = set(r.sample(range(size), min(size, r.randint(8, 90)))) if filled else range(size)
+        values, several, own = 2 + len(few) // r.choice([2, 4, 8]), r.choice([.3, .6, 1]), r.choice([1, 1, 2])
+        rest, gap = r.sample(words, len(words) - r.choice([1, 1, 2])), " " + "gone " * r.choice([0, 2, 8, 8])
+        text = lambda least, most, some=words, gap=" ": gap.join(r.choices(some, k=r.randint(least, most)))
 
         def document(i):
+            d = {"id": i, "n": r.randrange(3), "title": text(0, 5)}
+            if i not in few:
+                return d | {"body": text(3, 7, rest, gap), "g": r.randrange(own) if r.random() < .8 else [r.randrange(own), r.randrange(own)]}
             g = [r.randrange(values) for _ in range(r.choice([0, 2, 2, 3, 5]))] if r.random() < several else r.randrange(values)
-            return {"id": i, "n": r.randrange(3), "title": text(0, 5), "body": text(1, 5)} | ({"g": g} if r.random() < .88 else {})
+            return d | {"body": text(1, 5)} | ({"g": g} if r.random() < .88 else {})
 
-        rules = r.choice(["proximity", "proximity exactness", "proximity sort", "sort proximity", "typo proximity wordPosition", "proximity typo exactness", "proximity attributeRank typo", "proximity wordPosition typo"])
-        p.write("PATCH", "/indexes/i/settings", PATIENT | {"searchableAttributes": ["title", "body"], "filterableAttributes": ["g"], "sortableAttributes": ["n"], "rankingRules": ["words"] + rules.split(), "typoTolerance": {"minWordSizeForTypos": {"oneTypo": 3, "twoTypos": 5}}})
+        rules = ["words"] + r.choice(common).split()
+        p.write("PATCH", "/indexes/i/settings", PATIENT | {"searchableAttributes": ["title", "body"], "filterableAttributes": ["g"], "sortableAttributes": ["n"], "rankingRules": rules, "typoTolerance": {"minWordSizeForTypos": {"oneTypo": 3, "twoTypos": 5}}})
         p.write("POST", DOCUMENTS + "?primaryKey=id", [document(i) for i in range(size)])
-        for _ in range(40):
+        for _ in range(200 if filled else 40):
             yield
-            q = {"q": " ".join(r.choices(words, k=r.choice([2, 3, 3, 4, 5]))) + r.choice(["", " "]), "distinct": "g", "matchingStrategy": r.choice(["all", "all", "last"]), "showRankingScore": True, "attributesToRetrieve": ["id"], "limit": r.choice([1, 5, 12, 40, 100]), "offset": r.choice([0, 0, 0, 3])}
-            if r.random() < .7:
-                q["attributesToSearchOn"] = [r.choice(["title", "body", "body"])]
+            q = {"q": " ".join(r.choices(words, k=r.choice([2, 3, 3, 4, 5]))) + r.choice(["", " "]), "distinct": "g", "matchingStrategy": r.choice(["all", "all", "last"]), "showRankingScore": True, "attributesToRetrieve": ["id"], "limit": r.choice([12, 40] if filled else [1, 5, 12, 40, 100]), "offset": r.choice([0, 0, 0, 3])}
+            if r.random() < (.9 if filled else .7):
+                q["attributesToSearchOn"] = ["body" if filled else r.choice(["title", "body", "body"])]
             if "sort" in rules and r.random() < .5:
                 q["sort"] = [r.choice(["n:asc", "n:desc"])]
-            p.differ(q, [scored(a) for a in p.ask("POST", SEARCH, q)])
+            p.differ({"rankingRules": rules, "documents": size} | q, [scored(a) for a in p.ask("POST", SEARCH, q)])
         p.write("DELETE", "/indexes/i", None)
 
 
@@ -390,7 +401,7 @@ def main():
     kinds = {"distance": distance, "letter": letter, "uneven": uneven, "numbers": numbers, "rivals": rivals}
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("kind", choices=kinds)
-    parser.add_argument("programs", nargs="+", metavar="PROGRAM", help="Meilisearch 1.60.1, then those to compare with it")
+    parser.add_argument("programs", nargs="+", metavar="PROGRAM", help="Meilisearch 1.60.2, then those to compare with it")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--seconds", type=float, default=60, help="how long to ask once the first documents are in. New indexes in between count")
     parser.add_argument("--documents", type=int)

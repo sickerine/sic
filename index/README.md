@@ -39,6 +39,9 @@ store. A snapshot and its segment views must stay together with any cursors made
   merges a group of segments. Pass a `std.sync.WaitFlag` as the second argument to
   interrupt the merge when a write arrives. It returns false if interrupted or no
   group can merge. Document numbers and old snapshots stay valid.
+  An index of up to 100,000 documents ends up in one segment if there's memory for it. That copies all of it, so
+  `merge_with_room` can leave it out in short pauses, unless it has just got its first model and is written anew anyway.
+  In others no segment stays before a larger one.
   After ninefold growth, training samples live rows across every segment
   once the new sample fits at least four times as many rows as the last one.
   A sample has at most 200,000 rows, so after one of more than 50,000 only large merges learn again.
@@ -79,6 +82,7 @@ s.field(name: str) -> Option<u16>
 s.len() -> u64
 s.number(key: str) -> Option<u32>
 s.numbers(keys: [str]) -> Vec<Option<u32>>  // In request order, including duplicates and misses.
+s.sound_numbers(keys: [str]) -> Vec<Option<u32>> fails  // The same, but fails if anything that it goes by is damaged.
 s.key(doc: u32) -> Option<str>
 s.document(doc: u32) -> Option<str> fails { Error }
 Selection.new(names: [str]) -> Selection
@@ -137,6 +141,7 @@ and, if one of them took long, leave a note for another thread:
 ```blood
 s.expect_lists(words: [Postings], some: [u64], docs: [u32], positions: bool, counts: bool) -> bool
 s.expect_records(docs: [u32]) -> bool
+p.waits(s, docs: [u32]) -> bool                      // Only looks, at where these documents have the word.
 p.expect(s, n: u64, bits: [u64]) -> u64           // The word counts of rows with this word, and from which window on to call it again.
 ahead.reach(s, piece: u64, from: u32, rows: u64)     // A `LengthsAhead`: ranking goes on from this row of a segment.
 Store.hinting(store, sink: Sink<Upcoming>) -> Store  // Where the notes go. Without it nothing is said.
@@ -157,7 +162,7 @@ sixteenth of `--max-indexing-memory` for all indexes together, and no more than 
 ```blood
 s.df(word: str) -> u64
 s.adjacent(left: str, right: str, together: Option<Vec<u16>>, limit: u64 = std.u64.MAX) -> u64
-s.prefix(word: str, numbers: bool = true) -> Vec<str>
+s.prefix(word: str, numbers: bool = true, limited: bool = false) -> Vec<str>
 s.frequent_prefix(word: str, exact: [u16] = [], numbers: bool = true) -> bool
 s.typos(word: str, prefix: bool, max: u8, numbers: bool = true) -> Typos
 s.typo_postings(word: str, prefix: bool, max: u8, numbers: bool = true) -> Postings
@@ -167,13 +172,14 @@ s.prefix_postings(word: str, numbers: bool = true, how: Extensions = .Stored) ->
 s.opening_minimum() -> u64
 s.prefix_use(word: str, earlier: u64, common: () -> bool) -> Extensions
 s.positions(word: str, doc: u32) -> Vec<Position>
-s.starts(word: str, visit: (Window, [u64], [u64]) -> bool) -> bool
-s.field_starts(word: str) -> Option<FieldStarts>
+s.starts(word: str, finished: bool = false, visit: (Window, [u64], [u64]) -> bool) -> bool
+s.field_starts(word: str, finished: bool = false) -> Option<FieldStarts>
 FieldStarts.bitmap(s: Snapshot, w: Window, whole: bool = false) -> Vec<u64>
 s.replay(docs: [u32], word: str, prefix: bool, budget: u64, emit: (u32, u32, u16, u16, u32) -> ()) -> bool
 
 p.is_empty() -> bool
 p.summarized() -> bool
+p.nearly_stored() -> bool                          // With at most 4,096 rows left to lists.
 p.has_field_set() -> bool
 p.df() -> u64
 p.select(tag: u32)
@@ -205,7 +211,9 @@ p.tagged(s: Snapshot, w: Window, emit: (u32, u32, u16, u16) -> ())
 
 Pass normalized words. Zero frequency means absent. Prefix expansion excludes the exact word,
 in byte order, up to 1,000 other words except for indexed prefixes (up to four bytes with at
-least 100 words). `prefix_postings` includes the exact word and avoids allocating the list of
+least 100 words outside exact-only fields). With `limited` the same 1,000-word cap
+applies even to short prefixes. Use it when the query rules exclude enough spellings
+to rule out the indexed prefix. `prefix_postings` includes the exact word and avoids allocating the list of
 spellings. With `tagged`, the literal gets 0 and every extension gets 1. `adjacent` counts
 live documents containing the two words in order one position apart. In attribute mode
 it only requires both words to occur in one field. Counting stops at `limit`.
@@ -281,10 +289,13 @@ blocks without these facts.
 `frequent_prefix` answers the proximity rule. It counts distinct live spellings, including
 the literal, across the snapshot. A prefix qualifies at 100 spellings and at most four UTF-8 bytes.
 
-`summarized` tells the caller when a broad prefix has stored membership for the extensions.
+`summarized` tells the caller when a broad prefix has stored membership for the extensions. A segment stores a letter if the words that begin with
+it have 128 places between them, or 16 for each 64 rows of the segment if that's less, and nothing with fewer than 32 rows.
+Lists of segments without it are read beside the sets of the others, up to half as many rows as those have.
 `has_field_set` tells whether the first searchable field can be checked from the stored
 sets as well. The literal retains its own posting list. The writer samples the vocabulary
-to choose initial letters, then fills each set exactly as occurrences pass through the merge.
+to choose initial letters. An upload fills their sets from all its places before it writes the lists, and a join from the sets of its
+inputs, or exactly as occurrences pass through the merge.
 Dense maps use one bit per row. Sparse maps use 16-bit row numbers within pages of 65,536 rows.
 The writer budgets 16 bytes per row for initial letters and another two for common literals.
 The sets don't hold positions. The first read that needs them opens the extensions once, and the
@@ -312,7 +323,9 @@ their directory together are smaller than the plain list of low row numbers.
 For some common short words, `starts` gives the documents where the literal occurs at
 position zero in any field. A second bitmap narrows these to possible whole-field matches.
 Check the field and word count before ranking. Return false from the callback to stop early.
-If a segment with the word lacks the maps, `starts` returns false without calling the visitor.
+Segments that lack the maps have few documents with the word, or had no room for them. There its list is read once
+instead, for up to 4,096 documents in all, and for a finished word for up to a sixteenth of its documents. With more, or
+if no segment has the maps, `starts` returns false without calling the visitor.
 For individual windows, `field_starts` checks coverage once and returns the
 list or none. On the same snapshot, `list.bitmap(s, w)` reads starts and
 `list.bitmap(s, w, true)` reads the possible whole-field matches.
@@ -447,29 +460,37 @@ can skip that work. Merges copy the live vector rows in document order.
 ## Stored documents and shared tables
 
 Each row can be read on its own. A compact list of lengths locates it in the
-segment. On the first substantial write the index learns a document model
-from a bounded sample. Smaller writes use the codec without a learned model. From 512 documents
+segment. A document may have any fields. If the model hasn't seen them together,
+its record [lists them](../documents/README.md#record-layout). On the first substantial write the index learns a document model
+from a bounded sample. Smaller writes use the codec without a learned model, and so do files of fewer than 512 documents
+each, however many of them go into one segment. From 512 documents
 and 512 KB of them on, `merge` learns one if it may take its time (`full`, and `learn` is `.First`). Then their segments are
-written with it, by a join or, if nothing is left to join, one by one. Only those of an index that can filter by
-`_geojson` stay as they are, for they are never joined. `snapshot.learns(memory)`
+written with it, by a join or, if nothing is left to join, one by one. `snapshot.learns(memory)`
 tells that learning is due, so that a caller can wait until nothing has been written for a moment. It takes seconds, but
 ends within a few hundredths of one when the flag is set. If the process ends meanwhile, however that comes, the next one tries
 again, but after three times in a row none does ([joining.blood](joining.blood)): learning may be what it's killed for. Segments
 are joined all the same.
 The immutable model file belongs to the generation and all its segments.
 
-A segment has a checksum of each 16 KB of it. A join compares all it copies and fails with
+A segment has a checksum of each 16 KB of it. The manifest and log keep the checksum of the segment's
+end, including those checksums, so opening the wrong file fails even when its number and size match.
+A join compares all it copies and fails with
 the segment's number and the damaged place, so damage never gets into a new segment. The
 damaged one is left out of joins until the index is opened anew, and the others are joined. Opening
 one compares its end, the checksums themselves and the starts of its directories, not the rest:
-that would mean reading the whole index. Searches don't compare anything, so a damaged segment
-can still give wrong answers or end the server. Shared files and the manifest have one checksum each.
+that would mean reading the whole index. Searches compare only the documents they show: each has a
+checksum, and of a long one with the wanted fields near its start only the blocks with these are read and compared. So a damaged
+segment can still give wrong answers or end the server. Shared files and the manifest have one checksum each.
 The lists beside exact vectors (near.blood) end with one too, but it only shows that the file belongs
 to the segment: nothing compares it with the rest. A changed byte there can hide a vector. It can't
 change a score, because those come from the vectors in the segment, and a join makes the lists anew.
 
+The manifest and whole log records name a single numbered `.bits` file for removed rows and list the
+rows removed since it was written. Each segment with removals has a bit per row. A new file and its
+directory entry are synced before either the manifest or the log can name it. See [removed.blood](removed.blood).
+
 One number says how all files of a folder are written, `FORMAT` in [manifest.blood](manifest.blood). It goes up with every
-change to a file that the version before can't read, and is in the file `VERSION`, in the title of the log and in the checksum of a
+change to a file that the version before can't read, and is in the file `VERSION`, in the title of the log and in each
 manifest. A folder, a snapshot or an index with another number isn't opened, and the documents have to be loaded again. The
 titles within the files only tell what kind they are: a segment ends in `SIC.S9.6`, or in `SIC.N9.6` if its keys are numbers.
 
@@ -498,11 +519,16 @@ Vectors of clients pass from file to file a megabyte at a time, and aren't count
 them are the lists beside them. So with 1 GB of memory, a million vectors of 384 numbers settle in one segment.
 
 Use `store.merge_with_room(memory, bell) { bytes => ... }?` to check disk space
-before writing. Returning false postpones the job. The estimate covers the larger
+before writing. After a no it asks for a smaller group, and if there's none left
+the job waits. The estimate covers the larger
 of the output with a new manifest and the unfinished segment with its temporary
 streams. Training uses the size of the new model. Both include a 10% allowance.
 Compression and other writers can still change what fits. A failed write or
-merge releases its unpublished files before returning `no_space_left_on_device`.
+`merge` releases its unpublished files before returning `no_space_left_on_device`.
+With `join_for`, a waiting batch can start as soon as the mappings and files are
+closed. The caller gives the temporary names in `Abandoned` to a disk worker to
+remove. If space runs short, the writer finishes that cleanup before trying again.
+The next open removes any temporary files left by a process exit.
 
 The largest segment in a group must cost at most four times the rest of the group
 together. A few edits can therefore merge with one another while leaving a large

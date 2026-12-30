@@ -1,0 +1,140 @@
+namespace sic.index
+
+// A whole manifest, on disk or in the log, names at most one file of removed rows. For each part in
+// order it has a bit per row, in little-endian u64s. The manifest lists the rows removed since, also
+// for a segment that wasn't there then. A delta in the log applies to the bits already in memory.
+
+@derive(std.Json)
+struct Removals { id: u64, hash: u64, parts: Vec<Removed> }
+
+@derive(std.Json)
+struct Removed { id: u64, docs: u32, count: u32 }
+
+fn bits_path(dir: str, id: u64) -> str { "$dir/$id.bits" }
+
+/// Bytes of a new file and how many rows would have to be named without one. A join may have
+/// carried the same removals into a segment under a new number.
+fn Manifest.removal_cost(m: Manifest) -> (u64, u64) {
+    let (bytes, rows) = (0u64, 0u64)
+    for p in m.pieces {
+        if p.removed == 0 { continue }
+        bytes += 8 * p.dead.len()
+        let count = 0u32
+        if m.bits is .Some(file) {
+            if file.parts.find_index({ x => x.id == p.id }) is .Some(k) { count = file.parts[k].count }
+        }
+        rows += p.removed.to_u64().saturating_sub(count.to_u64())
+    }
+    (bytes, rows)
+}
+
+// A short list of rows costs less than rewriting every bit. Allow a small commit in the log
+// to name a few more, so one removal in a small index doesn't require any syncs of its own.
+fn Manifest.whole(mut m: Manifest, dir: str, log: bool) -> str needs { std.sys.Fs } fails { Error } {
+    let (bytes, rows) = m.removal_cost()
+    if bytes == 0 { m.bits = .None }
+    let anew = rows * 9 > std.num.max(bytes / 12, if log { 4096u64 } else { 0u64 })
+    if anew {
+        let out = std.bytes.Bytes.with_capacity(bytes)
+        let parts: Vec<Removed> = []
+        for p in m.pieces {
+            if p.removed == 0 { continue }
+            parts.push(Removed { id: p.id, docs: p.docs, count: p.removed })
+            for word in p.dead { out.push_u64_le(word) }
+        }
+        let id = m.next
+        match try write_part(bits_path(dir, id), out) {
+            .Ok(_) => {
+                m.bits = .Some(Removals { id, hash: std.hash.wyhash(out, id), parts })
+                m.next += 1
+            },
+            // On a full disk the log still has room of its own, so that documents can be deleted.
+            .Err(e) => {
+                if !log || e.code != "no_space_left_on_device" { fail e }
+                // It can have its name already, and the next file gets the same number.
+                let _ = try std.sys.Fs.remove(bits_path(dir, id))
+                anew = false
+            },
+        }
+    }
+    if !anew && rows > 0 {
+        let before = Manifest.new()
+        before.bits = m.bits.clone()
+        for p in m.pieces { before.pieces.push(p.without_bits()) }
+        before.read_bits(dir)?
+        for i in 0..m.pieces.len() {
+            let p = m.pieces[i]
+            if p.removed == before.pieces[i].removed { continue }
+            let lost: Vec<u32> = []
+            if !p.lost_since(before.pieces[i], mut lost, true) { fail damaged("removed rows") }
+            m.later.push(Lost { id: p.id, rows: move lost })
+        }
+    }
+    let maps: Vec<Vec<u64>> = []
+    for p in mut m.pieces { maps.push(std.mem.replace(mut p.dead, [])) }
+    let text = std.json.encode(m)
+    for i in 0..m.pieces.len() { m.pieces[i].dead = std.mem.replace(mut maps[i], []) }
+    m.later = []
+    text
+}
+
+fn Piece.without_bits(p: Piece) -> Piece {
+    Piece { id: p.id, bytes: p.bytes, hash: p.hash, docs: p.docs, first: p.first, last: p.last, removed: 0, dead: [], model: p.model, gone: p.gone, fitted: p.fitted }
+}
+
+// Load only segments that still belong to this generation.
+priv fn Manifest.read_bits(mut m: Manifest, dir: str) needs { std.sys.Fs } fails { Error } {
+    let .Some(file) = m.bits else { return }
+    let path = bits_path(dir, file.id)
+    let map = map_file(path)?
+    defer unmap(move map)
+    let bytes: [u8] = map.view_of()
+    if std.hash.wyhash(bytes, file.id) != file.hash { fail damaged("removed rows in $path") }
+    let at = 0u64
+    for x in file.parts {
+        let n = (x.docs.to_u64() + 63) / 64
+        if at + n * 8 > bytes.len() { fail damaged("removed rows in $path") }
+        if m.pieces.find_index({ p => p.id == x.id }) is .Some(i) {
+            if m.pieces[i].docs != x.docs { fail damaged("removed rows in $path") }
+            m.pieces[i].dead = [std.bytes.load_u64_le(bytes, at + k * 8) for k in 0..n]
+            m.pieces[i].removed = x.count
+        }
+        at += n * 8
+    }
+    if at != bytes.len() { fail damaged("removed rows in $path") }
+}
+
+fn Manifest.restore_rows(mut m: Manifest, dir: str) needs { std.sys.Fs } fails { Error } {
+    let counts: Vec<u32> = [p.removed for p in m.pieces]
+    for p in mut m.pieces { p.removed = 0 }
+    m.read_bits(dir)?
+    for x in m.later {
+        let i = m.pieces.find_index({ p => p.id == x.id }) ?? fail damaged("removed rows")
+        m.pieces[i].mark_rows(x.rows)?
+        m.pieces[i].removed += x.rows.len().to_u32()
+    }
+    m.later = []
+    for i in 0..counts.len() { if counts[i] != m.pieces[i].removed { fail damaged("removed rows") } }
+    m.check_rows()?
+}
+
+fn Piece.mark_rows(mut p: Piece, rows: [u32]) fails { Error } {
+    if rows.is_empty() { return }
+    let words = (p.docs.to_u64() + 63) / 64
+    if p.dead.is_empty() { p.dead = Vec.filled<u64>(words, 0) }
+    if p.dead.len() != words { fail damaged("removed rows") }
+    for row in rows {
+        if row >= p.docs { fail damaged("removed rows") }
+        p.dead[row.to_u64() >> 6] |= 1u64 << (row & 63).to_u64()
+    }
+}
+
+fn Manifest.check_rows(m: Manifest) fails { Error } {
+    for p in m.pieces {
+        let n = 0u64
+        for word in p.dead { n += word.popcount() }
+        if n != p.removed.to_u64() || (!p.dead.is_empty() && p.dead.len() != (p.docs.to_u64() + 63) / 64) { fail damaged("removed rows") }
+        let tail = p.docs.to_u64() & 63
+        if tail != 0 && !p.dead.is_empty() && p.dead[p.dead.len() - 1] >> tail != 0 { fail damaged("removed rows") }
+    }
+}

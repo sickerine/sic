@@ -14,27 +14,34 @@ priv const SLOW: u64 = 1_000_000_000
 const MOST_WAITING: u64 = 16 * 1024 * 1024
 
 /// A webhook that's to be told about tasks.
-struct Notice { hook: Hook, lines: str }
+struct Notice { hook: Hook, lines: str, bytes: u64 }
 
-/// What webhooks are still to be told. Each is called by one thread at a time, which tells it all that came up meanwhile,
-/// and one thread is always left to those that aren't slow. So webhooks that don't answer keep no other waiting.
-struct Calls {
-    /// At most one for each webhook.
-    waiting: Vec<Notice> = []
-    calling: Vec<str> = []
-    slow: Vec<str> = []
+struct Pending {
+    uid: str
+    bytes: u64 = 0
+    batches: std.VecDeque<Notice> = std.VecDeque.new()
 }
 
-/// Adds lines for a webhook. False if too much waits for it already.
+/// Each webhook is called by one thread at a time. One thread is always left to those that aren't slow.
+struct Calls {
+    waiting: Vec<Pending> = []
+    calling: Vec<str> = []
+    slow: Vec<str> = []
+    missed: u64 = 0
+}
+
+/// Keep the destination and headers of each batch, even if the webhook changes before the call.
 fn Calls.add(mut c: Calls, hook: Hook, lines: str) -> bool {
-    for n in mut c.waiting {
-        if n.hook.uid != hook.uid { continue }
-        if n.lines.len() >= MOST_WAITING { return false }
-        n.hook = hook.clone()
-        n.lines.push(lines)
-        return true
+    let bytes = lines.len() + hook.url.len() + hook.headers.encode().len()
+    if bytes > MOST_WAITING { return false }
+    let i: u64 = 0
+    while i < c.waiting.len() && c.waiting[i].uid != hook.uid { i += 1 }
+    if i == c.waiting.len() {
+        c.waiting.push(Pending { uid: hook.uid.clone() })
     }
-    c.waiting.push(Notice { hook: hook.clone(), lines: lines.clone() })
+    if c.waiting[i].bytes + bytes > MOST_WAITING { return false }
+    c.waiting[i].batches.push_back(Notice { hook: hook.clone(), lines: lines.clone(), bytes })
+    c.waiting[i].bytes += bytes
     true
 }
 
@@ -42,10 +49,17 @@ fn Calls.add(mut c: Calls, hook: Hook, lines: str) -> bool {
 fn Calls.next(mut c: Calls) -> Option<Notice> {
     let slow: u64 = c.calling.count({ u => c.slow.contains(u) })
     for i in 0..c.waiting.len() {
-        let uid: str = c.waiting[i].hook.uid.clone()
+        let uid: str = c.waiting[i].uid.clone()
         if c.calling.contains(uid) || (slow + 1 >= CALLERS && c.slow.contains(uid)) { continue }
+        let pending = c.waiting.remove(i) ?? return .None
+        let n = pending.batches.pop_front() ?? return .None
+        // Give every webhook a turn even when the first few always have more to say.
+        if pending.batches.len() > 0 {
+            pending.bytes -= n.bytes
+            c.waiting.push(move pending)
+        }
         c.calling.push(uid)
-        return .Some(c.waiting.remove(i) ?? return .None)
+        return .Some(move n)
     }
     .None
 }
@@ -64,12 +78,27 @@ fn Engine.notify(e: Engine, endings: [Ending]) needs { std.sys.Fs, std.Log } fai
     let uids: Vec<u32> = [x.uid for x in endings]
     uids.sort()
     let lines: str = ""
-    Shared.with_mutex(e.ledger.queue) { mut q =>
-        for u in uids { if q.find(u) is .Some(i) { lines.push("${q.show(q.rows[i])?}\n") } }
+    let fits: bool = Shared.with_mutex(e.ledger.queue) { mut q =>
+        for u in uids {
+            if q.find(u) is .Some(i) {
+                let line = q.show(q.rows[i])?
+                if lines.len() + line.len() + 1 > MOST_WAITING { return false }
+                lines.push(line)
+                lines.push("\n")
+            }
+        }
+        true
     }
     for hook in hooks {
-        let told: bool = Shared.with_mutex(e.calls) { mut c => c.add(hook, lines) }
-        if !told { std.Log.error("The webhook ${hook.uid} isn't told of ${uids.len()} tasks: it's too far behind.") }
+        let missed: Option<u64> = Shared.with_mutex(e.calls) { mut c =>
+            if fits && c.add(hook, lines) { return .None }
+            c.missed += uids.len()
+            .Some(c.missed)
+        }
+        if missed is .Some(total) {
+            std.Log.error("Webhook ${hook.uid} missed ${uids.len()} tasks at the 16 MiB limit. All webhooks have missed $total task notifications at this limit since startup.")
+            continue
+        }
         // If there's no room, all threads are about to look anyway.
         e.notices.with { c => { let _ = c.try_send(()) } }
     }

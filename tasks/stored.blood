@@ -39,7 +39,7 @@ pub fn PackedDocuments.write(mut p: PackedDocuments, fd: std.os.Fd, lines: [u8])
         put_u32(mut out, head, piece_sum(out[head..]))
         at = end
     }
-    write_all_at(fd, p.written, out)?
+    write_patiently(fd, p.written, out) catch { x => fail from_io(x) }
     p.plain += lines.len()
     p.written += out.len()
     p.written
@@ -59,6 +59,41 @@ pub fn PackedDocuments.finish(p: PackedDocuments, fd: std.os.Fd) needs { std.sys
 }
 
 fn is_packed(bytes: [u8]) -> bool { bytes.len() >= MARK.len() && bytes[..MARK.len()] == MARK }
+
+/// Documents as the log has them with their task: if they're packed, `plain` is how long they're unpacked, and otherwise 0.
+struct Bundle { bytes: std.bytes.Bytes, plain: u32 }
+
+/// Fewer bytes than this aren't worth to be packed: the disk writes whole pages of 4 KB.
+priv const WORTH_PACKING: u64 = 1 << 10
+
+/// A changed document of which only a few fields come takes fewer bytes than this, on average.
+priv const FEW_FIELDS: u64 = 128
+
+/// Packs documents for the log if a few fields of `changed` documents are all there is, as most of what a new price writes is
+/// what was sent. Whole documents would cost a load up to a fifth more, and a segment packs them right after. They also stay as
+/// they are, and this gives nothing, if packing wouldn't save an eighth.
+fn pack_changes(documents: [u8], changed: u64) -> Vec<u8> {
+    if documents.len() >= WORTH_PACKING && documents.len() / FEW_FIELDS < changed {
+        let packed: Vec<u8> = []
+        let n: u64 = std.compress.gzip.compress_level_with_scratch_into(documents, 1, mut std.compress.deflate.CompressScratch.new(), mut packed)
+        if n <= documents.len() - documents.len() / 8 { return packed }
+    }
+    []
+}
+
+priv fn as_bytes(x: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(x.len())
+    b.push_bytes(x)
+    b
+}
+
+/// The documents. Never more of them than the log says.
+fn Bundle.open(move b: Bundle) -> std.bytes.Bytes fails { Error } {
+    if b.plain == 0 { return b.bytes }
+    let documents: Vec<u8> = std.compress.gzip.decompress(b.bytes, b.plain.to_u64()) catch { _ => fail damaged_documents() }
+    if documents.len() != b.plain.to_u64() { fail damaged_documents() }
+    as_bytes(documents)
+}
 
 /// A file of documents that's read from the front to the back.
 struct Stored {
@@ -212,15 +247,18 @@ pub fn stored_documents(path: str) -> std.bytes.Bytes needs { std.sys.Fs, std.ta
 
 /// The documents of tasks, for an index to load. For those that the log has, `logged` tells the task by the path that a file
 /// would have.
-layer StoredFiles(read: Shared<Mutex<Stored>>, sampled: Shared<Mutex<Stored>>, queue: Shared<Mutex<Queue>>, logged: Map<str, u32>, course: Shared<Mutex<Course>>): sic.index.Files needs { std.sys.Fs, std.tasks.Tasks } {
+layer StoredFiles(read: Shared<Mutex<Stored>>, sampled: Shared<Mutex<Stored>>, queue: Shared<Mutex<Queue>>, logged: Map<str, u32>, course: Shared<Mutex<Course>>, far: Shared<std.sync.Atomic<u64>>): sic.index.Files needs { std.sys.Fs, std.tasks.Tasks } {
     fn size(path: str) -> u64 fails { sic.index.Error } {
-        if logged.get_cloned(path) is .Some(uid) { return Shared.with_mutex(queue) { mut q => match q.find(uid) { .Some(i) => q.rows[i].body.to_u64(), .None => 0 } } }
+        if logged.get_cloned(path) is .Some(uid) { return Shared.with_mutex(queue) { mut q => match q.find(uid) { .Some(i) => q.plain_size(q.rows[i]) catch { e => fail for_index(e) }, .None => 0 } } }
         stored_size(path) catch { e => fail for_index(e) }
     }
     fn read(path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 fails { sic.index.Error } {
         let n: u64 = Shared.with_mutex(read) { mut s => s.read_any(queue, logged, path, at, size, mut out) catch { e => fail for_index(e) } }
         // What the log has isn't in the total. It's little, and small ones may be read twice.
-        if !logged.contains(path) { Shared.with_mutex(course) { mut c => c.go(n) } }
+        if !logged.contains(path) {
+            let parts = Shared.with_mutex(course) { mut c => c.go(n) }
+            Shared.with(far) { x => x.store(parts, .Relaxed) }
+        }
         n
     }
     fn sample(path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 fails { sic.index.Error } {
@@ -232,8 +270,8 @@ priv fn Stored.read_any(mut s: Stored, queue: Shared<Mutex<Queue>>, logged: Map<
     needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let .Some(uid) = logged.get_cloned(path) else { return s.read(path, at, size, mut out)? }
     if s.path != path {
-        let body: std.bytes.Bytes = Shared.with_mutex(queue) { mut q => match q.find(uid) { .Some(i) => q.body(q.rows[i])?, .None => std.bytes.Bytes.new() } }
-        s = Stored { path: path.clone(), piece: body.view_of().to_vec() }
+        let body: Option<Bundle> = Shared.with_mutex(queue) { mut q => match q.find(uid) { .Some(i) => .Some(q.body(q.rows[i])?), .None => .None } }
+        s = Stored { path: path.clone(), piece: match move body { .Some(b) => Bundle.open(move b)?.into_vec(), .None => [] } }
     }
     let from: u64 = std.num.min(at, s.piece.len())
     let to: u64 = std.num.min(s.piece.len(), from + size)

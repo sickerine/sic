@@ -19,7 +19,6 @@ import copy
 import hashlib
 import http.client
 import json
-import math
 import os
 import random
 import re
@@ -31,7 +30,7 @@ import threading
 import time
 from pathlib import Path
 
-from both import Server
+from both import Server, named_files
 
 AT_ONCE = 10_000
 
@@ -72,7 +71,16 @@ class Run:
         return next((self.folder / "data/indexes").iterdir())
 
     def manifest(self):
-        return json.loads((self.index() / "manifest").read_bytes()[:-8])
+        # The first commits can still be in the log alone when the last task ends.
+        path = self.index() / "manifest"
+        until = time.monotonic() + self.server.PATIENCE
+        while True:
+            try:
+                return json.loads(path.read_bytes()[:-8])
+            except FileNotFoundError:
+                if time.monotonic() >= until or self.server.process.poll() is not None:
+                    raise
+                time.sleep(0.05)
 
     def tasks(self):
         return {t["uid"]: t for t in self.server.ask("GET", "/tasks?limit=1000")[1]["results"]}
@@ -179,8 +187,8 @@ class Run:
     def left_over(self):
         """Files that nothing needs, once it's quiet."""
         m, folder, data = self.manifest(), self.index(), self.folder / "data"
-        named = {p["id"] for p in m["pieces"]} | {a["id"] for a in m["assets"]}
-        extra = [p.name for p in folder.iterdir() if p.name != "manifest" and not (p.name.split(".")[0].isdigit() and int(p.name.split(".")[0]) in named)]
+        named = named_files(m)
+        extra = [p.name for p in folder.iterdir() if p.name not in ("manifest", "known") and not (p.name.split(".")[0].isdigit() and int(p.name.split(".")[0]) in named)]
         extra += [str(p.relative_to(data)) for p in (data / "files").iterdir()]
         extra += [p.name for p in data.iterdir() if p.name not in self.options.expected]
         if extra:
@@ -322,7 +330,8 @@ def main():
             time.sleep(r.random() * 1.5)
         else:
             # A folder that was just copied can take less time than the first one.
-            model, until = run.manifest()["trained_for"], time.monotonic() + r.random() * learned if kind == "learning" else math.inf
+            model = run.manifest()["trained_for"]
+            until = time.monotonic() + (r.random() * learned if kind == "learning" else run.server.PATIENCE)
             while learned and run.manifest()["trained_for"] == model and time.monotonic() < until:
                 time.sleep(0.002)
             if kind == "joining":

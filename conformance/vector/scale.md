@@ -6,7 +6,7 @@ orjson, h5py, safetensors, tokenizers and faiss-cpu. All embeddings and
 judgments stay local.
 
 ```sh
-blood build --release sic.embedders.main -o "$work/vector"
+blood build --release sic.programs.embedders.main -o "$work/vector"
 python3 -B conformance/vector/corpus.py "$work/glove" "$glove_h5"
 python3 -B conformance/vector/corpus.py "$work/titles" "$model_dir" "$works"/*.ndjson
 python3 -B conformance/vector/scale.py "$work/g100" 100 --source "$work/glove" --n 1183514

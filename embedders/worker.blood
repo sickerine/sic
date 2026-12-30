@@ -1,0 +1,127 @@
+namespace sic.embedders
+
+/// Both built-in models have this many numbers in a vector.
+pub const WIDTH: u64 = 384
+
+/// The frame covers the path and the text. Bound the text separately so even a crowd of
+/// long multilingual questions cannot make both processes do the same expensive work.
+pub const MOST_TEXT: u64 = 2048
+
+/// The high bit of the path length marks a list of little-endian piece numbers.
+pub const PIECES: u32 = 0x8000_0000
+
+/// Maximum payload including the model path.
+pub const MOST_BYTES: u64 = 65536
+
+/// How many texts can be in the encoder at once.
+pub const CONNECTIONS: u64 = 16
+
+/// The server's own snapshot carries a handle, never taken from the user's environment.
+pub const WORKER: str = "SIC_INTERNAL_ENCODER"
+
+/// The thread waiting for shutdown also owns the encoder. It lends one stream per text,
+/// keeping the deadline until the stream comes back, even while all callers are blocked.
+pub enum Notice {
+    Stop { signal: std.sys.Signal }
+    Ask { reply: std.sync.Sink<std.os.Fd>, budget: u64, slots: u64 }
+    Back { fd: std.os.Fd, good: bool }
+}
+
+/// Gives up a notice when the server is stopping.
+pub fn Notice.drop(move n: Notice) needs { std.sys.Fs } {
+    match move n {
+        .Stop { .. } => ()
+        .Ask { reply, .. } => { std.sync.Sink.close(reply); std.sync.Sink.release(move reply) }
+        .Back { fd, .. } => std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+/// Sends ownership with the notice. A closed channel may still have a sender in a worker thread.
+pub fn post(s: std.sync.Sink<Notice>, move n: Notice) needs { std.sys.Fs } {
+    match s.send(move n) {
+        .Ok(_) => ()
+        .Err(.Full(n)) => Notice.drop(move n)
+        .Err(.Closed(n)) => Notice.drop(move n)
+    }
+}
+
+priv fn stream(s: std.sync.Sink<Notice>, budget: u64, slots: u64) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let answer = std.sync.Channel.new<std.os.Fd>(1)
+    // If the send beat our timeout by a moment, the loan already exists. Return it unused.
+    defer std.sync.Channel.close_drain(move answer) { move fd => post(s, .Back { fd: move fd, good: true }) }
+    post(s, .Ask { reply: answer.sink(), budget, slots })
+    match answer.recv_timeout(250_000_000) {
+        .Ok(found) => .Some(move found)
+        .Err(_) => .None
+    }
+}
+
+priv fn request(fd: std.os.Fd, name: str, text: [u8], kind: u32) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    let packet = std.bytes.Bytes.with_capacity(8 + name.len() + text.len())
+    packet.push_u32_le((name.len() + text.len()).to_u32())
+    packet.push_u32_le(name.len().to_u32() | kind)
+    packet.push_str(name)
+    packet.push_bytes(text)
+    if (try std.sys.Fs.write_all(fd, packet)).is_err() { return .None }
+    let bytes = std.bytes.Bytes.with_capacity(WIDTH * 4)
+    while bytes.len() < WIDTH * 4 {
+        if (std.sys.Fs.read_some(fd, mut bytes) ?? 0) == 0 { return .None }
+    }
+    if bytes.len() != WIDTH * 4 { return .None }
+    .Some([std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4)) for i in 0..WIDTH])
+}
+
+// Only the short borrow of the sender is exclusive. Let simultaneous callers take turns,
+// but never wait for a missing or stale handle.
+priv fn sender(key: u64) -> Option<std.sync.Sink<Notice>> {
+    for _ in 0..32 {
+        if std.hot.try_with_box<std.sync.Sink<Notice>, std.sync.Sink<Notice>>(key, { s => s.share() }) is .Some(s) { return .Some(move s) }
+    }
+    .None
+}
+
+fn accelerated(key: u64, name: str, text: str, model: sic.embed.Encoder, loading: bool) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if key == 0 { return .None }
+    if text.len() <= MOST_TEXT {
+        return send_text(key, name, std.bytes.of_str(text), 0, if text.len() < 256 { 250_000_000 } else { 2_000_000_000 }, 1)
+    }
+    if !loading { return .None }
+    // Tokenize before borrowing a stream. Neither the unused tail nor the
+    // tokenizer's scratch buffers travel to the other process.
+    let ids = model.document_ids(std.bytes.of_str(text))
+    let bytes = std.bytes.Bytes.with_capacity(ids.len() * 4)
+    for id in ids { bytes.push_u32_le(id) }
+    let slots = 1 + ids.len().saturating_sub(1) / MOST_TEXT
+    // The longest multilingual documents took about 0.12 ms per piece.
+    // Give them ten times that in addition to the ordinary document deadline.
+    send_text(key, name, bytes, PIECES, 2_000_000_000 + ids.len() * 1_200_000, slots)
+}
+
+priv fn send_text(key: u64, name: str, text: [u8], kind: u32, budget: u64, slots: u64) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if name.len() + text.len() > MOST_BYTES { return .None }
+    let .Some(s) = sender(key) else { return .None }
+    defer std.sync.Sink.release(move s)
+    let .Some(fd) = stream(s, budget, slots) else { return .None }
+    let reply = request(fd, name, text, kind)
+    post(s, .Back { fd: move fd, good: reply is .Some(_) })
+    reply
+}
+
+test "a short answer from the encoder gives the text back to the server, a complete answer keeps every bit" {
+    provide { std.sys.Host } {
+        let packet = std.bytes.Bytes.new()
+        for i in 0..WIDTH { packet.push_u32_le((i.to_f32() - 200.0f32).to_bits()) }
+        for n in [0u64, 1, 4, packet.len() - 1, packet.len()] {
+            let (server, encoder) = std.sys.Unix.pair()?
+            defer std.sys.Fs.close_quiet(move server)
+            defer std.sys.Fs.close_quiet(move encoder)
+            std.sys.Fs.write_all(encoder, packet.view_range(0, n))?
+            std.sys.Net.shutdown_write(encoder)?
+            let result = request(server, "model", std.bytes.of_str("an example"), 0)
+            if n != packet.len() { assert result is .None; continue }
+            let .Some(row) = result else { assert false; return }
+            assert row.len() == WIDTH
+            for i in 0..WIDTH { assert row[i].to_bits() == (i.to_f32() - 200.0f32).to_bits() }
+        }
+    }
+}
