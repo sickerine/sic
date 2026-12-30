@@ -100,8 +100,9 @@ Then ask for both words and meaning with `POST /indexes/{uid}/search`:
 | a search, with the defaults | **3.76 ms** | 5.79 ms | 6.34 ms |
 | searches a second, 16 clients | 3,456 | 2,805 | 6,626 |
 | a search that finds at least 90% | **3.76 ms** | 178 ms | 17.0 ms |
+| searches a second at 90%, 16 clients | **1,557** | 86.3 | 368 |
 
-<sub>Right results: how many of the 20 nearest papers are among the first 20 hits. sic nightly.26, Meilisearch 1.60.2 and Elasticsearch 9.5.5, all with the same vectors and files in memory, without the time to make a question's vector. On the public NYTimes set they find 95.6%, 87.2%, 79.9% with 6,712, 3,515, 8,757 searches a second. [Everything measured](bench/vectors.md)</sub>
+<sub>Right results: how many of the 20 nearest papers are among the first 20 hits. sic nightly.26, Meilisearch 1.60.2 and Elasticsearch 9.5.5, all with the same vectors and files in memory, without the time to make a question's vector. The searches a second at 90% come from short batches, those with the defaults from runs of ten seconds. On the public NYTimes set they find 95.6%, 87.2%, 79.9% with 6,712, 3,515, 8,757 searches a second. [Everything measured](bench/vectors.md)</sub>
 <!-- end -->
 
 [How good the answers to questions are](bench/retrieval.md) · [What the model costs, and other languages](embedders/README.md#what-the-built-in-models-cost)

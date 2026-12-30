@@ -238,9 +238,9 @@ def meaning():
     engines = ("sic", "meilisearch", "elasticsearch")
     steady = [all["sustained"]["papers"]["summary"][e] for e in engines]
 
-    def alone(goal):
-        """The time of a search with one client, in the setting with the least work that finds so many."""
-        return [next(s["1"]["p50_ms"] for s in all["searches"] if s["store"].startswith(e + "-") and s["mode"] == "vector" and goal in s["goals"]) for e in engines]
+    def reached(goal, clients="1", value="p50_ms"):
+        """What was measured in the setting with the least work that finds so many, the time of a search with one client by default."""
+        return [next(s[clients][value] for s in all["searches"] if s["store"].startswith(e + "-") and s["mode"] == "vector" and goal in s["goals"]) for e in engines]
 
     def row(name, values, more, unit=""):
         mine, *others = values
@@ -248,9 +248,10 @@ def meaning():
     public = [all["sustained"]["nyt"]["summary"][e] for e in engines]
     return "\n\n".join([
         table(["by meaning, 1 million papers", *(ENGINES[e] for e in engines)],
-              [row("right results, with the defaults", [s["equal_question_percent"] for s in steady], True, "%"), row("a search, with the defaults", alone("default"), False, " ms"),
-               row("searches a second, 16 clients", [s["qps"] for s in steady], True), row("a search that finds at least 90%", alone("90"), False, " ms")]),
-        f"<sub>Right results: how many of the 20 nearest papers are among the first 20 hits. {versions(all, *engines)}, all with the same vectors and files in memory, without the time to make a question's vector. On the public NYTimes set they find "
+              [row("right results, with the defaults", [s["equal_question_percent"] for s in steady], True, "%"), row("a search, with the defaults", reached("default"), False, " ms"),
+               row("searches a second, 16 clients", [s["qps"] for s in steady], True), row("a search that finds at least 90%", reached("90"), False, " ms"),
+               row("searches a second at 90%, 16 clients", reached("90", "16", "qps"), True)]),
+        f"<sub>Right results: how many of the 20 nearest papers are among the first 20 hits. {versions(all, *engines)}, all with the same vectors and files in memory, without the time to make a question's vector. The searches a second at 90% come from short batches, those with the defaults from runs of ten seconds. On the public NYTimes set they find "
         + ", ".join(f"{number(s['equal_question_percent'])}%" for s in public) + " with " + ", ".join(number(s["qps"]) for s in public) + " searches a second. [Everything measured](bench/vectors.md)</sub>"])
 
 
