@@ -23,6 +23,7 @@ In a pause it would join all it has and learn from that, whatever subjects it is
 If the disk has less than --room (60) GB left, it stops before taking another group. If it's stopped, the same command
 goes on: what was downloaded stays, and what sic has taken isn't sent again. Each file of the snapshot has to have as many
 records as its manifest says, or it's fetched again, and in the end the store has to have as many papers as all these files together.
+`plan` in WORK/store/grow.json names the papers and how they're cut into uploads. A store that was begun with another plan is refused.
 
 In the end it waits until nothing is left to join. WORK/load.txt and WORK/store/grow.json tell how the load went, after each group with what the store
 would have for the whole snapshot, by the bytes of the files so far: papers differ too much to go by their number. WORK/sample has 1,000 papers of
@@ -30,7 +31,7 @@ each group as they were sent, for all_searches.py. large.py compares versions in
 
 It needs the internet, Linux and Python 3.8. All 465 million papers are 675 GB to download.
 """
-import argparse, glob, gzip, json, multiprocessing, os, random, shutil, signal, sys, time, urllib.request
+import argparse, glob, gzip, hashlib, json, multiprocessing, os, random, shutil, signal, sys, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -177,33 +178,40 @@ def main():
     share = lambda some: packed(files) / packed(some)
     picked, (server, known) = chosen(listed, a.every), program(a.sic, work)
     if a.sorted:
-        plan = json.loads((a.sorted / "plan.json").read_text())
-        if sorted(plan["order"]) != list(range(len(plan["files"]))) or counted(plan["files"]) != counted(picked):
+        cut = json.loads((a.sorted / "plan.json").read_text())
+        if sorted(cut["order"]) != list(range(len(cut["files"]))) or counted(cut["files"]) != counted(picked):
             raise SystemExit("other papers were sorted than these: --every has to be the same")
-        picked = [plan["files"][i] for i in plan["order"]]
-        for file in a.sorted.glob("*.ndjson"):
-            shutil.copy(file, sample)
+        picked = [cut["files"][i] for i in cut["order"]]
     whole = groups(picked)
     expected = counted(picked)
     names = [[f"{i:04}-{n:04}.ndjson.zst" for n in range(len(group))] if a.sorted else
              [f"{i:04}-{n:04}.ndjson.gz" for n in range(max(1, counted(group) // 100_000))] for i, group in enumerate(whole)]
     print(f"snapshot of {listed['date']}: {sum(map(len, whole)):,} files, {sum(map(counted, whole)):,} records, "
           f"{sum(map(packed, whole)) / 1e9:.1f} GB packed, {len(whole)} groups", flush=True)
+    # A store tells its uploads apart by their numbers only. Those of another plan would count as sent.
+    plan = f"{expected:,} papers in {sum(map(len, names)):,} uploads, {hashlib.sha256(json.dumps([names, whole]).encode()).hexdigest()[:16]}"
+    run = Run(str(store))
+    state = run.state
+    begun = state.get("plan")
+    if (store / "data").exists() and begun != plan:
+        raise SystemExit(f"{store} was begun with another plan ({begun or 'it has no name'}) than this ({plan}): load into a new WORK")
     rested = store / "at-rest.json"
     if rested.exists() and (work / "load.txt").exists():
         saved = json.loads(rested.read_text())
         if saved["documents"] != expected or saved.get("succeeded") != sum(map(len, names)):
             raise SystemExit("the saved load doesn't account for every file and paper")
     else:
-        run = Run(str(store))
-        state = run.state
         for name in ("starts", "loaded", "files", "packed"):
             state.setdefault(name, 0)
         state["starts"] += 1
+        state["plan"] = plan
+        run.save()
         # A power cut can leave a sorted group with all its names but only part of its contents.
         for path in papers.iterdir():
-            if path.suffix == ".new" or int(path.name) < state["loaded"] or a.sorted:
+            if path.suffix == ".new" or int(path.name) < state["loaded"] or a.sorted or begun != plan:
                 shutil.rmtree(path)
+        for file in a.sorted.glob("*.ndjson") if a.sorted else ():
+            shutil.copy(file, sample)
         todo = [(i, group) for i, group in enumerate(whole) if i >= state["loaded"] and not (papers / f"{i:04}").exists()]
         fetching = NEW.Process(target=fetch, args=(todo, papers, a.fetchers, a.ahead, a.files and str(a.files.resolve()), a.keep, sample, a.sorted and str(a.sorted.resolve())))
         fetching.start()
