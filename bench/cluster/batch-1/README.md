@@ -1,0 +1,63 @@
+# Batch 1: is a candidate as good as its base, and what do searches cost at 93 million papers
+
+Six jobs for sic (https://github.com/sickerine/sic), each a file with its cores, memory, hours and SU at the top. They stop themselves, leave nothing on the node, use public data only and never start another job. Commits are whole hashes that are on GitHub.
+
+| | job | decides | cores, GB | hours | SU at most, each | likely | when |
+|---|---|---|---:|---:|---:|---:|---|
+| 1 | `1-check.sh NEW BASE` | may this commit go into the next nightly | 8, 20 | 1.5 | 9.8 | 3, with two loads 6 | for each candidate |
+| 1b | `1b-count.sh NEW BASE 10 [SEARCHES]` | does a change make these searches cheaper or dearer, with the same replies. Loads nothing | 4, 16 | 0.75 | 3.1 | 1 | for each count that waits |
+| | `… NEW BASE 93 [SEARCHES]` | the same among 93 million papers | 4, 32 | 1.25 | 8 | 4 | |
+| 2 | `2-random.sh HASH SEED` | does it answer anything differently from Meilisearch 1.60.2 | 8, 20 | 1.25 | 8.2 | 7 | once a nightly, a new SEED each time |
+| 3 | `3-load93.sh HASH` | the size of all of OpenAlex in the closed format; makes the store for 4 | 16, 32 | 2.5 | 31 | 20 | once, when the commit is named (31 December, evening) |
+| 4 | `4-survey93.sh NEW BASE` | which search is mended next, and what got dearer only at this size | 8, 48 | 1.75 | 18.4 | 11 | when searches changed |
+| 5 | `5-first465.sh NEW BASE STORE` | which searches among all 464.8 million papers miss 50 ms, and what joining the segments changes | 8, 48 | 2.5 | 26.2 | 13 | twice: before and after the segments are joined |
+
+**There's no daily number.** Whatever is worth running goes out when it's ready, at most 100 SU an hour altogether. SU are reckoned as 0.75 for a core and hour with 2 GB and 0.14 for each further GB and hour. "Likely" is reckoned from earlier loads and searches there, not measured.
+
+## Before
+`SHARE` is lasting storage, `OPENALEX` the folder with the 103 files of 10,300,310 papers, `NODE` the node's own disk if neither `$SLURM_TMPDIR` nor `$TMPDIR` is. All are exported and whole paths. Where there's internet, in this folder:
+
+    ./fetch.sh NEW BASE && sbatch 1-check.sh NEW BASE
+
+`fetch.sh` only downloads. The first job that needs a commit builds it, with Clang 16 and `lld` as before, and keeps the program in `$SHARE/sic-batch`. Without Slurm the same files run with `bash`.
+
+**Before anything is loaded: `./stores.sh`.** It lists every finished store under `$SHARE` with its format and papers, and links those of 10.3 and 93 million papers where the jobs look. A store of 93,036,792 papers in format 8 was made with nightly.29 on 30 December. If it's still there, it isn't loaded again. If it's gone, please say so: another load costs up to 31 SU, and that's the lead's word.
+
+## First, small: 4 SU
+In this order, each read before the next one starts. The last one waits for job 3.
+
+| | right is |
+|---|---|
+| `MINUTES=5 CASES=10 sbatch --time=00:30:00 2-random.sh BASE 1` | `RIGHT: … 0 new differences`, nothing under "broke off", nine kinds |
+| `TRY=yes sbatch --time=00:40:00 1-check.sh BASE BASE --load` | first line `GOOD`: the same program against itself, 200,000 papers loaded twice |
+| `FIRST=200 sbatch --time=00:30:00 4-survey93.sh BASE BASE` | `200 searches: +0.0…% instructions together`, all replies the same |
+
+If a try says anything else, please send its output and start nothing more of that job.
+
+## Then
+1. **2**, before the release of nightly.31: `2-random.sh 258ee76bff151634feb472b985f27b27178cecb1 31`.
+2. **1b, the first count that waits,** if `stores.sh` shows the store in format 8: `sbatch --mem=32G --time=01:15:00 1b-count.sh e8d8a5ca925b9e7ef98841d9548c5d12e1f93cd6 911dbc8c2a58f3d510a3266eb033db9862472c1c 93 searches/hunt-years.json`. Decides whether distinct by year goes into nightly.32 as it is.
+3. **1**, once alone: `1-check.sh 258ee76bff151634feb472b985f27b27178cecb1 7163247a03c0b48276957b0289929139dfa50d16`. It says what the joined state costs against nightly.30, and leaves a store of 10.3 million papers in each format, 6 GB each. NOT GOOD is a likely answer.
+4. **1b and 1** for all else, any number side by side. If the lead says that a format changed under its old number, delete its folder in `$SHARE/sic-batch/stores` first.
+5. **3** once the lead names the commit, then **4**. **2** again for each nightly: `… HASH SEED large` and `… random` are the older kinds.
+
+## All 464.8 million papers, right after 2: from the separate 1,000
+`5-first465.sh` asks 200 searches of a copy on the node, so it needs the store's size and 10 GB more there, some 340 GB. It never starts sic on the store itself.
+
+    H=93407ca11f19ccf2ff94b6ec8b6c067c847f41c1 B=7163247a03c0b48276957b0289929139dfa50d16; ./fetch.sh $H $B
+    W=$SHARE/sic-oa/load-…                   # the load's folder. When the load has ended and nothing runs on it:
+    ./keep.sh $W/store $W-before             # seconds, no room: links that stay as they are. Then the segments of $W/store may be joined
+    sbatch 5-first465.sh $H $B $W-before
+    sbatch 5-first465.sh $H $B $W/store      # once `load.txt` is there, so nothing is left to join and nothing runs on it
+
+- If `keep.sh` says NOT COPIED, the storage can't link. Then the first of the two jobs has to have ended before anything is joined.
+- If the load already joined everything, there's no state before: one job is enough. Please say so.
+- **First, small,** if `stores.sh` shows a store of 10.3 or 93 million papers in format 8: the same job on that one, `MINUTES=65 sbatch --time=01:15:00 5-first465.sh $H $B STORE`, at most 13.1 SU, likely 5. The times and counts are smaller there, nothing else differs.
+- **At most 52.4 SU for both, likely 26.** Right is a result without MISSING and with all replies the same. $W-before can go when both have ended.
+
+## What comes back
+The output of each job is its result, at most 50 lines. All else is in `$SHARE/sic-batch/results`: every count, the 100 dearest searches (`dearest.tsv`), and each difference from Meilisearch as a small file that `compare.py --replay` runs again.
+
+- **NOT GOOD** isn't a failed job. It means over 1% more instructions for a kind of search or for loading, over 5% for one search, another reply, or more read when cold.
+- **NO ANSWER, NOT STARTED, NOT BUILT, MISSING** are. Please don't send such a job again before somebody has read why. After MISSING, jobs 1b and 4 go on where it stopped.
+- **Times mean nothing here,** only counts, bytes and rounds. If others use the node's disk, the rounds are missing and it says so.
