@@ -183,7 +183,7 @@ def fetch():
 
 
 # The nightly whose program was weighed for load.json, after its other numbers.
-SIZED = "nightly.30"
+SIZED = "nightly.32"
 
 
 def short():
