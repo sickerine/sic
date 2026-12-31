@@ -1,0 +1,150 @@
+namespace sic.index
+
+/// Every file of these folders, with what's in it.
+priv fn files_in(dirs: [str]) -> Vec<(str, u64)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(str, u64)> = []
+    for dir in dirs { for x in std.sys.Fs.list(dir)? { out.push(("$dir/${x.name}", std.hash.wyhash(std.sys.Fs.read("$dir/${x.name}")?, 0))) } }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+priv fn room_of(dirs: [str]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = 0u64
+    for dir in dirs { n += contents(dir)?.1 }
+    n
+}
+
+priv fn begin_from(like: str, dir: str, row: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    for x in std.sys.Fs.list(like)? { let _ = std.sys.Fs.copy_file("$like/${x.name}", "$dir/${x.name}")? }
+    begin_slice(dir, row)?
+}
+
+/// Changes some documents of a store and of what it should have.
+priv fn change_some(mut r: std.rand.Rng, store: Store, mut own: std.OrderedMap<str, str>, text: bool, name: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let b = Batch.new()
+    for i in 0..1 + r.below(60) {
+        let n = r.below(90)
+        let key = if text && n % 5 == 0 { "t$n" } else { "W$n" }
+        if r.below(4) == 0 { b.delete(key); let _ = own.remove(key); continue }
+        let json = "{\"id\":\"$key\",\"text\":\"red $name $i\"${if n % 3 == 0 { ",\"more\":$i" } else { "" }}}"
+        b.put(json)
+        own.insert(key, json)
+    }
+    let _ = store.write(b, 4 << 20)?
+}
+
+priv fn counts_right(store: Store, all: std.OrderedMap<str, str>) -> bool needs { std.sys.Fs } fails { Error } {
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    let more = 0u64
+    for (_, json) in all.entries() { if json.contains("\"more\"") { more += 1 } }
+    let found = 0u64
+    for (name, count) in s.distribution() { if name == "more" { found = count } else if name != "_vectors" && count != all.len() { return false } }
+    found == more && s.df("red") >= all.len()
+}
+
+test "slices with the same documents and with deletions become what the last of them say, also after a full disk, and stay as they are" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+        let text = r.below(2) == 0
+        {
+            let like = Store.open("/like")?
+            defer Store.close(move like)
+            let b = Batch.new()
+            b.primary = .Some("id")
+            b.put("{\"id\":\"W1\",\"text\":\"red sample\",\"more\":1}")
+            let _ = like.write(b, 4 << 20)?
+        }
+        let (parts, dirs): (Vec<str>, Vec<str>) = ([], ["/like"])
+        let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+        let before = 0u64
+        for k in 0..2 + r.below(4) {
+            begin_from("/like", "/s$k", k * 500)?
+            let store = Store.open("/s$k")?
+            defer Store.close(move store)
+            let own: std.OrderedMap<str, str> = std.OrderedMap.new()
+            for turn in 0..(if r.below(5) == 0 { 0u64 } else { 1 + r.below(6) }) {
+                change_some(mut r, store, mut own, text, "$k $turn")?
+                if r.below(3) == 0 { let _ = store.merge(4 << 20)? }
+            }
+            assert stored(store, own)?
+            for (key, json) in own.entries() { all.insert(key.clone(), json.clone()) }
+            before += own.len()
+            parts.push("/s$k")
+            dirs.push("/s$k")
+        }
+        let was = files_in(dirs)?
+        // First on a disk that gets full while they're copied or while the new files are written.
+        let used = room_of(dirs)?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + 1 + r.below(used) })
+        let tried = provide { OneName } { try join_slices("/full", parts) }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        if tried is .Err(e) { assert e.code == "no_space_left_on_device" }
+        std.sys.Fs.remove_tree("/full")?
+        assert files_in(dirs)? == was
+        let gone = if r.below(2) == 0 { provide { OneName } { join_slices("/all", parts)? } } else { join_slices("/all", parts)? }
+        assert gone == before - all.len()
+        for round in 0..4 {
+            let store = Store.open("/all")?
+            defer Store.close(move store)
+            assert stored(store, all)?
+            assert counts_right(store, all)?
+            change_some(mut r, store, mut all, text, "after $round")?
+            assert stored(store, all)?
+            if round > 0 { while store.merge(4 << 20)? { } }
+            assert stored(store, all)?
+            assert counts_right(store, all)?
+        }
+        assert files_in(dirs)? == was
+    }
+}
+
+/// The nearest document to each axis from `from` on, and how near.
+priv fn nearest_of(dir: str, from: u64, n: u64) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { Error, sic.vector.Error } {
+    let store = Store.open(dir)?
+    defer Store.close(move store)
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    let out: Vec<str> = []
+    for axis in from..from + n {
+        let query = Vec.filled<f32>(384, 0.0f32)
+        query[axis] = 1.0f32
+        let near = sic.vector.Search.new(query, 1)
+        s.search_lists("e", mut near, s.len(), []) { _ => true }?
+        for h in near.results(.None) { out.push("$axis ${s.key(h.doc)} ${h.score}") }
+    }
+    out
+}
+
+test "slices whose sample had no vectors yet find the same ones together" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        {
+            let like = Store.open("like")?
+            defer Store.close(move like)
+            let b = Batch.new()
+            b.primary = .Some("id")
+            b.settings = .Some(built_in())
+            let _ = like.write(b, 4 << 20)?
+        }
+        let want: Vec<str> = []
+        for k in 0..2 {
+            begin_from("like", "s$k", k * 1000)?
+            {
+                let store = Store.open("s$k")?
+                defer Store.close(move store)
+                let b = Batch.new()
+                for i in 0..100 { b.put(generated_row(k * 100 + i, k * 100 + i)) }
+                let _ = store.write(b, 4 << 20)?
+            }
+            for x in nearest_of("s$k", k * 100, 100)? { want.push(x.clone()) }
+        }
+        let said = match try join_slices("all", ["s0", "s1"]) { .Ok(_) => "", .Err(e) => e.message.clone() }
+        if said != "" { std.test.fail_msg("refused: $said") }
+        let got = nearest_of("all", 0, 200)?
+        let other = 0u64
+        let first = ""
+        for i in 0..std.num.min(got.len(), want.len()) { if got[i] != want[i] { other += 1; if first == "" { first = "${want[i]} became ${got[i]}" } } }
+        if other > 0 || got.len() != want.len() { std.test.fail_msg("$other of ${want.len()} differ, ${got.len()} found, the first: $first") }
+    }
+}
