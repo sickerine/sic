@@ -59,6 +59,7 @@ pub fn Engine.work(e: Engine, long: u64 = LONG_REST, room: (u64) -> bool) needs 
                 true
             },
         }
+        e.let_go_kept()
         if again {
             since = std.sys.Clock.now()
             quiet = .Some(since)
@@ -68,6 +69,7 @@ pub fn Engine.work(e: Engine, long: u64 = LONG_REST, room: (u64) -> bool) needs 
                 if (Shared.with_mutex(e.busy) { mut b => b.over }) { return }
                 e.tidy_up(f, room)
                 e.free_replaced(f)
+                e.let_go_kept()
                 if (e.has_spare_log() || e.ledger.has_old()) && !f.wait_timeout(e.quiet()) {
                     // The next load makes itself another.
                     let _ = e.ledger.drop_old()
@@ -235,7 +237,8 @@ fn Engine.rest(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool, chore: C
             std.Log.error("Making an index safe: ${x.message}")
             e.leave_the_disk()
         }
-        if e.is_joining() { continue }
+        // Learning takes all the memory.
+        if e.is_joining() && (chore == .Learning || chore == .Whole) { continue }
         let held = Shared.with_mutex(e.shelf) { mut s => s.held_store(dir) }
         if move held is .Some(store) {
             defer sic.index.Store.close(move store)
@@ -354,6 +357,19 @@ fn Engine.thin_out(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, std.sys.C
         let more: bool = overdue || memory > LITTLE
         let outgrown: bool = snap.learns(memory, e.options.broke_down, e.may_learn(dir, .Little, more))
         let small: bool = outgrown && snap.scattered(memory, e.options.broke_down) > 0
+        // A small index can learn on the join thread. The next batch can already use the old model.
+        if e.learning_memory() > 0 && !snap.needs_trim(memory, SEGMENTS) {
+            sic.index.Snapshot.close(move snap)
+            return
+        }
+        if small && !overdue && e.options.memory >= 2 * sic.index.STUDY && e.upload_waits() {
+            let started = try e.begin_join(store, dir, .Learning, room, memory)
+            if !(started is .Ok(false)) {
+                sic.index.Snapshot.close(move snap)
+                let _ = started?
+                return
+            }
+        }
         // One that's about to learn would write anew what's joined before.
         let aside = try { if overdue || outgrown { false } else { e.thin_aside(store, dir, snap, room)? } }
         if outgrown || overdue { e.give_up_join(.Some(dir)) }
@@ -385,8 +401,10 @@ enum Until { Done, Once, Few }
 priv fn Engine.merge(e: Engine, store: sic.index.Store, dir: u32, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, chore: Chore, more: bool = false, until: Until = .Done)
     needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
     if e.crowded() || e.lacks_room(.Some(dir)) { return }
-    // One may be out for another index. Nobody asks for room while something else is joined.
-    e.clear_way()
+    // Beside a join of whichever index others are made, but nothing is learned.
+    if chore == .Whole || e.may_learn(dir, chore, more) != .Never { e.clear_way() }
+    let beside: bool = e.is_joining()
+    let memory: u64 = if beside { std.num.min(memory, e.options.memory - std.num.max(sic.index.BESIDE, e.learning_memory())) } else { memory }
     let mark = e.desk.set(dir)
     defer mark.clear()
     loop {
@@ -406,6 +424,11 @@ priv fn Engine.merge(e: Engine, store: sic.index.Store, dir: u32, memory: u64, b
             yes
         }, mut files, e.options.broke_down, chore != .Little, more, e.may_learn(dir, chore, more), chore == .Whole, { => false })
         if !files.is_empty() { e.leave_files(move files) }
+        // What there's no room for beside a join is made after it, and its end wakes the worker.
+        if beside && (fits == .Some(false) || fits == .Some(true) && result is .Err(x) && x.code == FULL) {
+            Shared.with_mutex(e.aside) { mut a => a.full = true }
+            return
+        }
         // Somebody else may take the room after a yes. To begin again at once would only fill the disk once more.
         if !learns && fits == .Some(true) && result is .Err(x) && x.code == FULL {
             e.put_off(dir, std.num.max(lacking, last), std.sys.Clock.now() + AGAIN)
@@ -475,8 +498,19 @@ priv fn Engine.forget_waits(e: Engine, dir: u32) {
     }
 }
 
-/// Whether there's room for so many bytes, if need be without files that nobody needs any more.
+/// Whether there's room for so many bytes and for what goes on beside the worker: a join with what batches write meanwhile, and a log that's
+/// written anew. Some of that may be there already, so while a join is out a no only says that this has to wait for its end.
 fn Engine.asks(e: Engine, bytes: u64, room: (u64) -> bool) -> bool needs { std.sys.Fs } {
+    let (out, full): (Option<u64>, bool) = Shared.with_mutex(e.aside) { mut a => if a.dir.is_some() { (.Some(a.peak + MEANWHILE), a.full) } else { (.None, false) } }
+    if full { return false }
+    let log: u64 = if e.is_rewriting() { e.ledger.size().1 } else { 0 }
+    let yes: bool = e.asks_for(bytes + (out ?? 0) + log, room)
+    if !yes && out.is_some() { Shared.with_mutex(e.aside) { mut a => a.full = true } }
+    yes
+}
+
+/// The same for all of it together, if need be without files that nobody needs any more.
+priv fn Engine.asks_for(e: Engine, bytes: u64, room: (u64) -> bool) -> bool needs { std.sys.Fs } {
     // The files still occupy space. If the first reservation fails, finish removing them before putting the join off.
     let waiting = e.has_abandoned()
     if room(bytes) { return true }
@@ -1064,12 +1098,12 @@ priv fn Engine.opened(e: Engine, g: Group, mut r: Result) -> (Entry, std.json.Va
 }
 
 /// Writes to an index that will have these settings and completes the vectors of its documents.
-fn write_filled(store: sic.index.Store, batch: sic.index.Batch, settings: std.json.Value, lenient: Lenient, asked: Shared<Mutex<sic.embedders.Tally>>, o: Options) -> sic.index.Change needs { sic.index.Files, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { sic.index.Error } {
+fn write_filled(store: sic.index.Store, batch: sic.index.Batch, settings: std.json.Value, lenient: Lenient, asked: Shared<Mutex<sic.embedders.Tally>>, o: Options, reserved: u64 = 0) -> sic.index.Change needs { sic.index.Files, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { sic.index.Error } {
     let s = store.snapshot()?
     let (before, fields): (sic.index.Settings, Vec<(str, u64)>) = (s.settings().to_owned(), s.distribution())
     sic.index.Snapshot.close(move s)
     let f = Filler.new(before, batch.settings ?? before, settings, lenient, fields, o.models()) catch { x => fail sic.index.Error { code: x.code, message: x.why } }
-    store.write_with(batch, o.memory) { chunk => try f.fill(chunk, asked) }?
+    store.write_with(batch, o.memory - reserved, { chunk => try f.fill(chunk, asked) }, f.keeps_vectors())?
 }
 
 priv fn Engine.lenient(e: Engine) -> Lenient { if e.features().ignore_embedder_failure { Lenient { texts: true, vectors: true } } else { e.options.lenient } }
@@ -1087,7 +1121,7 @@ priv fn Engine.commit(e: Engine, store: sic.index.Store, batch: sic.index.Batch,
     defer Shared.release(move far)
     let course = Shared.new_mutex(e.desk.course(filed))
     defer Shared.release_mutex(move course)
-    let change = provide { StoredFiles(read, sampled, queue, logged, course, far) } { write_filled(store, batch, settings, e.lenient(), e.asked, e.options) catch { x => fail about(entry.uid, x) } }
+    let change = provide { StoredFiles(read, sampled, queue, logged, course, far) } { write_filled(store, batch, settings, e.lenient(), e.asked, e.options, e.learning_memory()) catch { x => fail about(entry.uid, x) } }
     let written: u64 = 0
     for o in change.outcomes { written += o.documents }
     let grew: bool = written > 0 && 2 * change.documents.saturating_sub(entry.documents) >= written

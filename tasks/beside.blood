@@ -12,8 +12,8 @@ const BESIDE_MOST: u64 = 48
 const LARGE_FROM: u64 = 3
 const FEW_SMALL: u64 = 4
 
-/// How much room there has to be besides, for what batches write until such a join is over. The disk is only asked while none is out,
-/// for on ext4 a no takes all the room there is for a moment. With less room the worker joins by itself, between batches.
+/// How much room there has to be besides, for what batches write until such a join is over. With less room the worker joins by itself,
+/// between batches.
 const MEANWHILE: u64 = 128 << 20
 
 /// A join that's out, and what became of it.
@@ -24,6 +24,9 @@ linear struct Aside {
     /// Which opening of the index it's about.
     opening: u64 = 0
     pile: sic.index.Pile = .Small
+    /// How much room it may take, and whether there wasn't enough for anything else besides. That isn't asked again before it's over.
+    peak: u64 = 0
+    full: bool = false
     /// Of the one that's out.
     signs: Vec<Signs>
     /// Not begun yet, or done.
@@ -75,7 +78,7 @@ fn Engine.join_next(e: Engine) needs { std.sys.Fs, std.tasks.Tasks } {
     }
     let .Some((c, dir)) = move next else { return }
     let mark = e.desk.set(dir)
-    let end = provide { std.tasks.PoolTasks, sic.index.AtMost(1) } { try c.join() }
+    let end = provide { std.tasks.PoolTasks, sic.index.AtMost(1), Patient(e.asking) } { try c.join() }
     mark.clear()
     Shared.with_mutex(e.aside) { mut a =>
         if end is .Err(x) { a.failed = .Some(x.clone()) }
@@ -89,13 +92,20 @@ fn Engine.join_next(e: Engine) needs { std.sys.Fs, std.tasks.Tasks } {
 /// Whether a join is out, of this index or any.
 fn Engine.is_joining(e: Engine, dir: Option<u32> = .None) -> bool { Shared.with_mutex(e.aside) { mut a => a.dir.is_some() && (dir is .None || a.dir == dir) } }
 
+/// While one thread learns, the next writer gets half the budget. Both keep some memory past the end of a run.
+fn Engine.learning_memory(e: Engine) -> u64 {
+    Shared.with_mutex(e.aside) { mut a => if a.dir.is_some() && a.pile == .Learning { e.options.memory / 2 } else { 0u64 } }
+}
+
 /// Begins one for an index with many small segments. False if there's nobody for it or nothing that it can do.
-priv fn Engine.begin_join(e: Engine, store: sic.index.Store, dir: u32, pile: sic.index.Pile, room: (u64) -> bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
+fn Engine.begin_join(e: Engine, store: sic.index.Store, dir: u32, pile: sic.index.Pile, room: (u64) -> bool, memory: u64 = sic.index.BESIDE) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
     let free: bool = Shared.with_mutex(e.aside) { mut a => a.hands && a.dir is .None && !a.refused }
     if !free || e.is_tight() || e.crowded() || e.lacks_room(.Some(dir)) || e.options.memory < 2 * sic.index.BESIDE { return false }
     // It stays open until the join is over.
     let .Some(opening) = Shared.with_mutex(e.shelf) { mut s => s.keep_open(dir) } else { return false }
-    let found = provide { std.tasks.PoolTasks, sic.index.AtMost(1) } { try store.beside(pile, sic.index.BESIDE, e.options.broke_down) { bytes =>
+    let peak: u64 = 0
+    let found = provide { std.tasks.PoolTasks, sic.index.AtMost(1) } { try store.beside(pile, memory, e.options.broke_down) { bytes =>
+        peak = bytes
         let yes = e.asks(bytes + MEANWHILE, room)
         // There may still be room for a small one.
         if !yes { if pile == .Large { e.rest_from_large() } else { e.note_tight() } }
@@ -112,6 +122,8 @@ priv fn Engine.begin_join(e: Engine, store: sic.index.Store, dir: u32, pile: sic
         a.dir = .Some(dir)
         a.opening = opening
         a.pile = pile
+        a.peak = peak
+        a.full = false
         a.signs.push_linear(Signs { stops: c.stopper(), over: Shared.new(std.sync.WaitFlag.new()) })
         a.waiting.push_linear(move c)
     }
@@ -161,6 +173,8 @@ priv fn Engine.take_joined(e: Engine) -> Option<(sic.index.Copying, u32, bool, O
         }
     }
     let .Some((c, dir, opening, failed)) = move found else { return .None }
+    // What it took is known now, and its inputs may go.
+    e.forget_room()
     let same: bool = Shared.with_mutex(e.shelf) { mut s =>
         s.joined = .None
         s.opening(dir) == .Some(opening)
@@ -214,10 +228,10 @@ fn Engine.make_way(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
     e.note_tight()
 }
 
-/// Lets the join that's out end, of whichever index, before the worker asks for room and joins something itself. A large one would take
+/// Lets the join that's out end, of whichever index, before the worker learns a model, which takes all the memory. A large one would take
 /// too long and is given up.
 fn Engine.clear_way(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
-    if !(Shared.with_mutex(e.aside) { mut a => a.dir.is_some() && a.pile == .Large }) { return e.finish_join() }
+    if !(Shared.with_mutex(e.aside) { mut a => a.dir.is_some() && a.pile != .Small }) { return e.finish_join() }
     e.give_up_join()
     e.rest_from_large()
 }
@@ -257,10 +271,10 @@ fn Engine.thin_aside(e: Engine, store: sic.index.Store, dir: u32, snap: sic.inde
 /// goes on has them removed when the log has enough for that.
 priv const CALM: u64 = 2_000_000_000
 
-/// Removes the files that joins beside the batches have replaced, once it's calm.
-fn Engine.free_replaced(e: Engine, bell: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+/// Removes the files that joins beside the batches have replaced, once it's been `calm` for so long. Tests don't wait for that.
+fn Engine.free_replaced(e: Engine, bell: std.sync.WaitFlag, calm: u64 = CALM) needs { std.sys.Fs, std.sys.Clock, std.Log } {
     let full: Vec<u32> = Shared.with_mutex(e.shelf) { mut s => [n for n in s.numbers() if s.has_replaced(n)] }
-    if full.is_empty() || e.crowded() || bell.wait_timeout(CALM) { return }
+    if full.is_empty() || e.crowded() || bell.wait_timeout(calm) { return }
     for dir in full {
         if bell.is_set() { return }
         if (try e.settle_index(dir)) is .Err(x) {

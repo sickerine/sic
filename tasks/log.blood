@@ -121,7 +121,7 @@ fn Log.open(path: str, shown: Option<str> = .None, mark: u64 = 1) -> Log needs {
     let blank: bool = {
         let rest = std.bytes.Bytes.new()
         while START + rest.len() < end { if (std.sys.Fs.read_at(fd, START + rest.len(), end - START - rest.len(), mut rest) catch { e => fail from_io(e) }) == 0 { break } }
-        !rest.view_of().any({ b => b != 0 })
+        all_zero(rest)
     }
     if !blank {
         fail internal("$name is damaged at byte 0: it doesn't begin as it was written. Nothing was changed. Put back a snapshot or a copy of the whole folder.")
@@ -170,7 +170,9 @@ priv fn check_version(first: [u8], shown: str) fails { Error } {
     if !first.starts_with(name) { return }
     let end = name.len()
     while end < first.len() && first[end] >= '0' && first[end] <= '9' { end += 1 }
-    if end > name.len() && first[..end] != std.bytes.of_str(TITLE)[..TITLE.len() - 1] { fail another_version(shown) }
+    // Without the end of the line behind it, it isn't the number of a version but a damaged one.
+    let whole = end > name.len() && end < first.len() && first[end] == '\n'
+    if whole && first[..end] != std.bytes.of_str(TITLE)[..TITLE.len() - 1] { fail another_version(shown) }
 }
 
 /// Gives a file its title if it has none, and makes that safe.
@@ -325,9 +327,7 @@ fn Log.vouch(mut l: Log, end: u64) needs { std.sys.Fs } {
 }
 
 /// Whether a record that starts at `at` and isn't whole was safe once.
-fn Log.is_damaged(l: Log, at: u64) -> bool needs { std.sys.Fs } fails { Error } {
-    let rest: std.bytes.Bytes = l.read(at, l.filled - at)?
-    let bytes: [u8] = rest
+fn Log.damaged_in(l: Log, at: u64, bytes: [u8]) -> bool {
     let i: u64 = 0
     // How long the damaged record is can't be known, so the next one may start anywhere. This looks for its length.
     loop {
@@ -372,10 +372,14 @@ fn Log.sync(l: Log) needs { std.sys.Fs } fails { Error } {
     std.sys.Fs.sync(l.fd, HOW) catch { e => fail from_io(e) }
 }
 
-/// Whether there's nothing but zeros from a point on.
-fn Log.is_blank(l: Log, at: u64) -> bool needs { std.sys.Fs } fails { Error } {
-    let rest: std.bytes.Bytes = l.read(at, l.filled - at)?
-    !rest.view_of().any({ b => b != 0 })
+/// Check even the last few bytes. A later write may have reached the disk before an earlier one.
+fn all_zero(bytes: [u8]) -> bool {
+    let i = 0u64
+    while i + 32 <= bytes.len() {
+        if (std.bytes.load_u64_le(bytes, i) | std.bytes.load_u64_le(bytes, i + 8) | std.bytes.load_u64_le(bytes, i + 16) | std.bytes.load_u64_le(bytes, i + 24)) != 0 { return false }
+        i += 32
+    }
+    !bytes[i..bytes.len()].any({ b => b != 0 })
 }
 
 /// Goes on from a point behind which there's nothing whole. If it's `blank` there the zeros stay, for on a full disk they
@@ -415,16 +419,22 @@ fn Log.cut(mut l: Log, at: u64) needs { std.sys.Fs } fails { Error } {
 /// Bytes of the file. What isn't safe yet is there even if the disk has failed.
 fn Log.read(l: Log, at: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
     let out = std.bytes.Bytes.with_capacity(len)
+    l.read_more(at, len, mut out)?
+    out
+}
+
+/// Completes a read whose first bytes may already be in hand.
+fn Log.read_more(l: Log, at: u64, len: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
     for (from, frame) in l.unsynced {
         if at < from || at + len > from + frame.len() { continue }
-        out.push_bytes(frame.view_of()[at - from..at - from + len])
-        return out
+        let next = at - from + out.len()
+        out.push_bytes(frame.view_of()[next..at - from + len])
+        return
     }
     while out.len() < len {
         let n: u64 = std.sys.Fs.read_at(l.fd, at + out.len(), len - out.len(), mut out) catch { e => fail from_io(e) }
         if n == 0 { break }
     }
-    out
 }
 
 /// The same of something that's known to be there. What's missing would look like empty fields, and be written into a new log.
@@ -500,10 +510,17 @@ priv const PIECE: u64 = 4 << 20
 
 /// Calls `f` with every record before `limit` and where it starts, and tells where the last whole one ends.
 fn Log.each(l: Log, limit: u64, from: u64 = 0, f: |[u8], u64| -> () fails E) -> u64 needs { std.sys.Fs } fails { Error, E } {
+    let (end, _) = l.scan(limit, from, f)?
+    end
+}
+
+/// Also gives back what's been read behind the last record, for replay to check.
+fn Log.scan(l: Log, limit: u64, from: u64, f: |[u8], u64| -> () fails E) -> (u64, std.bytes.Bytes) needs { std.sys.Fs } fails { Error, E } {
     let start: u64 = std.num.max(l.start, from)
+    let piece = std.bytes.Bytes.with_capacity(std.num.min(PIECE, limit.saturating_sub(start)))
     let want: u64 = PIECE
     while start < limit {
-        let piece: std.bytes.Bytes = l.read(start, std.num.min(want, limit - start))?
+        l.read_more(start, std.num.min(want, limit - start), mut piece)?
         let last: bool = piece.len() == limit - start || piece.len() < want
         let at: u64 = 0
         while next_record(piece, mut at, l.mark) is .Some((from, to)) {
@@ -512,6 +529,7 @@ fn Log.each(l: Log, limit: u64, from: u64 = 0, f: |[u8], u64| -> () fails E) -> 
             f(bytes[from..to], start + from)?
         }
         start += at
+        piece.consume(at)
         // Behind these there's no whole one, and reading the rest again wouldn't change that.
         if last { break }
         want = PIECE
@@ -521,7 +539,7 @@ fn Log.each(l: Log, limit: u64, from: u64 = 0, f: |[u8], u64| -> () fails E) -> 
             if want <= piece.len() || want > limit - start { break }
         }
     }
-    start
+    (start, piece)
 }
 
 /// All who wait for the log to be safe. It's only locked for a moment, never during a sync.

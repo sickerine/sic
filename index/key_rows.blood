@@ -1,0 +1,247 @@
+namespace sic.index
+
+// Where the rows of number keys are, kept in memory, so that a cold paper takes one wait instead of two: its record is asked for together
+// with the block of its key. Nothing depends on what this says. The block still tells the row, so whatever is wrong here only costs a read.
+//
+// If the numbers rise with the rows, as in most exports of a database, every 128th number is enough. Otherwise there's no order to use,
+// and each number leads to three places in a table whose bits together give its row, less the last four of them. The keys themselves
+// aren't kept, so any other number gets some row too. That takes about 1.15 times the bits of a row's place: 2.4 bytes a paper at 1
+// million and 2.9 at 10 million. (Binary fuse filters, Graf and Lemire 2022, with rows in place of fingerprints.)
+
+/// How many rows a number leads to. Their records are read together, and each doubling saves a bit a paper.
+priv const TOGETHER: u64 = 16
+/// Of numbers that rise with the rows, how many come between two that are kept.
+priv const RISING: u64 = 128
+/// About how many numbers share a table. Making one takes 6 MB.
+priv const KEYS_A_TABLE: u64 = 1 << 18
+/// How often a table is tried with other places. One in some hundred fails.
+priv const TABLE_TRIES: u64 = 40
+
+struct KeyRows {
+    priv rows: u64
+    priv rising: Vec<u8> = []
+    priv bits: u64
+    priv tables: Vec<RowTable> = []
+}
+
+priv struct RowTable {
+    /// The highest number it has.
+    last: u64
+    seed: u64
+    /// It has `parts` + 2 parts of so many places, a power of two.
+    part: u64
+    parts: u64
+    places: Vec<u8>
+}
+
+/// What a segment has of that.
+struct NearRows {
+    rows: Option<KeyRows> = .None
+    /// Whether it was made, is being made, or takes too much.
+    settled: bool = false
+}
+
+/// Whether a look for a key waited for this segment, and nobody made a table of its rows since.
+fn Generation.lacks_rows(st: Generation, i: u64) -> bool {
+    Shared.with(st.files[i].compared, { c =>
+        c.waited.load(.Relaxed) && c.numbers is .Some(x) && x.blocks is .Some(_)
+    }) && !Shared.with_mutex(st.files[i].near, { mut n => n.settled })
+}
+
+fn Generation.lacks_some_rows(st: Generation) -> bool {
+    for i in 0..st.files.len() { if st.lacks_rows(i) { return true } }
+    false
+}
+
+/// Makes those tables, of up to `room` bytes together. A segment whose table would take more goes without.
+fn Generation.keep_rows(st: Generation, room: u64, stop: () -> bool) {
+    let left = room
+    for i in 0..st.files.len() {
+        if !st.lacks_rows(i) { continue }
+        let .Some(bytes) = st.segment(i).numeric_keys() else { continue }
+        Shared.with(st.files[i].compared) { c =>
+            let mine = Shared.with_mutex(st.files[i].near) { mut n => !std.mem.replace(mut n.settled, true) }
+            if mine && c.numbers is .Some(x) && x.blocks is .Some(p) {
+                let made = KeyRows.of(p, bytes, left) { => stop() }
+                if made is .Some(k) { left -= k.bytes() }
+                let settled = made is .Some(_) || !stop()
+                Shared.with_mutex(st.files[i].near) { mut n => n.rows = made; n.settled = settled }
+            }
+        }
+    }
+}
+
+/// Of how many segments the likely records are asked for. Another one reads up to 0.1 MB in vain, and the largest have most papers.
+priv const LIKELY: u64 = 4
+
+/// In which rows this key can be: the segment, the first of them and where they end. None of segments that nothing is known of.
+fn Generation.likely_rows(st: Generation, key: str) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    for i in 0..st.files.len() {
+        Shared.with(st.files[i].compared) { c =>
+            if c.numbers is .Some(x) && (Shared.with_mutex(st.files[i].near) { mut n => x.near(key, n.rows) }) is .Some((from, to)) { out.push((i, from, to)) }
+        }
+    }
+    out.sort_by { a, b => st.info.pieces[b.0].docs.cmp(st.info.pieces[a.0].docs) }
+    out.truncate(LIKELY)
+    out
+}
+
+/// Gives up the tables of this index, and tells how many bytes they had. The next paper that waits for its key has them made again.
+pub fn Store.forget_rows(s: Store) -> u64 {
+    let freed = 0u64
+    Shared.with_mutex(s.pool) { mut p =>
+        for c in p.checked {
+            if c.near is .Some(x) { Shared.with_mutex(x) { mut n => freed += n.bytes(); n = NearRows {} } }
+        }
+    }
+    freed
+}
+
+fn NearRows.bytes(n: NearRows) -> u64 { if n.rows is .Some(k) { k.bytes() } else { 0 } }
+
+/// About how many bytes it takes for so many rows whose numbers are in any order.
+fn KeyRows.size(rows: u64) -> u64 { rows * number_bits(rows / TOGETHER) / 8 * 6 / 5 }
+
+/// Goes through all keys, one table after the other. None if they aren't as they were written, would take more than `room`, or `stop` says so.
+fn KeyRows.of(p: NumberBlocks, bytes: [u8], room: u64, stop: () -> bool) -> Option<KeyRows> {
+    let rows = p.rows
+    if KeyRows.rise(p, bytes, rows) is .Some(k) { return if k.bytes() <= room { .Some(k) } else { .None } }
+    if KeyRows.size(rows) > room { return .None }
+    let out = KeyRows { rows, bits: number_bits((rows - 1) / TOGETHER) }
+    let some = rows / (rows / KEYS_A_TABLE + 1) + 1
+    let (numbers, places) = (Vec.with_capacity<u64>(some), Vec.with_capacity<u32>(some))
+    let c = NumberCursor.new()
+    let seen = 0u64
+    while c.advance(p, bytes) {
+        numbers.push(c.number - p.first)
+        places.push((c.row.to_u64() / TOGETHER).to_u32())
+        seen += 1
+        if numbers.len() < some && seen < rows { continue }
+        if stop() { return .None }
+        let .Some(t) = RowTable.of(numbers, places, out.bits) else { return .None }
+        out.tables.push(t)
+        numbers.clear()
+        places.clear()
+    }
+    if seen == rows && out.bytes() <= room { .Some(out) } else { .None }
+}
+
+/// Every 128th number, if they rise with the rows. That's known after a few keys if they don't.
+priv fn KeyRows.rise(p: NumberBlocks, bytes: [u8], rows: u64) -> Option<KeyRows> {
+    let bits = number_bits(p.span)
+    let c = NumberCursor.new()
+    let out = std.bytes.Bytes.new()
+    for i in 0..rows {
+        if !c.advance(p, bytes) || c.row.to_u64() != i { return .None }
+        if i % RISING != 0 { continue }
+        let k = i / RISING
+        out.resize(packed(k + 1, bits) + 8, 0)
+        put_bits(mut out, 0, k * bits, c.number - p.first)
+    }
+    .Some(KeyRows { rows, rising: out.view_of().to_vec(), bits })
+}
+
+/// How many bytes it takes.
+fn KeyRows.bytes(k: KeyRows) -> u64 {
+    let all = k.rising.len()
+    for t in k.tables { all += t.places.len() }
+    all
+}
+
+/// From which row to which other one the number has its own, if it's one of the keys. It's less the first of all.
+fn KeyRows.near(k: KeyRows, x: u64) -> Option<(u64, u64)> {
+    if !k.rising.is_empty() {
+        let mask = (1u64 << k.bits) - 1
+        let (lo, hi) = (0u64, (k.rows + RISING - 1) / RISING)
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2
+            if get_bits(k.rising, 0, mid * k.bits) & mask <= x { lo = mid } else { hi = mid }
+        }
+        return .Some((lo * RISING, std.num.min(k.rows, (lo + 1) * RISING)))
+    }
+    let (i, end) = (0u64, k.tables.len())
+    while i < end {
+        let mid = (i + end) / 2
+        if k.tables[mid].last < x { i = mid + 1 } else { end = mid }
+    }
+    if i == k.tables.len() { return .None }
+    let from = k.tables[i].get(x, k.bits) * TOGETHER
+    if from >= k.rows { return .None }
+    .Some((from, std.num.min(k.rows, from + TOGETHER)))
+}
+
+/// Different numbers give different results.
+@overflow(wrap)
+@inline
+priv fn mixed_number(number: u64, seed: u64) -> u64 {
+    let x = number + seed * 0x9e3779b97f4a7c15
+    x = (x ^ (x >> 33)) * 0xff51afd7ed558ccd
+    x = (x ^ (x >> 33)) * 0xc4ceb9fe1a85ec53
+    x ^ (x >> 33)
+}
+
+/// The three places of a number, each in another part, and those parts next to each other.
+@inline
+priv fn three_places(h: u64, part: u64, parts: u64) -> [u64; 3] {
+    let first = ((h >> 32) * (parts * part)) >> 32
+    [first, (first + part) ^ ((h >> 16) & (part - 1)), (first + 2 * part) ^ (h & (part - 1))]
+}
+
+@inline
+priv fn RowTable.get(t: RowTable, x: u64, bits: u64) -> u64 {
+    let all = 0u64
+    for at in three_places(mixed_number(x, t.seed), t.part, t.parts) { all ^= get_bits(t.places, 0, at * bits) }
+    all & ((1u64 << bits) - 1)
+}
+
+/// Puts numbers in order and the values they lead to into a table. None if it can't be done.
+priv fn RowTable.of(numbers: [u64], values: [u32], bits: u64) -> Option<RowTable> {
+    let n = numbers.len
+    let log = std.num.max(n, 2).to_f64().log2()
+    let part = 1u64 << std.num.min((log / 1.7355 + 2.25).to_u64(), 16)
+    // Small tables need more room to work at all.
+    let room = (n.to_f64() * std.num.max(1.125, 0.875 + 4.983 / log)).to_u64() + 1
+    let parts = std.num.max(((room + part - 1) / part).saturating_sub(2), 1)
+    let size = (parts + 2) * part
+    // Of each place how many numbers lead there, and all of them and of their values taken together, so that the last one left is known.
+    let (degree, marks, sums) = (Vec.filled<u32>(size, 0), Vec.filled<u64>(size, 0), Vec.filled<u32>(size, 0))
+    let (alone, order): (Vec<u32>, Vec<(u64, u32, u32)>) = (Vec.with_capacity<u32>(size), Vec.with_capacity<(u64, u32, u32)>(n))
+    for seed in 1..TABLE_TRIES {
+        for i in 0..n {
+            let h = mixed_number(numbers[i], seed)
+            for at in three_places(h, part, parts) { degree[at] += 1; marks[at] ^= h; sums[at] ^= values[i] }
+        }
+        for at in 0..size { if degree[at] == 1 { alone.push(at.to_u32()) } }
+        while !alone.is_empty() {
+            let at = alone[alone.len() - 1].to_u64()
+            alone.truncate(alone.len() - 1)
+            if degree[at] != 1 { continue }
+            let (h, value) = (marks[at], sums[at])
+            order.push((h, value, at.to_u32()))
+            for other in three_places(h, part, parts) {
+                degree[other] -= 1
+                marks[other] ^= h
+                sums[other] ^= value
+                if degree[other] == 1 { alone.push(other.to_u32()) }
+            }
+        }
+        if order.len() == n {
+            // Backwards, each one's own place is still free, and the other two won't change any more.
+            let found = Vec.filled<u32>(size, 0)
+            for k in 0..n {
+                let (h, value, at) = order[n - 1 - k]
+                let x = value
+                for other in three_places(h, part, parts) { if other != at.to_u64() { x ^= found[other] } }
+                found[at.to_u64()] = x
+            }
+            let places = std.bytes.Bytes.new()
+            places.resize(packed(size, bits) + 8, 0)
+            for at in 0..size { put_bits(mut places, 0, at * bits, found[at].to_u64()) }
+            return .Some(RowTable { last: numbers[n - 1], seed, part, parts, places: places.view_of().to_vec() })
+        }
+        order.clear()
+        for at in 0..size { degree[at] = 0; marks[at] = 0; sums[at] = 0 }
+    }
+    .None
+}

@@ -68,9 +68,13 @@ store. A snapshot and its segment views must stay together with any cursors made
   `b.settings` replaces all indexing settings if supplied. The writer reindexes as needed. If only columns are to come
   or go, it writes each segment once more with the same keys, documents, words and vectors, and reads the documents
   only for the new columns. See [recolumn.blood](recolumn.blood).
-  If searchable fields drop out or another one comes first, [refield.blood](refield.blood) writes each segment's words
-  once more from its lists, and no document is read. Any other order only matters to searches. With embedders or shapes,
-  or too little memory for the words of the largest segment, the writer reindexes.
+  If there are other searchable fields or another one comes first, [refield.blood](refield.blood) writes each segment's words
+  once more from its lists. Documents are only read for the words of new fields, see [reread.blood](reread.blood). Any other
+  order only matters to searches. If embedders may see the difference and `write_with`
+  isn't told that they don't, or there's too little memory for the words of the largest segment, the writer reindexes.
+  For other separators, stop words, dictionaries or languages it reads the texts once, and writes only those rows again that get
+  other words. If these are more than a quarter, the texts are read again as those of new fields are. See [resplit.blood](resplit.blood).
+  Numbers that changed without their documents go into these the same way once their field has no column any more, see [renewed.blood](renewed.blood).
   `filterable` has legacy field names, `patterns` has attribute patterns from rules.
   Other settings and validation of settings belong to the caller.
 
@@ -414,6 +418,11 @@ identify the rows within the stretch. Otherwise 1,024 u64s hold their bits,
 with zeros past the last row. Then come u64s of unary counts, low bit first,
 one terminal bit per hit and zero padding. For counts 2 and 3, bits 1 and 4
 are set. The segment's block checksums cover the whole attachment.
+
+### The order of fields
+
+A segment has a `\0sent` attachment if some of its documents spell a field in two ways and sent them in another order than they're
+stored in. [sent.blood](sent.blood) has the format. Only indexing again reads it. A join gives the rows their new numbers.
 
 ### Lists of near words
 
