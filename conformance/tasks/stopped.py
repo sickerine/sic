@@ -13,6 +13,7 @@ one of its changes, never half of one, and never older than what's said to be do
     edge    the power goes before or after one of its changes of files
     full    the disk is full for a while, often also when it ends and starts again
     refuse  the disk refuses some writes or syncs, then the server ends in one of the other ways
+    learn   an index gets nearly empty documents and then whole ones, and the server ends about when it learns anew how to pack them
 
 After each start every task that was accepted has to be there once and to succeed, and documents, counts, settings and searches have to
 be what a plain dictionary says. Dumps and snapshots have to start a server with the same documents, no files may be left over, and
@@ -47,6 +48,10 @@ LIBRARY = Path(__file__).resolve().parent.parent / "versions/kill.c"
 MIB = 1 << 20
 SEARCHABLE = [["title", "body", "extra"], ["title", "body"], ["body", "title", "extra"], ["title"], ["*"], ["extra", "title"]]
 ALWAYS = ["g", "price", "label"]
+FIRST = {"searchableAttributes": SEARCHABLE[0], "filterableAttributes": ALWAYS, "sortableAttributes": ["price"], "stopWords": [], "prefixSearch": "indexingTime",
+         "typoTolerance": {"enabled": False}, "pagination": {"maxTotalHits": 1_000_000}, "faceting": {"maxValuesPerFacet": 100_000}}
+# How the file of a model begins.
+MODEL = 0x45434F44434953
 FULL = {"no_space_left_on_device", "io_error", "internal"}
 
 
@@ -343,6 +348,8 @@ class Life:
         self.trouble = False
         self.joins = set()
         self.faults = []
+        # How many indexes got nearly empty documents first, and how long after them learning anew was over.
+        self.lessons, self.lasted, self.lasts = 0, 0, []
         more = ["--max-indexing-memory", r.choice(["64MiB", "256MiB", "1GiB"]), "--max-indexing-threads", r.choice(["1", "2", "3"])]
         print("  ", *more, flush=True)
         self.server = Ours(o.sic, self.folder, work, *more)
@@ -509,8 +516,7 @@ class Life:
         r, n = self.r, self.o.documents
         self.note, self.groups, self.still = 0, [], []
         for index in ("a", "b"):
-            s = {"searchableAttributes": SEARCHABLE[0], "filterableAttributes": ALWAYS, "sortableAttributes": ["price"], "stopWords": [], "prefixSearch": "indexingTime",
-                 "typoTolerance": {"enabled": False}, "pagination": {"maxTotalHits": 1_000_000}, "faceting": {"maxValuesPerFacet": 100_000}}
+            s = dict(FIRST)
             self.settings[index], self.docs[index] = s, {}
             assert self.ask("PATCH", f"/indexes/{index}/settings", s)[0] == 202
             many = n if index == "a" else n // 10
@@ -565,7 +571,7 @@ class Life:
         for uid, t in tasks.items():
             notes[t.get("customMetadata")].append(uid)
         left = set(tasks)
-        types = {"settings": "settingsUpdate", "snapshot": "snapshotCreation", "dump": "dumpCreation"}
+        types = {"settings": "settingsUpdate", "snapshot": "snapshotCreation", "dump": "dumpCreation", "drop": "indexDeletion"}
         for op in self.ops:
             if op.note:
                 there = notes.get(op.note, [])
@@ -607,7 +613,10 @@ class Life:
 
     def replay(self, good):
         for op in good:
-            if op.kind == "settings":
+            if op.kind == "drop":
+                gone = op.path.split("/")[-1]
+                del self.docs[gone], self.settings[gone]
+            elif op.kind == "settings":
                 self.settings[op.index] = {**self.settings[op.index], **op.body}
             elif op.index:
                 self.docs[op.index] = merged(self.docs[op.index], op)
@@ -794,6 +803,8 @@ class Life:
         for g in self.groups:
             g.states, g.ops, g.unsure = [{i: self.docs[g.index][i] for i in g.ids if i in self.docs[g.index]}], [], False
         self.ops, self.unknown = [], []
+        if way == "learn":
+            return self.learn()
         calm = r.choice([0, 0, 0, 0.02, 0.2])
         threads = [threading.Thread(target=self.sender, args=(n, r.random(), calm)) for n in range(self.o.senders)]
         threads += [threading.Thread(target=self.watcher, args=(r.random(),)), threading.Thread(target=self.manager, args=(r.random(),))]
@@ -837,6 +848,90 @@ class Life:
         self.end(way)
         self.over.set()
         for t in threads:
+            t.join()
+
+    def models(self, index):
+        """The files of the models in a folder of an index."""
+        out = set()
+        for p in index.glob("*.part"):
+            with contextlib.suppress(FileNotFoundError), open(p, "rb") as f:
+                if struct.unpack("Q", f.read(8).ljust(8, b"\0"))[0] == MODEL:
+                    out.add(p.name)
+        return out
+
+    def learn(self):
+        """Its first model knows only nearly empty documents. It learns another one after a pause of two seconds, or between large uploads."""
+        r = self.r
+        old = [index for index in self.docs if index[0] == "c"]
+        for index in old:
+            self.send(Op(None, "drop", "DELETE", f"/indexes/{index}", None))
+        self.lessons += 1
+        index = f"c{self.lessons}"
+        self.settings[index], self.docs[index] = {}, {}
+        self.send(Op(index, "settings", "PATCH", f"/indexes/{index}/settings", {**FIRST, "searchableAttributes": r.choice(SEARCHABLE)}))
+        many, some = r.choice([26000, 32000]), lambda k: " ".join(r.choices(self.words, k=k))
+
+        def upload(docs):
+            with self.lock:
+                self.note += 1
+                note = f"n{self.note}"
+            return self.send(Op(index, "whole", "POST", f"/indexes/{index}/documents", docs, note=note))
+
+        upload([{"id": 3 * 10**6 + i, "price": i % 90 + 10} for i in range(many)])
+        self.settle()
+        folder = max((self.folder / "data/indexes").iterdir(), key=lambda p: int(p.name))
+        known = self.models(folder)
+        self.told["indexes with a model of nearly empty documents"] += bool(known)
+        # Often they take the place of nearly empty ones. Others send meanwhile, or nobody does.
+        at, busy = 3 * 10**6 + r.choice([0, many // 2, many]), r.random() < 0.3
+        threads = [threading.Thread(target=self.sender, args=(n, r.random(), 0.1)) for n in range(self.o.senders)] if busy else []
+        for t in threads:
+            t.start()
+        parts, long = [r.randrange(1500, 4000) for _ in range(r.choice([3, 4, 5]))], r.choice([120, 300])
+        wholes = []
+        for size in parts:
+            wholes.append([{"id": i, "g": f"whole{index}", "price": i % 1000, "label": "y" + letters(700 + i % 9, 6), "title": some(3), "body": some(long), "extra": some(3)} for i in range(at, at + size)])
+            at += size
+        first, between = not self.lasted, self.lasted and r.random() < 0.3
+        send = threading.Thread(target=lambda: all(upload(docs) for docs in wholes))
+        send.start()
+        if not between:
+            send.join()
+        if not busy and not between:
+            self.settle()
+        began = time.monotonic()
+        since = lambda: time.monotonic() - began
+        aim = 1 if first else r.random() * (0.9 if between else 1)
+        busy = busy or between
+        sure = lambda *ways: r.choice([w for w in ways if w in self.ways] or ["kill"])
+        if aim < 0.45:
+            # While it reads and counts nothing is written.
+            time.sleep(max(0, r.uniform(0, 1.5) if busy else r.uniform(1.97, self.lasted + 0.03)))
+            way = sure("kill", "cut")
+        elif aim < 0.9:
+            # The first files after the pause are the new model, a manifest and what's joined with it.
+            time.sleep(r.uniform(0, 0.5) if busy else r.uniform(1.5, 1.95))
+            way = sure("step", "edge")
+            if way != "kill":
+                self.server.arm(r.randrange(1, r.choice([4, 12, 40])), r.choice([1, 2, 3] if way == "step" else [1, 2]), stay=way == "edge", only=1)
+        else:
+            while since() < 12 and not self.models(folder) - known:
+                time.sleep(0.002)
+            if since() > 1.5 and not busy and self.models(folder) - known:
+                self.lasted = since()
+                self.lasts.append(self.lasted)
+            time.sleep(r.random() * r.choice([0, 0.05, 0.5]))
+            way = sure("kill", "cut")
+        before = self.models(folder) - known
+        waited = since()
+        self.end(way)
+        after = self.models(folder) - known
+        self.told["ends of a server that had just learned anew"] += bool(after)
+        self.told["ends that took the new model's file away"] += bool(before - after)
+        self.told["ends between large uploads"] += bool(between)
+        self.told["ends within the time that learning takes, without its file"] += not busy and not after and waited > 2
+        self.over.set()
+        for t in [*threads, send]:
             t.join()
 
     def end(self, way):
@@ -969,6 +1064,8 @@ class Life:
             first, last = statistics.median(starts[:k]), statistics.median(starts[-k:])
             searched = [b for _, b in self.took]
             print(f"  starts took {first * 1000:.0f} ms at first and {last * 1000:.0f} ms at last (longest {max(starts) * 1000:.0f}), the first search then {statistics.median(searched[:k]) * 1000:.0f} and {statistics.median(searched[-k:]) * 1000:.0f} ms (longest {max(searched) * 1000:.0f})")
+            if self.lasts:
+                print(f"  a new model was there {min(self.lasts):.1f} to {max(self.lasts):.1f} s after the last document", flush=True)
             if last > 3 * first + 0.3:
                 raise Fault("starts take longer and longer")
             return True
@@ -1010,7 +1107,7 @@ def main():
     p.add_argument("--seed", type=int, default=random.randrange(1 << 30))
     p.add_argument("--senders", type=int, default=8)
     p.add_argument("--documents", type=int, default=3000, help="how many never change")
-    p.add_argument("--ways", default="kill,step,cut,edge,full,refuse")
+    p.add_argument("--ways", default="kill,step,cut,edge,full,refuse,learn")
     o = p.parse_args()
     o.ways = o.ways.split(",")
     work = o.work / f"seed{o.seed}"

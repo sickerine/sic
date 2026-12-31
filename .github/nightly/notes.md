@@ -3,6 +3,7 @@ only the points that weren't there for the one before, of the others all. A poin
 
 ## What's new
 
+- The programs are built with a profile since 0.1.0-nightly.32, as `sic --version` says: a program that counted its steps loaded and searched made-up documents first, so the compiler knows what runs often. Tried on ARM64 Linux with the code of 0.1.0-nightly.30 and other documents than those, loads take 5 to 14% fewer processor instructions and nearly all of 146 kinds of searches and changes 1 to 26% fewer. Deleting documents by their ids takes 0.5% more. The answers are the same, and the program is about 1 MB smaller.
 - sic is under the GNU Affero General Public License, version 3, since 0.1.0-nightly.23. Versions up to 0.1.0-nightly.22 stay under the MIT licence.
 - The first release of any kind, for anyone who wants to try sic without building it.
 - Mended in 0.1.0-nightly.9: on a full disk a search could stop the server, and again after each start. On file systems that write every change to a new place, as btrfs and ZFS do, that may still happen.
