@@ -944,17 +944,6 @@ fn Plan.reachable_rows(p: Plan, before: u64, terms: [Membership], j: u64) -> u64
     reach[before]
 }
 
-// The same for all rows and up to each word, from those that are allowed at all.
-fn Plan.reach(p: Plan, terms: [Membership], allowed: [u64], width: u64) -> Vec<Vec<u64>> {
-    let out: Vec<Vec<u64>> = [if i == 0 && allowed.len != 0 { allowed.to_vec() } else { Vec.filled<u64>(width, if i == 0 { std.u64.MAX } else { 0 }) } for i in 0..=p.count]
-    for i in 0..terms.len {
-        let from = out[p.terms[i].first].clone()
-        let to = p.terms[i].first + p.terms[i].size
-        for j in 0..width { out[to][j] |= from[j] & terms[i].any[j] }
-    }
-    out
-}
-
 fn Plan.members(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, fields: Option<Vec<u16>> = .None) -> Vec<Membership> {
     let suffix = Suffix {}
     p.batch(disk, w, mut suffix, "", false, fields, false, Found {}, [], { => false })
@@ -965,6 +954,12 @@ fn Plan.members(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, fields: 
 // to this union, so check it before looking up the remaining spellings.
 // In chosen fields `within` limits the rows to read, except for joined endings shared across windows.
 fn Plan.batch(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix: Suffix, strategy: str, expired: bool, fields: Option<Vec<u16>>, need_next: bool, found: Found, within: [u64], stop: () -> bool, tolerant: Option<Vec<u16>> = .None) -> Vec<Membership> {
+    p.batch_with_paths(disk, w, mut suffix, strategy, expired, fields, need_next, found, within, stop, tolerant, false).0
+}
+
+// A long search can have hundreds of paths. Keep the rows that a path can reach up to each word, including
+// the last, when the buckets will need them. A provisional split or a filter checked later can only remove rows.
+fn Plan.batch_with_paths(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix: Suffix, strategy: str, expired: bool, fields: Option<Vec<u16>>, need_next: bool, found: Found, within: [u64], stop: () -> bool, tolerant: Option<Vec<u16>>, keep: bool) -> (Vec<Membership>, Vec<Vec<u64>>) {
     let ids = found.ids.view_of()
     let width = mask_width(ids)
     let last = strategy == "last"
@@ -980,7 +975,7 @@ fn Plan.batch(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix
     open[0] = within.to_vec()
     for t in p.terms {
         if last && t.first != 0 {
-            if !any { return [] }
+            if !any { return ([], []) }
             if expired { break }
         }
         if ordered && t.first != 0 && open[t.first].is_empty() {
@@ -1044,7 +1039,7 @@ fn Plan.batch(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix
         }
         let end = t.first + t.size
         // No word is behind the last one.
-        if ordered && end < p.count {
+        if ordered && (keep || end < p.count) {
             let rows = m.any.clone()
             if t.first != 0 { for j in 0..width { rows[j] &= open[t.first][j] } }
             if rows.any({ x => x != 0 }) {
@@ -1054,12 +1049,12 @@ fn Plan.batch(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix
         }
         terms.push(move m)
     }
-    if last && !any { return [] }
+    if last && !any { return ([], []) }
     if need_next {
         let first = p.terms[0].members(ids, p, disk, w, slots, [], terms, tolerant, open[0])
         terms[0] = move first
     }
-    terms
+    (move terms, if keep { move open } else { [] })
 }
 
 // A join counts towards every word it covers. A document contributes
@@ -1092,7 +1087,7 @@ fn Plan.drop_order(p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Que
     for t in p.terms {
         let sure = 0u64
         for f in t.forms {
-            if f.words.len() == 1 && f.words[0] != GAP && !f.derived(t) { sure = std.num.max(sure, p.cursors[f.words[0]].at_least(disk)) }
+            if f.words.len() == 1 && f.words[0] != GAP && (!f.derived(t) || !settings.limits_typos()) { sure = std.num.max(sure, p.cursors[f.words[0]].at_least(disk)) }
         }
         for i in t.first..t.first + t.size {
             least[i] = std.num.max(least[i], sure)
@@ -1105,10 +1100,23 @@ fn Plan.drop_order(p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Que
         if least[i] == 0 && most[i] != 0 { unclear |= 1 << i }
         for j in 0..i { if least[i] <= most[j] && least[j] <= most[i] { unclear |= (1 << i) | (1 << j) } }
     }
-    if unclear == 0 { return most }
-    let counts = p.frequencies(disk, settings, q, unclear)
-    for i in 0..p.count { if (unclear >> i) & 1 == 0 { counts[i] = most[i] } }
-    counts
+    // Intersecting intervals need the actual counts only where the ends differ. For each such word, union the
+    // spellings directly, without making a bitmap per spelling and per window. A common phrase can need the window walk.
+    for i in 0..p.count {
+        if (unclear >> i) & 1 == 0 { continue }
+        if least[i] != most[i] {
+            if settings.limits_typos() || p.together.is_some() { continue }
+            let paths: Vec<Vec<u64>> = [[j] for j in 0..p.terms.len() if p.terms[j].first <= i && i < p.terms[j].first + p.terms[j].size]
+            let .Some(n) = p.united_count(disk, settings, q, paths) else { continue }
+            most[i] = n
+        }
+        unclear &= ~(1u64 << i)
+    }
+    if unclear != 0 {
+        let counts = p.frequencies(disk, settings, q, unclear)
+        for i in 0..p.count { if (unclear >> i) & 1 != 0 { most[i] = counts[i] } }
+    }
+    most
 }
 
 struct Bucket {
@@ -1510,8 +1518,9 @@ fn Search.buckets<S: Source>(job: Search, s: S, disk: sic.index.Snapshot, settin
             if facets { emit(w, [], []) }
             continue
         }
-        let members = if closer is .Some(p) { p.batch(disk, w, mut suffix, q.strategy, count_only, q.fields, need_next, found, allowed, { => !facets && settings.over(job.start) }, tolerant) }
-                      else { job.plan.batch(disk, w, mut suffix, q.strategy, count_only, q.fields, need_next, found, allowed, { => !facets && settings.over(job.start) }, tolerant) }
+        let keep = job.plan.count > 3 && paths.len() > job.plan.terms.len() && (last || q.strategy == "all") && !(count_only && last)
+        let (members, reach) = if closer is .Some(p) { p.batch_with_paths(disk, w, mut suffix, q.strategy, count_only, q.fields, need_next, found, allowed, { => !facets && settings.over(job.start) }, tolerant, keep) }
+                      else { job.plan.batch_with_paths(disk, w, mut suffix, q.strategy, count_only, q.fields, need_next, found, allowed, { => !facets && settings.over(job.start) }, tolerant, keep) }
         if members.is_empty() || (sparse.is_empty() && !early && allowed.is_empty() && !(selection is .All) && !Source.allows(s, w, mut allowed)) {
             if facets { emit(w, [], []) }
             continue
@@ -1535,7 +1544,6 @@ fn Search.buckets<S: Source>(job: Search, s: S, disk: sic.index.Snapshot, settin
         }
         // With joins ten words have hundreds of paths. Taken together they go through each term once. What a level can still have
         // is seldom left after its first paths. Three words have too few for that to pay.
-        let reach: Vec<Vec<u64>> = if job.plan.count > 3 && paths.len() > members.len() && q.strategy != "frequency" && !(count_only && last) { job.plan.reach(members, allowed, width) } else { [] }
         let open: Vec<u64> = []
         let level = GAP
         let covered = 0u64
@@ -1554,6 +1562,7 @@ fn Search.buckets<S: Source>(job: Search, s: S, disk: sic.index.Snapshot, settin
             for term in path.terms { if term != 0 { words.push(term.to_u64() - 1) } }
             if !reach.is_empty() {
                 let end = job.plan.count - drop
+                if reach[end].is_empty() { continue }
                 if drop == level { open.retain { j => (reach[end][j] & ~used[j]) != 0 } } else { open = [j for j in 0..width if (reach[end][j] & ~used[j]) != 0] }
                 level = drop
             }
