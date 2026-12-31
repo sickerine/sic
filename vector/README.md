@@ -135,7 +135,7 @@ of retrievable manual vectors and the path for small live sets.
 
 With a `{"source":"builtIn"}` embedder, the index trains one table from
 up to 98,304 generated vectors in the first run. Only its two models use
-paired lists (`SCL3`). The list count
+paired lists (`SCL5`). The list count
 depends on that sample, up to 4,096. The table stays until the embedder is removed
 or gets another `model`.
 
@@ -177,7 +177,8 @@ they arrive with local results in the same batch. Check `clustered`
 before opening a part with `Lists.open` or `Part.open`.
 
 For local results the server reads the lists nearest to the question until it
-has seen 196,608 rows, and refines up to
+has seen 196,608 rows, or more in an index of over 3.7 million (`budget` in [own.blood](own.blood)):
+393,216 of 10 million, and 5 times as many of 100 million. It refines up to
 200 vector hits before the standard hybrid merge. A small filter
 selects all matching rows directly. Similarity reconstructs a query
 direction from both parts. Public vector retrieval runs the local
@@ -207,6 +208,9 @@ to four bytes per vector, three up to 16.7 million. Nothing is
 held in memory. Pass the rows of a filter's documents to `lists.select(rows)`. A selection
 stores four bytes per row and eight per list boundary. Reuse it while the filter
 and segment are unchanged.
+
+For paired lists `lists.scan_selected(route, signs, selection, first, mut search, accept)?`
+scores the selected rows and no others.
 
 Pass `lists.filtered(route, selection, target)?` to either scan method.
 The target counts selected rows. If the selection fits, the spans cover
@@ -253,7 +257,8 @@ a segment is opened, no vectors. Joins compare every block before they copy, and
 edit that keeps a vector compares the blocks it's in. Searches don't, but no
 damage makes them fail.
 
-A list row still takes 72 bytes. The first 128 rotated coordinates keep a
+A list row takes 72 bytes. Up to 32 rows lie side by side in a block, as in the lists beside exact vectors, and the
+same loop scans both. These blocks go on from one list into the next. The first 128 rotated coordinates keep a
 sign and one magnitude bit. The remaining 256 keep only their signs.
 The other file stores two more magnitude bits per coordinate and its own
 two bfloat16 factors. That adds 100 bytes per row. The first pass reads
