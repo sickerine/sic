@@ -19,6 +19,25 @@
 - ² Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower. `/ask` is in the next row, and exact words are 17% slower in the middle but 2% on average. For both rows hundreds of questions were asked once each, of a server started anew for every hundred or so, which is the harder case: asked again, a question to `/ask` costs 1% more.
 - ³ On 8 cores with 16 threads, sent as 100 uploads of 103,000 papers, one after another.
 
+## Ahead of Elasticsearch in every row
+
+In [the race on 10.3 million papers](elasticsearch.md) sic isn't ahead everywhere yet. The goal is to win every row, also where Elasticsearch has the easier job, with the same answers as today:
+
+| Files in memory, typical / slow | Elasticsearch | sic | goal |
+|---|---:|---:|---:|
+| by default | 3.48 / 8.84 ms | 5.55 / 20.9 ms | 1 / 3 ms |
+| all words, typos allowed | 6.48 / 37.2 ms | 6.20 / 30.5 ms | 1 / 5 ms |
+| all words, as spelled | 1.73 / 4.46 ms | 1.59 / 13.1 ms | 1 / 2 ms |
+| the same with a filter | 0.89 / 5.45 ms | 1.26 / 9.42 ms | 0.3 / 2 ms |
+
+| Answers a second, 16 at once | Elasticsearch | sic | goal |
+|---|---:|---:|---:|
+| by default | 4,023 | 2,085 | 20,000 |
+| all words, as spelled | 6,940 | 3,898 | 25,000 |
+| the same with a filter | 8,286 | 5,369 | 30,000 |
+
+With nothing in memory the goal by default is 10 ms typically and 15 ms for a slow one, instead of 40.8 and 96.3. The numbers are those of 0.1.0-nightly.23 and Elasticsearch 9.5.5.
+
 ## All of OpenAlex
 
 | All of OpenAlex on a small machine | now | goal | still to go |
