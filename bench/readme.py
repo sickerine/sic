@@ -8,7 +8,7 @@ DATA is the folder that bench.py takes. A round loads and searches each set in a
 finish in every round, because it took too long or refused one, has no times for any of them. With DIR every run is kept there, and one
 that's there already isn't done again. Each file has the `versions` that were measured, and they stand beside each table. Nothing
 is written if one is missing, or if sic was a trial build. sic here is the program that people download, which is built with
-`--lto thin` as its `--version` says, while tests, daily work and count.py use the usual build, and no comparison has both.
+`--lto thin` and a profile as its `--version` says, while tests and daily work use the usual build, and no comparison has both.
 A sic from before they had names goes by its commit. The numbers in
 elasticsearch.json and engines.json are copied from elasticsearch.md and engines.md, each a typical and a slow time.
 facet_search.json is written by hand from a race of its own, large_load.json from one large load and the jobs after it.
