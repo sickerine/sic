@@ -276,10 +276,10 @@ fn Search.wide<S: Source>(job: Search, s: S, disk: sic.index.Snapshot, settings:
         if job.crowded(s, disk, settings, q, p, graph, base, begin, selected, known, k) is .Some(page) { return page }
         if k <= 128 && job.first_matches(s, disk, settings, q, p, graph, base, begin, selected, known, k) is .Some(page) { return page }
     }
-    if !joined && !split && leading && edits == 0 && minimum == 0 && p.count >= 2 && p.count <= 16 && k > 0 && k < LARGE_PAGE && known.is_empty() &&
+    if !joined && !split && leading && edits == 0 && minimum == 0 && p.count >= 2 && p.count <= 16 && k > 0 && k < LARGE_PAGE && (known.is_empty() || job.leaves_last(disk, settings, q, p)) &&
         q.fields.is_none() && q.distinct.is_none() && !settings.by_attribute && settings.fields.len() > 1 && settings.weight(0) == 0 && settings.weight(1) != 0 &&
         job.order.len() > begin + 1 && job.order[begin] == "proximity" && job.order[begin + 1] == "attributeRank" {
-        if job.by_sets(s, disk, settings, q, p, graph, base, sort, begin, selected, k, help) is .Some(page) { return page }
+        if job.by_sets(s, disk, settings, q, p, graph, base, sort, begin, selected, known, k, help) is .Some(page) { return page }
     }
     // Neighbours in the best field are rare if they don't fill the page. Then all rows are read at once.
     let tried = false
@@ -394,6 +394,14 @@ priv const FIRST_PAGES: u64 = 16
 priv const WINDOWS_AT_ONCE: u64 = 8
 // A word that stands for so many others has all their lists gone through for each window with something to read, so that has to be little.
 priv const BROAD_LISTS: u64 = 256
+// If the last word stands for thousands, the documents that the others leave are read with all their lists. A second time costs as much
+// again, so it begins with twice the pages. Below so many documents of an earlier word, or so many that match, the usual way is as good.
+priv const LEFT_PAGES: u64 = 32
+const LEFT_ROWS: u64 = 1024
+
+// So many are read before the last hit so far says which others count, and so few are read anyway.
+priv const FIRST_ROWS: u64 = 1024
+priv const SOME_ROWS: u64 = 128
 
 priv struct LeastCosts {
     /// The documents that match, 64 in each number.
@@ -458,6 +466,14 @@ priv fn LeastCosts.below(x: LeastCosts, at: u64, limit: u64) -> simd<u64, 8> {
     less
 }
 
+// The documents of a window that cost less.
+priv fn LeastCosts.part(x: LeastCosts, w: sic.index.Window, limit: u64) -> Vec<u64> {
+    let some = Vec.filled<u64>(1024, 0)
+    let i = 0u64
+    while i < 1024 { std.simd.u64x8.store_slice(x.below((w.start >> 6).to_u64() + i, limit), mut some, i); i += 8 }
+    some
+}
+
 // How many documents cost less, or some number of at least `enough`.
 priv fn LeastCosts.count(x: LeastCosts, limit: u64, enough: u64) -> u64 {
     let rows = 0u64
@@ -500,30 +516,59 @@ priv fn empty(mut bits: Vec<u64>, size: u64) {
     while bits.len() < size { bits.push(0) }
 }
 
+// Whether the last word stands for so many others that only the sets of those before it say which documents are read. The plan can also have
+// spellings with typos and words joined to one, which don't count here.
+fn Search.leaves_last(job: Search, disk: sic.index.Snapshot, settings: Settings, q: Query, p: Plan) -> bool {
+    if q.fields.is_some() || q.distinct.is_some() || !settings.position || settings.by_attribute { return false }
+    if settings.fields.len() < 2 || settings.weight(0) != 0 || settings.weight(1) == 0 { return false }
+    // Nearness has to come right behind words and typos.
+    let at: u64 = if q.strategy == "all" { 1 } else { 2 }
+    if at + 2 >= job.order.len() || job.order[at - 1] != "typo" || job.order[at] != "proximity" ||
+        job.order[at + 1] != "attributeRank" || job.order[at + 2] != "wordPosition" { return false }
+    let least = std.num.max(LEFT_ROWS, disk.len() / 128)
+    let broad = false
+    for t in p.terms {
+        if t.size != 1 { continue }
+        let (rows, many) = (0u64, false)
+        for f in t.forms {
+            if f.words.len() != 1 || f.edits != t.forms[0].edits { continue }
+            rows += p.cursors[f.words[0]].df()
+            if p.cursors[f.words[0]].many() { many = true }
+        }
+        if rows < least { return false }
+        if t.first + 1 == p.count { broad = many } else if many { return false }
+    }
+    broad
+}
+
 // For common words of many documents it's stored which field they're in at best and how early they come first, so what a document costs at
 // the least by attributeRank and wordPosition is known before any place is read. Neighbours decide first and then these two. A full page
 // of neighbours out of the documents that can cost no more than its last hit therefore beats all others, wherever those have theirs.
 priv fn Search.by_sets<S: Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, p: Plan, graph: Graph,
-    base: Candidate, sort: u64, begin: u64, selected: [u32], k: u64, help: (LongSearch) -> Option<(Vec<Candidate>, u64)>) -> Option<Top> {
+    base: Candidate, sort: u64, begin: u64, selected: [u32], known: [u32], k: u64, help: (LongSearch) -> Option<(Vec<Candidate>, u64)>) -> Option<Top> {
     if settings.over(job.start) { return .None }
     let rarest = GAP
     for i in 0..p.terms.len() { rarest = std.num.min(rarest, p.rows_of(i)) }
     // Few documents are read faster than the sets of all.
     let tail = p.cursors.len() - 1
     let letter = p.cursors[tail].spread()
-    let enough = if letter { disk.len() / LETTER_SHARE + LETTER_ROWS } else { COMMON_ROWS }
-    if rarest < std.num.max(enough, disk.len() / 128) || p.cursors.any({ c => c.many() }) { return .None }
+    // The lists of all that the last word begins are only read for the documents that the others leave.
+    let broad = p.cursors[tail].many()
+    if broad && !job.leaves_last(disk, settings, q, p) { return .None }
+    let enough = if broad { 0 } else if letter { disk.len() / LETTER_SHARE + LETTER_ROWS } else { COMMON_ROWS }
+    if rarest < std.num.max(enough, disk.len() / 128) || p.cursors[..tail].any({ c => c.many() }) { return .None }
     let placed = settings.position && begin + 2 < job.order.len() && job.order[begin + 2] == "wordPosition"
     // If most have all the words in the first field, only their places leave something out.
     let rare = placed
     for t in p.terms {
+        if broad { break }
         let (first, all) = (0u64, 0u64)
         for f in t.forms { let (a, b) = p.cursors[f.words[0]].leading_rows(disk); first += a; all += b }
         if 2 * all > p.rows_of(t.first) && 8 * first < all { rare = true }
     }
     if !rare { return .None }
     // How many documents have to be read for one with its words side by side.
-    let tries = FIRST_PAGES
+    let tries = if broad { LEFT_PAGES } else { FIRST_PAGES }
     if !letter {
         let (seen, near) = job.sample(s, disk, settings, q, p, graph, base, sort, begin, selected, k) ?? return .None
         tries = std.num.min(FIRST_PAGES, if p.cursors[tail].many(BROAD_LISTS) { seen / near } else { 2 * seen / near })
@@ -551,12 +596,16 @@ priv fn Search.by_sets<S: Source>(job: Search, s: S, disk: sic.index.Snapshot, s
     let n = 0u64
     while n < disk.windows() {
         let end = std.num.min(n + WINDOWS_AT_ONCE, disk.windows())
-        for i in n..end { least.open.append_copy(open_rows(s, sic.index.Window.new(i), selected, [], mut next)) }
+        for i in n..end { least.open.append_copy(open_rows(s, sic.index.Window.new(i), selected, known, mut next)) }
         let w = sic.index.Window { start: (n << 16).to_u32(), end: end << 16 }
         for i in 0..p.terms.len() {
             for j in 0..within.len() { empty(mut within[j], 1024 * (end - n)) }
             for j in 0..near.len() { empty(mut near[j], 1024 * (end - n)) }
-            for f in p.terms[i].forms { p.cursors[f.words[0]].add_by_class(disk, w, fields, mut within, mut near) }
+            if broad && i + 1 == p.terms.len() {
+                // As if it cost nothing, which it can't fall below.
+                let has = if known.is_empty() { p.terms[i].candidates(p, disk, w, .None) } else { least.open[1024 * n..1024 * end].to_vec() }
+                for j in 0..std.num.min(has.len(), within[0].len()) { within[0][j] = has[j]; near[0][j] = has[j] }
+            } else { for f in p.terms[i].forms { p.cursors[f.words[0]].add_by_class(disk, w, fields, mut within, mut near) } }
             least.add(1024 * n, low, within, near, by_field, by_step[i])
         }
         n = end
@@ -567,13 +616,18 @@ priv fn Search.by_sets<S: Source>(job: Search, s: S, disk: sic.index.Snapshot, s
     let end = DEAR_FIELDS << low
     let page = Top {}
     let from = 0u64
+    // The places of the last hit say which documents come after it, but not once a sort decides.
+    let bounded = placed && sort == MOST_RULES
     // Reading anything goes through all lists of a word that isn't finished, so the first time a few more are taken than a page has.
     let few = std.num.min(end, least.limit_within(std.num.max(k, std.num.min(matches / READ_PART, tries * k))))
     let limit: Option<u64> = if least.count(few, k) >= k { .Some(few) } else { least.limit_for(few, end, k) }
+    // Below this are all. If there aren't as many as wanted, the lists of a broad last word are read for the rest and not for all once more.
+    let whole = 1u64 << least.bits.len()
+    if broad && limit is .None { limit = .Some(whole) }
     while !settings.over(job.start) {
-        // If few have their words side by side, most would have to be read, and the usual way does that in one go.
         let most = limit ?? return .None
-        if least.count(most, matches / READ_PART + 1) > matches / READ_PART { return .None }
+        // If few have their words side by side, most would have to be read, and the usual way does that in one go.
+        if !broad && !bounded && least.count(most, matches / READ_PART + 1) > matches / READ_PART { return .None }
         let ids: Vec<u32> = []
         let some: [u64; 8] = [0; 8]
         let at = 0u64
@@ -589,11 +643,21 @@ priv fn Search.by_sets<S: Source>(job: Search, s: S, disk: sic.index.Snapshot, s
             }
             at += 8
         }
-        if !ids.is_empty() {
-            let found = job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, GAP, straight, help, ids, 0, false, false, page.best).0
-            // The mark of a hit further on can cost it its place to one that's only worse by the last rule.
-            if !page.best.is_empty() { found.best = merged(as_reached(found.best, job.order.len() - 1, GAP), page.best, k) }
-            page = move found
+        // A part of them often fills the page, and then few of the others can come before its end. Giving up now would only read these again.
+        let (done, some) = (0u64, FIRST_ROWS)
+        while done < ids.len() && !settings.over(job.start) {
+            let full = page.best.len() == k && page.best[k - 1].costs[begin] == 0
+            let next = if bounded && !full && ids.len() - done > 2 * some { done + some } else { ids.len() }
+            let these = ids[done..next].to_vec()
+            if bounded && full && these.len() > SOME_ROWS { these = p.before(disk, settings, least, low, begin, page.best[k - 1], these) }
+            if !these.is_empty() {
+                let found = job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, GAP, straight, help, these, 0, false, false, page.best).0
+                // The mark of a hit further on can cost it its place to one that's only worse by the last rule.
+                if !page.best.is_empty() { found.best = merged(as_reached(found.best, job.order.len() - 1, GAP), page.best, k) }
+                page = move found
+            }
+            done = next
+            some = some.saturating_mul(4)
         }
         let (beside, last) = (0u64, 0u64)
         for c in page.best {
@@ -606,11 +670,57 @@ priv fn Search.by_sets<S: Source>(job: Search, s: S, disk: sic.index.Snapshot, s
         // With a page of neighbours it's known how much a document may cost.
         if full && last < end { limit = .Some(last + 1) } else {
             let rows = least.count(most, GAP)
+            if broad && rows >= matches { return .Some(move page) }
             limit = least.limit_for(most, end, rows + (k - beside) * rows / (beside + 1) + 1)
+            if broad && limit is .None { limit = .Some(whole) }
         }
         if sort == MOST_RULES { from = most } else { from = 0; page = Top {} }
     }
     .None
+}
+
+// Those of the documents that can still come before this last hit, which has its words side by side, by where they have each word at best.
+// Only the last word's best field isn't in the least costs if it has too many lists, and hardly any place outside the first field is.
+priv fn Plan.before(p: Plan, disk: sic.index.Snapshot, settings: Settings, least: LeastCosts, low: u64, begin: u64, last: Candidate, ids: [u32]) -> Vec<u32> {
+    let (field, place) = (last.costs[begin + 1].to_u64(), last.costs[begin + 2].to_u64())
+    if field >= DEAR_FIELDS { return ids.to_vec() }
+    let tail = p.terms.len() - 1
+    let next = if p.cursors[p.cursors.len() - 1].many() { settings.weight(1) } else { 0 }
+    let order: Vec<(u64, u64)> = [(p.rows_of(i), i) for i in 0..p.terms.len()]
+    order.sort_unstable()
+    let (result, at, reach) = (Vec.new<u32>(), 0u64, sic.index.Reach.new())
+    while at < ids.len {
+        let w = sic.index.Window.new(ids[at].to_u64() >> 16)
+        let bits = Vec.filled<u64>(1024, 0)
+        while at < ids.len && ids[at] >> 16 == w.start >> 16 { bits[(ids[at] & 65535).to_u64() >> 6] |= 1u64 << (ids[at] & 63); at += 1 }
+        // Without the last word in the first field a document costs that much more than it says.
+        let best = if next == 0 { bits.clone() } else { p.terms[tail].candidates(p, disk, w, .Some(settings.fields[0]), bits) }
+        let (less, same) = (least.part(w, field << low), least.part(w, (field + 1) << low))
+        let nothing = Vec.filled<u64>(1024, 0)
+        let (far_less, far_same) = if next == 0 || field < next { (nothing.clone(), nothing) } else { (least.part(w, (field - next) << low), least.part(w, (field - next + 1) << low)) }
+        let better = Vec.filled<u64>(1024, 0)
+        for j in 0..1024 {
+            better[j] = bits[j] & ((less[j] & best[j]) | (far_less[j] & ~best[j]))
+            bits[j] &= ((same[j] & best[j]) | (far_same[j] & ~best[j])) & ~better[j]
+        }
+        for x in order {
+            if !bits.any({ b => b != 0 }) { break }
+            let t: view Term = p.terms[x.1]
+            let early = Vec.filled<u64>(1024, 0)
+            for f in t.forms { unite(mut early, p.cursors[f.words[0]].first_bitmap(disk, w, .None, false, bits, t.last_place(place))) }
+            cut(mut bits, early)
+        }
+        if row_count(bits) > SOME_ROWS { p.within(disk, w, place, mut bits, order, mut reach) }
+        unite(mut bits, better)
+        for j in 0..1024 {
+            let left = bits[j]
+            while left != 0 {
+                result.push(w.start + (64 * j + left.trailing_zeros()).to_u32())
+                left &= left - 1
+            }
+        }
+    }
+    result
 }
 
 // How many documents that match were looked at, and in how many of them all words are side by side. None if that's too few, or if too few

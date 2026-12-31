@@ -33,6 +33,8 @@ struct Top {
     ended: bool = false
     /// Whether it isn't stored where the word starts, and [[Single.nearest]] is to look instead of a way through every window.
     unstored: bool = false
+    /// Whether these are all documents with a match in the best field, and not enough for a page.
+    titled: bool = false
 }
 
 struct Single {
@@ -57,7 +59,12 @@ fn Single.new(job: Search, settings: Settings, k: u64) -> Single {
         x.literal.maxima[i] = graph.maximum(job.plan, settings, rule).to_u32()
         x.prefix.maxima[i] = job.initial.maximum(job.plan, settings, rule).to_u32()
         if rule.contains(":") { x.sort = std.num.min(x.sort, i) }
-        if rule == "attributeRank" { x.field = i }
+        if rule == "attributeRank" {
+            x.field = i
+            // No document may have the first of the searchable fields.
+            let least = settings.weightings()
+            if !least.is_empty() { x.literal.costs[i] = least[0].to_u32(); x.prefix.costs[i] = least[0].to_u32() }
+        }
         if rule == "wordPosition" { x.position = i }
         if rule == "exactness" {
             if settings.position { x.exact = i } else { x.literal.costs[i] = 2 }
@@ -1420,7 +1427,8 @@ fn Beginning.having(mut b: Beginning, disk: sic.index.Snapshot, move ids: Vec<u3
         let ok = try disk.replay(ids, b.word, true, 64 << 20, { id, _, _, _, _ =>
             if result.is_empty() || result[result.len() - 1] != id { result.push(id) }
         }, [field])
-        return if ok is .Ok(true) { .Some(result) } else { .None }
+        // Records don't tell of a beginning of more than a few letters, but its lists do.
+        if ok is .Ok(true) { return .Some(result) }
     }
     if titles_only { return .None }
     b.open(disk)
@@ -1479,8 +1487,8 @@ fn ids_of(part: sic.index.Window, bits: [u64]) -> Vec<u32> {
 
 // Adds the first documents that start with any word of the beginning and have one in the best field: those that have the word itself
 // somewhere, or those without it. All that start with the word itself have to be `taken` already if they have one there. The parts
-// grow, because every list is looked up again for each. False if it's given up.
-fn Single.fill<S: Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, mut b: Beginning, itself: bool, taken: Vec<u32>, mut best: Vec<Candidate>) -> bool {
+// grow, because every list is looked up again for each. False if it's given up, with `soon` at the first sign that there are too few.
+fn Single.fill<S: Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, mut b: Beginning, itself: bool, taken: Vec<u32>, mut best: Vec<Candidate>, soon: bool = false) -> bool {
     let (at, end, windows) = (0u64, disk.windows() * 65536, 1u64)
     let initial = 4096u64
     let small = end == 65536 && b.word.len() == 2 && b.word.is_char_boundary(1)
@@ -1494,6 +1502,8 @@ fn Single.fill<S: Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot
     let before = best.len()
     while at < end && best.len() < x.k {
         if settings.over(job.start) { return false }
+        // It stops as soon as it can if as many more as so far wouldn't do.
+        if soon && at != 0 && (best.len() - before) * end < (x.k - before) * at { return false }
         // Where few start with it, reading on takes as long as looking at each, unless few have a longer word at all.
         if !x.all && !itself && !few && at != 0 && at >= end / 8 && (best.len() - before) * 8 < x.k - before { return false }
         let to = if together { end } else if at == 0 { initial } else if at < 65536 { 65536 } else { std.num.min(at + windows * 65536, end) }
@@ -1533,13 +1543,112 @@ fn Single.fill<S: Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot
     true
 }
 
-// The page of a common word in the only field. The earlier the better, so once there's a page, only documents count that have the word early
-// enough to come before its end. A row's first place tells. `lists` has the word and the longer ones it begins. Less than a page if that
-// can't tell how many there are.
-fn Single.nearest<S: Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, literal: sic.index.Postings, lists: sic.index.Postings) -> Top {
+// Whether having a match in the first field comes before anything that tells documents with one there apart from others.
+fn Single.titles(x: Single, settings: Settings) -> bool {
+    if x.field >= x.position || settings.fields.is_empty() || settings.weight(0) != 0 { return false }
+    for i in 1..settings.fields.len() { if settings.weight(i) == 0 { return false } }
+    true
+}
+
+// How many of the position costs, from the least on, still let a document come before the last hit if the best field with a match costs
+// that much. `best` is what it costs at the least otherwise.
+fn Single.reach(x: Single, move best: Candidate, last: Candidate, field: u32) -> u64 {
+    best.costs[x.field] = field
+    // Only the word itself, and only at the first place, costs less than 2 for exactness.
+    let (first, cost) = (best.costs[x.exact], 11u64)
+    while cost != 0 {
+        best.costs[x.position] = (cost - 1).to_u32()
+        best.costs[x.exact] = if cost == 1 { first } else { 2 }
+        if best.costs.cmp(last.costs) == .Less { break }
+        cost -= 1
+    }
+    cost
+}
+
+// Whether a document that has the word itself, a match in the best field and one at the first place comes before the last hit if it costs
+// that much for exactness.
+fn Single.start_beats(x: Single, last: Candidate, exact: u32) -> bool {
+    let best = x.literal.costs
+    best[x.exact] = exact
+    best.cmp(last.costs) == .Less
+}
+
+// Those of some documents of a part with a match in the best field that can still come before the last hit, and maybe some more. None if no
+// document can. `titled` says that they're known to have one there.
+fn Single.titles_before(x: Single, disk: sic.index.Snapshot, settings: Settings, part: sic.index.Window, last: Candidate, literal: sic.index.Postings, lists: sic.index.Postings, some: [u64], titled: bool) -> Option<Vec<u64>> {
+    let (own, longer) = (x.reach(x.literal, last, 0), x.reach(x.prefix, last, 0))
+    let most = std.num.max(own, longer)
+    if most == 0 { return .None }
+    let (field, left, starts) = (settings.fields[0], Vec.new<u64>(), false)
+    if most == 1 && longer == 0 {
+        // Only with the word itself, which often has to be first in a field, or all of one.
+        starts = !x.start_beats(last, 2)
+        left = if !x.start_beats(last, 1) { literal.possible_whole(disk, part) }
+            else if starts && settings.fields.len() == 2 { literal.early_bitmap(disk, part, field, 0, some) }
+            else { literal.bitmap(disk, part) }
+        if !some.is_empty() { for i in 0..left.len() { left[i] &= some[i] } }
+        if !left.any({ v => v != 0 }) { return .Some(left) }
+        if !titled { left = lists.field_bitmap(disk, part, field, left) }
+    } else { left = if titled { some.to_vec() } else { lists.field_bitmap(disk, part, field, some) } }
+    if most > 10 || !left.any({ v => v != 0 }) { return .Some(left) }
+    // The match in the best field isn't always the earliest.
+    .Some(if starts { literal.first_bitmap(disk, part, .None, false, left) } else { lists.first_bitmap(disk, part, .None, false, left, last_place(most - 1)) })
+}
+
+// The same for documents without a match in the best field.
+fn Single.others_before(x: Single, disk: sic.index.Snapshot, settings: Settings, part: sic.index.Window, last: Candidate, lists: sic.index.Postings, some: [u64]) -> Option<Vec<u64>> {
+    let next = std.u32.MAX
+    for i in 1..settings.fields.len() { next = std.num.min(next, settings.weight(i).to_u32()) }
+    let most = std.num.max(x.reach(x.literal, last, next), x.reach(x.prefix, last, next))
+    if most == 0 { return .None }
+    // With more fields the first place doesn't tell how early the word is in the later ones.
+    if settings.fields.len() > 2 { return .Some(some.to_vec()) }
+    .Some(lists.early_bitmap(disk, part, settings.fields[0], last_place(most - 1), some))
+}
+
+// Puts the documents with a match in the best field on the page. If that fills it, no other counts.
+fn Single.titled<S: Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, weights: [u32], literal: sic.index.Postings, lists: sic.index.Postings, mut rows: Vec<Minimum>, mut top: Top) {
+    // Then looking at all of them takes less than going through the lists once more to leave some out.
+    let few = disk.windows() <= 2
+    for n in 0..disk.windows() {
+        if settings.over(job.start) { return }
+        let (part, left) = (sic.index.Window.new(n), Vec.new<u64>())
+        if !Source.allows(s, part, mut left) { continue }
+        let (at, some, titled) = (0u64, 4 * x.k, false)
+        while at < 1024 {
+            if top.best.len() == x.k && !few {
+                let .Some(kept) = x.titles_before(disk, settings, part, top.best[x.k - 1], literal, lists, left, titled) else { return }
+                left = move kept
+            } else if !titled { left = lists.field_bitmap(disk, part, settings.fields[0], left) }
+            titled = true
+            // The first ones often fill the page, and then few of the others count.
+            let end = if few || top.best.len() == x.k { 1024u64 } else { part_end(left, at, some) }
+            let chosen = Vec.filled<u64>(1024, 0)
+            for i in at..end { chosen[i] = left[i]; left[i] = 0 }
+            if chosen.any({ v => v != 0 }) {
+                if rows.len() < 65536 { rows = Vec.filled<Minimum>(65536, Minimum {}) }
+                x.rows(s, disk, settings, weights, part, chosen, lists, true, true, mut rows) { row, id =>
+                    if row.field != std.u32.MAX { top.offer(s, job.order, x.sort, x.k, x.candidate(row, id)) }
+                }
+                top.settle(s, job.order, x.sort, x.k)
+            }
+            at = end
+            some = some.saturating_mul(4)
+        }
+    }
+}
+
+// The page of a common word. The earlier the better, so once there's a page, only documents count that have the word early enough to come
+// before its end. A row's first place tells, and with several fields the length of the best one too. `lists` has the word and the longer ones
+// it begins, `titles` all documents with a match in the best field if they're known. Less than a page if that can't tell how many there are.
+fn Single.nearest<S: Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, literal: sic.index.Postings, lists: sic.index.Postings, move titles: Option<Vec<Candidate>> = .None) -> Top {
     let (top, field, weights) = (Top {}, settings.fields[0], settings.by_field())
     let rows: Vec<Minimum> = []
-    let (at, end) = (0u64, disk.windows() * 65536)
+    let several = settings.fields.len() > 1
+    if titles is .Some(known) { top.best = known.clone() } else if several { x.titled(job, s, disk, settings, weights, literal, lists, mut rows, mut top) }
+    // Then these are all with a match in the best field.
+    let titled: Vec<u32> = [c.doc for c in top.best]
+    let (at, end) = (0u64, if titled.len() == x.k { 0u64 } else { disk.windows() * 65536 })
     while at < end {
         if settings.over(job.start) { return top }
         let (begin, allow) = (at, Vec.new<u64>())
@@ -1549,7 +1658,15 @@ fn Single.nearest<S: Source>(x: Single, job: Search, s: S, disk: sic.index.Snaps
         let part = sic.index.Window { start: begin.to_u32(), end: at }
         let some: [u64] = if allow.is_empty() { allow.view_of() } else { allow[begin % 65536 / 64..((at - 1) % 65536) / 64 + 1] }
         let chosen = some.to_vec()
-        if top.best.len() == x.k {
+        if several {
+            if chosen.is_empty() { chosen = Vec.filled<u64>((at - begin) / 64, std.u64.MAX) }
+            for id in titled { if id.to_u64() >= begin && id.to_u64() < at { chosen[(id.to_u64() - begin) >> 6] &= ~(1u64 << (id & 63)) } }
+            if top.best.len() == x.k {
+                let .Some(left) = x.others_before(disk, settings, part, top.best[x.k - 1], lists, chosen) else { break }
+                chosen = move left
+            }
+            if !chosen.any({ v => v != 0 }) { continue }
+        } else if top.best.len() == x.k {
             // The highest cost at which the word itself could still come before the last.
             let (last, best, cost) = (top.best[x.k - 1].costs, x.literal.costs, 11u64)
             while cost != 0 {
@@ -1633,10 +1750,11 @@ fn Single.opening<S: Source>(x: Single, job: Search, s: S, disk: sic.index.Snaps
         if !chosen.is_empty() { held.push(Held { window: w, starts: move chosen, whole: .Some(whole.to_vec()) }) }
         x.take_held(mut o, job, s, disk, settings, literal, only, mut held, some)
     })
-    if near && !stored { return Top { unstored: true } }
+    // Another way is at hand that doesn't need starts.
+    let several = near && settings.fields.len() > 1
     // How far it has been read where it isn't stored. The first two parts fill the page of a word that often starts a field.
     let (at, more) = (0u64, true)
-    if !stored && apart && (t.prefix || finished) && some == 1 {
+    if !stored && (!near || several) && apart && (t.prefix || finished) && some == 1 {
         while more && at < 2048 && o.known < x.k { more = x.read_on(mut o, job, s, disk, settings, mut b, mut at) }
     }
     // If starts are missing or too few, a page in the best field still beats every
@@ -1674,7 +1792,9 @@ fn Single.opening<S: Source>(x: Single, job: Search, s: S, disk: sic.index.Snaps
             }
         }
         if page.best.len() == x.k && !settings.over(job.start) { page.count = total; return page }
+        if several { page.count = 0; page.unstored = true; page.titled = true; return page }
     }
+    if near && !several && !stored { return Top { unstored: true } }
     if !stored {
         if !t.prefix && !finished { return Top {} }
         let (reach, words) = (sic.index.Reach.new(), [literal.clone()])
@@ -1733,8 +1853,9 @@ fn Single.opening<S: Source>(x: Single, job: Search, s: S, disk: sic.index.Snaps
     if top.best.len() < x.k {
         let taken: Vec<u32> = [c.doc for c in top.best]
         taken.sort_unstable()
-        if !x.fill(job, s, disk, settings, mut b, true, taken, mut top.best) { return top }
-        if top.best.len() < x.k && !x.fill(job, s, disk, settings, mut b, false, taken, mut top.best) { return top }
+        if !x.fill(job, s, disk, settings, mut b, true, taken, mut top.best, several) { top.unstored = several; return top }
+        if top.best.len() < x.k && !x.fill(job, s, disk, settings, mut b, false, taken, mut top.best, several) { top.unstored = several; return top }
+        if top.best.len() < x.k && several { top.unstored = true; return top }
         // In one window both walks exhausted all starts. Next come literal hits
         // in the best field at position one, including positions from extensions.
         if fields.is_none() && !x.all && top.best.len() < x.k && word.len() == 2 && word.is_char_boundary(1) && disk.windows() == 1 &&
