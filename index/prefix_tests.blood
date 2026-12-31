@@ -194,6 +194,13 @@ test "a long two-letter list can be interrupted and counted again across pieces 
         let data = std.sys.Fs.mmap_ro_os(side.path)?
         defer unmap(move data)
         let b: Beginnings = std.mem.take(mut w.lexicon.initial)
+        // The lists have to take more than the set.
+        for (bytes, sets) in [(BEGINNING_BYTES + plane_size(n), 0u64), (BEGINNING_BYTES + plane_size(n) + 1, 1)] {
+            let other = Beginnings { enabled: true, ranges: b.ranges.clone() }
+            other.ranges[0].bytes = bytes
+            let .Some(some) = other.pick(w.lexicon.table(w.lexicon.tree.ready()), data.view_of(), w.docs.parts, n, { => false })? else { fail damaged("interrupted") }
+            assert some.len() == sets
+        }
         let left = 5 + r.below(4)
         let stopped = b.pick(w.lexicon.table(w.lexicon.tree.ready()), data.view_of(), w.docs.parts, n) { =>
             if left == 0 { return true }
@@ -262,38 +269,77 @@ test "only distinct rows with longer spellings count towards storing a two-lette
         let r = std.rand.seeded(seed)
         let n = 2048 + r.below(256)
         let offset = r.below(n)
-        for limit in [n, n - 1] {
-            let store = Store.open("db$limit")?
-            defer Store.close(move store)
-            store.group_after = limit
-            let batch = Batch.new()
-            batch.settings = .Some(Settings { searchable: ["text"] })
-            for i in 0..n {
-                if i == n / 2 {
-                    // The inputs have n + 1 rows. Only n survive the replacement.
-                    batch.put("{\"id\":$i,\"text\":\"cdold\"}")
-                    let _ = store.write(batch, 8 << 20)?
-                    batch = Batch.new()
-                }
-                let j = (i + offset) % n
-                // The common literal has two extensions per matching row,
-                // but falls one row short. The other prefix just qualifies.
-                let text = "ab"
-                if j + 1 < n / 8 { text.push(" abx$i aby$i") }
-                if j < n / 8 { text.push(" cdx$i") }
-                batch.put("{\"id\":$i,\"text\":\"$text\"}")
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let batch = Batch.new()
+        batch.settings = .Some(Settings { searchable: ["text"] })
+        for i in 0..n {
+            if i == n / 2 {
+                // The inputs have n + 1 rows. Only n survive the replacement.
+                batch.put("{\"id\":$i,\"text\":\"cdold\"}")
+                let _ = store.write(batch, 8 << 20)?
+                batch = Batch.new()
             }
-            let _ = store.write(batch, 8 << 20)?
-            assert store.merge(8 << 20)?
-            let s = store.snapshot()?
-            defer Snapshot.close(move s)
-            assert s.segments() == 1 && s.len() == n
-            assert !s.prefix_postings("ab").summarized()
-            assert s.prefix_postings("cd").summarized() == (n > limit)
-            let w = Window { start: r.below(64).to_u32(), end: n }
-            check_expansion(s, "ab", w)
-            check_expansion(s, "cd", w)
+            let j = (i + offset) % n
+            // The common literal has two extensions per matching row,
+            // but falls one row short. The other prefix just qualifies.
+            let text = "ab"
+            if j + 1 < n / 8 { text.push(" abx$i aby$i") }
+            if j < n / 8 { text.push(" cdx$i") }
+            batch.put("{\"id\":$i,\"text\":\"$text\"}")
         }
+        let _ = store.write(batch, 8 << 20)?
+        assert store.merge(8 << 20)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.segments() == 1 && s.len() == n
+        assert !s.prefix_postings("ab").summarized()
+        assert s.prefix_postings("cd").summarized()
+        let w = Window { start: r.below(64).to_u32(), end: n }
+        check_expansion(s, "ab", w)
+        check_expansion(s, "cd", w)
+    }
+}
+
+test "sets for two letters have the rows of the longer spellings, and the ones with most rows are chosen" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        store.group_after = 0
+        let n = 1500 + r.below(1500)
+        let all = ["ab", "cd", "ef", "gh", "ij"]
+        // How many of ten rows have the word itself and how many a longer one. Often the sum says something else than the rows do.
+        let often = [(r.below(10), 3 + r.below(8), 1 + r.below(4)) for _ in all]
+        let (own, longer) = ([Set.new<u32>() for _ in all], [Set.new<u32>() for _ in all])
+        let b = Batch.new()
+        b.settings = .Some(Settings { searchable: ["text"] })
+        for i in 0..n {
+            let text = "z"
+            for j in 0..all.len() {
+                if r.below(10) < often[j].0 { text.push(" ${all[j]}"); own[j].insert(i.to_u32()) }
+                if r.below(10) < often[j].1 { for _ in 0..often[j].2 { text.push(" ${all[j]}${r.below(40)}x") }; longer[j].insert(i.to_u32()) }
+            }
+            b.put("{\"id\":$i,\"text\":\"$text\"}")
+            if i == n / 2 { let _ = store.write(b, 8 << 20)?; b = Batch.new() }
+        }
+        let _ = store.write(b, 8 << 20)?
+        assert store.merge(8 << 20)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.segments() == 1 && s.len() == n
+        let (least, most, sets) = (std.u64.MAX, 0u64, 0u64)
+        for j in 0..all.len() {
+            let rows = longer[j].len()
+            for d in own[j].items_view() { if !longer[j].contains(d) { rows += 1 } }
+            if s.segment(0).prefix_summary(0, all[j], .Stored) is .Some(x) {
+                assert x.docs == longer[j].len()
+                least = std.num.min(least, rows)
+                sets += 1
+            } else { most = std.num.max(most, rows) }
+            check_expansion(s, all[j], Window { start: r.below(64).to_u32(), end: n })
+        }
+        assert sets == beginning_budget(n) / (BEGINNING_BYTES + plane_size(n)) && least >= most
     }
 }
 

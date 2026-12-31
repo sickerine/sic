@@ -341,11 +341,11 @@ The sets don't hold positions. The first read that needs them opens the extensio
 snapshot keeps them until it closes, so reading more windows or fewer rows doesn't open them again.
 Unrepresented prefixes use the ordinary lists. If another searchable field comes first the sets are made anew.
 
-Joins with more than 1,048,576 live rows also store some two-character prefixes
-of at most four UTF-8 bytes. The writer considers up to 128 candidates by summed
-document frequency and chooses among them by distinct rows, including the literal.
-The longer spellings alone must cover at least one eighth of the rows and cost
-more as lists than as a bitmap. Each bitmap holds only these longer spellings.
+Joins also store some two-character prefixes of at most four UTF-8 bytes. The writer takes
+the 12 with the greatest summed document frequency and chooses among them by distinct rows,
+including the literal. The longer spellings alone must cover at least one eighth of the rows
+and cost more as lists than as a bitmap, whatever the size of the segment. Each bitmap holds
+only these longer spellings.
 It takes one bit per row, rounded up to a whole u64, plus 12 bytes in the directory.
 At most three fit in the budget of 38 bytes per hundred rows.
 
