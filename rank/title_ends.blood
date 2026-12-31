@@ -1,0 +1,135 @@
+namespace sic.rank
+
+/// After so many titles without a full page the lists of the last word are quicker.
+priv const MOST_TITLES: u64 = 256
+/// So many are read together, and tell how many of the others to expect.
+priv const SOME_TITLES: u64 = 32
+
+// Whether a page of titles can be the right one: only what these rules tell apart counts, and nothing leaves a document out.
+priv fn Query.fits_titles(q: Query, settings: Settings, order: [str], k: u64) -> bool {
+    q.strategy == "last" && k != 0 && k <= 64 && q.fields.is_none() && q.distinct.is_none() && q.threshold.is_none() &&
+        !settings.by_attribute && settings.position && !settings.limits(q) && !settings.fields.is_empty() && settings.weight(0) == 0 &&
+        (settings.fields.len() == 1 || settings.weight(1) != 0) &&
+        order == ["words", "typo", "proximity", "attributeRank", "wordPosition", "exactness", "exactWords"]
+}
+
+/// The page of a search whose last word isn't finished, from titles that start with the finished ones, or nothing if they don't fill it.
+/// The many lists of words that begin with the last one stay closed. `p` gets the words as they were typed.
+fn by_titles<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, order: Vec<str>, page: Page, capacity: u64, start: u64,
+    mut p: Plan, mut counts: Counts) -> Option<Answer> {
+    let k = page.offset + page.limit
+    if p.count < 2 || !q.fits_titles(settings, order, k) || !(Source.selection(s) is .All) || settings.over(start) { return .None }
+    // A number can begin words that count as numbers alone.
+    let last = p.terms.find_index({ t => t.size == 1 && t.first + 1 == p.count }) ?? return .None
+    if !p.terms[last].prefix || p.terms[last].parts[0].bytes().any({ b => b >= 48 && b < 58 }) { return .None }
+    if p.typed(s, disk, settings, k, mut counts).is_none() { return .None }
+    let tail = p.extension_of(last)
+    if tail == GAP || !p.cursors[tail].spread() { return .None }
+    let job = bucket_plan(s, disk, settings, q, p.clone(), order, capacity, start)
+    let paths = [path for path in job.reachable(q) if path.dropped == 0]
+    if paths.len() != 1 || job.plan.needs_visible(settings, q) { return .None }
+    let most = Graph { paths: [paths[0]] }.maximum(job.plan, settings, "typo")
+    let top = job.wide(s, disk, settings, q, 0, 0, most, [], k, [], nobody, .Some(paths[0]), false, true)
+    if top.best.len() != k { return .None }
+    // The first word alone has as many documents as are counted.
+    top.count = settings.maximum
+    .Some(top.answer(job, settings, page))
+}
+
+priv fn Plan.extension_of(p: Plan, term: u64) -> u64 {
+    for f in p.terms[term].forms { if p.begins(f) { return f.words[0] } }
+    GAP
+}
+
+// Whether a document has the least cost by nearness, field and place.
+priv fn Search.is_free(job: Search, d: Document, graph: Graph, p: Plan, settings: Settings, q: Query, pairs: Pairs, start: u64) -> bool {
+    for i in start..start + 3 { if d.winner(graph, p, settings, q, job.order[i], pairs).cost != 0 { return false } }
+    true
+}
+
+// Only a document with the first word in the best field and at the start of one can cost nothing by nearness, field and place. Those are
+// gone through in order, and of each just the title is read for the last word. If it's there but not next to the others, the other
+// fields can still have them side by side, and then all are read. Once a page of these is full a later one can only come before
+// its last hit by having the last word as it was typed.
+fn Search.from_titles<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query,
+    p: Plan, graph: Graph, base: Candidate, start: u64, k: u64) -> Top {
+    let tail = p.extension()
+    let literal = graph.literal(p)
+    if tail == GAP || p.terms.len() != p.count || literal.words.len() != p.count || p.terms[0].start != 0 || p.terms[0].forms.len() != 1 ||
+        p.terms.any({ t => t.forms.any({ f => f.edits != 0 || f.phrase || f.words.len() != 1 }) }) { return Top {} }
+    let earlier = Graph { paths: [graph.paths[0].clone()] }
+    earlier.paths[0].terms[p.count - 1] = 0
+    let pairs = Pairs { used: Set.new<u64>() }
+    let title = settings.fields[0]
+    let last = literal.words[p.count - 1]
+    let word = job.plan.terms[job.plan.terms.find_index({ t => t.size == 1 && t.first + 1 == p.count }) ?? return Top {}].parts[0].clone()
+    let top = Top {}
+    let (next, read, windows) = (0u64, 0u64, disk.windows())
+    for n in 0..windows {
+        if settings.over(job.start) { return Top {} }
+        let w = sic.index.Window.new(n)
+        let rest = open_rows(s, w, [], [], mut next)
+        let full = top.best.len() == k
+        if full {
+            cut(mut rest, p.cursors[last].bitmap(disk, w))
+            if !rest.any({ x => x != 0 }) { continue }
+        }
+        cut(mut rest, p.cursors[p.terms[0].forms[0].words[0]].starts_in(disk, w, title, 0, rest))
+        for i in 1..p.count - 1 {
+            if !rest.any({ x => x != 0 }) { break }
+            cut(mut rest, p.terms[i].candidates(p, disk, w, .Some(title), rest))
+        }
+        while rest.any({ x => x != 0 }) {
+            let bits = rest
+            rest = part(mut bits, SOME_TITLES)
+            let pool = Pool {}
+            if !pool.load(p, disk, w, bits, tail, [], settings, q, job.start) { return Top {} }
+            let left: Vec<u64> = [row for row in 0..pool.docs.len() if job.is_free(pool.docs[row], earlier, p, settings, q, pairs, start)]
+            if !left.is_empty() {
+                read += left.len()
+                if !pool.put_endings(disk, left, word, tail, [title]) { return Top {} }
+                let open = Vec.filled<u64>(bits.len(), 0)
+                let others = false
+                for row in left {
+                    pool.docs[row].match_terms(p, settings, q)
+                    let d: view Document = pool.docs[row]
+                    if job.is_free(d, graph, p, settings, q, pairs, start) {
+                        if job.judge(s, settings, q, p, graph, base, start, MOST_RULES, d, literal, pairs, top.best, k).cost is .Some(c) { offer(s, job.order, MOST_RULES, mut top.best, k, c) }
+                    } else if settings.fields.len() > 1 && (d.places(tail).any({ pos => pos.field == title }) || d.places(last).any({ pos => pos.field == title })) {
+                        let at = (d.id - w.start).to_u64()
+                        open[at >> 6] |= 1u64 << (at & 63)
+                        others = true
+                    }
+                }
+                if others {
+                    let whole = Pool {}
+                    if !whole.load(p, disk, w, open, tail, [], settings, q, job.start) || !whole.put_endings(disk, [i for i in 0..whole.docs.len()], word, tail, []) { return Top {} }
+                    for row in 0..whole.docs.len() {
+                        whole.docs[row].match_terms(p, settings, q)
+                        let d: view Document = whole.docs[row]
+                        if !job.is_free(d, graph, p, settings, q, pairs, start) { continue }
+                        if job.judge(s, settings, q, p, graph, base, start, MOST_RULES, d, literal, pairs, top.best, k).cost is .Some(c) { offer(s, job.order, MOST_RULES, mut top.best, k, c) }
+                    }
+                }
+            }
+            if top.best.len() == k {
+                if !full { full = true; cut(mut rest, p.cursors[last].bitmap(disk, w)) }
+            } else if read >= MOST_TITLES || read >= SOME_TITLES && top.best.len() * MOST_TITLES < k * read || settings.over(job.start) { return Top {} }
+        }
+        // Not if the windows so far have less than half of what they should.
+        if !full && k * (n + 1) >= 2 * windows && 2 * top.best.len() * windows < k * (n + 1) { return Top {} }
+    }
+    top
+}
+
+// Where the words that begin with `word` are in the records of these rows, which are in order. False if the lists are needed for that.
+priv fn Pool.put_endings(mut pool: Pool, disk: sic.index.Snapshot, rows: [u64], word: str, tail: u64, only: [u16]) -> bool {
+    let ids: Vec<u32> = [pool.docs[i].id for i in rows]
+    let at = 0u64
+    let read = try disk.replay(ids, word, true, 1 << 20, { id, tag, field, pos, _ =>
+        if tag == 0 { return }
+        while ids[at] != id { at += 1 }
+        pool.docs[rows[at]].put(tail, sic.index.Position { field, at: pos })
+    }, only)
+    read is .Ok(true)
+}
