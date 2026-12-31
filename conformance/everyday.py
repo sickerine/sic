@@ -39,10 +39,28 @@ def clean(value):
 
 def digit(one, two):
     """Meilisearch reads some numbers with a mistake in the last digit, see not-tested.md."""
+    if isinstance(one, str) and isinstance(two, str):
+        one, two = (re.sub(r"</?\w+[^>]*>|__/?ais-highlight__", "", x) for x in (one, two))
     if isinstance(one, str) and isinstance(two, str) and re.fullmatch(r"-?\d+\.\d{10,}", one) and re.fullmatch(r"-?\d+\.\d{10,}", two):
         # As marked and cut fields have them.
         one, two = float(one), float(two)
     return isinstance(one, float) and isinstance(two, float) and abs(one - two) <= 1e-15 * max(abs(one), abs(two))
+
+
+def level(real, ours, near):
+    """Our hits in Meilisearch's order, as far as only the last bits of a score decide about it. They also decide who is left out at the
+    beginning and the end of a page."""
+    if not all(isinstance(h, dict) and "_rankingScore" in h for h in [*real, *ours]) or any(a["_rankingScore"] < b["_rankingScore"] for a, b in zip(ours, ours[1:])):
+        return ours
+    close, left, found = lambda a, b: abs(a["_rankingScore"] - b["_rankingScore"]) <= near, list(ours), []
+    for hit in real:
+        edge = close(hit, real[0]) or close(hit, real[-1])
+        same = next((h for h in left if h["id"] == hit["id"]), None) or edge and next((h for h in left if close(h, hit) and all(h["id"] != x["id"] for x in real)), None)
+        if not same or not close(same, hit):
+            return ours
+        left.remove(same)
+        found.append(same if same["id"] == hit["id"] else hit)
+    return found + left
 
 
 class Server:
@@ -142,6 +160,8 @@ class Part:
     def judge(self, real, ours, again, about, renewed=lambda: []):
         if isinstance(real, list):
             ours = [*ours[:2], untie(real[2], ours[2])] if len(real) == 3 else ours
+            if self.near and len(real) == 3 and "hits" in real[2] and "hits" in ours[2]:
+                ours[2] = {**ours[2], "hits": level(real[2]["hits"], ours[2]["hits"], self.near)}
         differ = differences(real, ours, 1e-12)
         if not differ:
             self.count["same"] += 1
@@ -818,7 +838,7 @@ def meaning(options):
                 body["vector"] = vector(f"{body['q']} please")
             p.ask("POST", "/indexes/shop/search", {**body, "showRankingScore": True, **r.choice([{}, {}, {"retrieveVectors": True, "limit": 3}])})
             if r.random() < .2:
-                p.ask("POST", "/indexes/shop/similar", {"id": r.randrange(700), "embedder": r.choice(["service", "own"]), "limit": 8, **r.choice([{}, {"filter": "price < 100"}, {"showRankingScore": True}])})
+                p.ask("POST", "/indexes/shop/similar", {"id": r.randrange(700), "embedder": r.choice(["service", "own"]), "limit": 8, "showRankingScore": True, **r.choice([{}, {"filter": "price < 100"}])})
     look(500)
     p.write("PUT", "/indexes/shop/documents", [{"id": i, "price": 5} for i in range(0, 200, 3)])
     p.write("PUT", "/indexes/shop/documents", [{"id": i, "title": f"{BRANDS[i % 9]} umbrella"} for i in range(0, 100, 7)])
