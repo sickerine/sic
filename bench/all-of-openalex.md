@@ -2,7 +2,7 @@
 
 31 December 2026. All 464,765,468 works of OpenAlex's snapshot of 14 October 2026, with all their fields, are in one index on one machine. Titles, abstracts and the names of authors are searched.
 
-**It fits, but it isn't fast yet.** Loading took 5.9 hours on 8 cores, in two parts, and the index takes 595.8 bytes a paper. With 4 cores and the files in memory, 135 of 200 searches took over 50 ms. Those 200 were mostly picked to be hard, but of the 74 usual ones among them it was still 41.
+**It fits, but it isn't fast yet.** Loading took 5.9 hours on 8 cores, in two parts, and the index takes 595.8 bytes a paper. With 4 cores and the files in memory, 135 of 200 searches took over 50 ms. Those 200 were mostly picked to be hard. **None of them is a fair sample of what people look for among papers,** which we still have to measure.
 
 ## Loading
 
@@ -31,7 +31,7 @@
 
 | kind of search | searches | middle | longest | over 50 ms |
 |---|---:|---:|---:|---:|
-| the usual mix | 74 | 84 ms | 1,568 ms | 41 |
+| short searches made for shops, such as `up 3` | 74 | 84 ms | 1,568 ms | 41 |
 | ten short questions | 10 | 20 ms | 141 ms | 4 |
 | two very common words, most cited first | 3 | 1,548 ms | 1,621 ms | 3 |
 | two words, nearly always a common one first, such as `de with` | 8 | 571 ms | 16,212 ms | 8 |
@@ -42,8 +42,9 @@
 | the two slowest | 2 | 17,491 ms | 18,891 ms | 2 |
 | a slow and a middling one of 43 other kinds | 86 | 176 ms | 6,689 ms | 61 |
 
+- **The 74 short searches are the wrong ones for papers.** Until 31 December, 13:20 UTC, this page called them the usual mix. Their words come from the names of products, such as `Kids 4`, whole or half-typed, so they say how sic does with odd short searches and not how fast people get papers.
 - **The slowest took 18.9 s:** `The World Bank research observer Vol 13 no 1`, where words may be left out, the most frequent first. `analysis of co`, sorted, with one paper of each type, took 16.1 s, and `the NEAR/3 of` 8.7 s.
-- **58 of the 200 still waited for the disk each time,** 16 of the usual mix among them, so their times are too high. The machine has 48 GB of memory, and the index has 277.
+- **58 of the 200 still waited for the disk each time,** 16 of those made for shops among them, so their times are too high. The machine has 48 GB of memory, and the index has 277.
 - **Totals stop at 1,000,** as they do by default. Only the 27 Boolean searches count everything.
 - Each was asked three times, or four if it still waited for the disk. The best time after the first counts.
 - **More cores help some.** Those three with one very common word or four in `OR` took 1,771, 2,758 and 4,919 ms on one core, and 640, 1,509 and 397 ms on 13.
