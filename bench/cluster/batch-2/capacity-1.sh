@@ -4,10 +4,12 @@
 # Decides: what the README may say about how much one machine serves. It also shows whether the next step has room and time for Meilisearch.
 # 16 cores (12 for the server, 4 for those who ask), 32 GB, 1.75 hours at most, 21 SU at most. The node's disk: 60 GB.
 # Needs `fetch.sh 31`, and PAPERS: the folder with Semantic Scholar's papers-000.jsonl.gz to papers-127.jsonl.gz, only read. No internet, no special rights.
-# Comes back: $SHARE/batch-2/results/capacity-1-NUMBER.txt and .json, together under 200 KB. The text ends with RIGHT or WRONG, and the job with 0 or 1.
+# Comes back: $SHARE/batch-2/results/capacity-1-NUMBER.txt and .json, together under 200 KB. The text ends with RIGHT, WRONG or INCOMPLETE, and the job with 0, 1 or 3.
 JOB=capacity-1 ROOM=${ROOM:-60} NIGHTLY=${NIGHTLY:-31}; . "${BATCH:-${SLURM_SUBMIT_DIR:-.}}/lib/begin.sh"; export MEMORY_GB=${MEMORY_GB:-32}
 work() {
   python3 "$BATCH/lib/capacity.py" run $JOB.json work "$PAPERS" sic,elasticsearch,meilisearch --papers ${COUNT:-1000000} --turns ${TURNS:-3} --minutes ${MINUTES:-98} --load-minutes 20
-  python3 "$BATCH/lib/capacity.py" show $JOB.json
+  local s=$?
+  python3 "$BATCH/lib/capacity.py" show $JOB.json || return
+  return $s
 }
 go

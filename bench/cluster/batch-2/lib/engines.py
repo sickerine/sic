@@ -38,6 +38,23 @@ def free_port():
         return s.getsockname()[1]
 
 
+class Late(Exception):
+    """Somebody who was waited for didn't come back."""
+
+
+def within(seconds):
+    """Ends whatever is waited for after so many seconds, a client or a server, so that one that hangs costs one run and not the job. 0 takes it back."""
+    def late(*_):
+        raise Late(f"somebody didn't come back within {seconds:.0f} s")
+    signal.signal(signal.SIGALRM, late)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+
+
+def cut(what, most):
+    """The beginning of a text, whole words only: half of a folder's name wouldn't be recognised as one."""
+    return what if len(what) <= most else what[:most].rpartition(" ")[0] + " ..."
+
+
 class Http:
     def __init__(self, port):
         self.port, self.connection = port, None
@@ -88,7 +105,7 @@ class Engine:
         while not self.up():
             if self.process.poll() is not None or now() - began > 300:
                 self.stop()
-                raise RuntimeError(f"{self.name} doesn't start: " + open(self.folder + "/log", errors="replace").read()[-2500:])
+                raise RuntimeError(f"{self.name} doesn't start: " + " ".join(open(self.folder + "/log", errors="replace").read()[-2500:].split()[1:]))
             time.sleep(0.02)
         self.version = re.search(self.tells[1], self.http.raw("GET", self.tells[0])[1].decode())[1]
         return self
@@ -224,7 +241,8 @@ class Elasticsearch(Engine):
         if not os.path.exists(config):
             shutil.copytree(home + "/config", config)
             with open(config + "/jvm.options.d/heap.options", "w") as f:
-                f.write(f"-Xms{HEAP}\n-Xmx{HEAP}\n")
+                # Else Java leaves a folder in /tmp, whatever TMPDIR says.
+                f.write(f"-Xms{HEAP}\n-Xmx{HEAP}\n-XX:-UsePerfData\n")
         with open(config + "/elasticsearch.yml", "w") as f:
             f.write(f"discovery.type: single-node\nhttp.port: {self.port}\ntransport.port: {free_port()}\npath.data: {self.data}\npath.logs: {self.folder}/logs\nnode.processors: {CORES}\n"
                     "xpack.security.enabled: false\nxpack.ml.enabled: false\ningest.geoip.downloader.enabled: false\n"
@@ -237,8 +255,9 @@ class Elasticsearch(Engine):
         return ["setpriv", "--reuid", "engines", "--regid", "engines", "--clear-groups", home + "/bin/elasticsearch"]
 
     def env(self):
-        # Without the last one it asks a cloud at every start where it is, and waits seven seconds for no answer.
-        return {"ES_PATH_CONF": self.folder + "/config", "ES_JAVA_HOME": os.path.abspath(PROGRAMS + "/elasticsearch/jdk"), "ES_TMPDIR": self.folder + "/tmp", "AWS_EC2_METADATA_DISABLED": "true"}
+        # It takes the Java that comes with it. If one is named, it's checked by a program that leaves a folder in /tmp.
+        # Without AWS_EC2_METADATA_DISABLED it asks a cloud at every start where it is, and waits seven seconds for no answer.
+        return {"ES_PATH_CONF": self.folder + "/config", "ES_JAVA_HOME": "", "ES_TMPDIR": self.folder + "/tmp", "AWS_EC2_METADATA_DISABLED": "true", "CLI_JAVA_OPTS": f"-XX:-UsePerfData -Djava.io.tmpdir={self.folder}/tmp"}
 
     def up(self):
         try:

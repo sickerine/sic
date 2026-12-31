@@ -330,7 +330,7 @@ def race(name, folder, way, asked, server, people_, seed, seconds):
 
 
 def run(out, work, turns, seconds, minutes, files):
-    end, result, work = now() + minutes * 60, {"loads": {}, "turns": []}, os.path.abspath(work)
+    end, result, work = now() + minutes * 60, {"planned": turns, "loads": {}, "turns": []}, os.path.abspath(work)
     server, people_ = capacity.cores()
     engines.CORES = len(server)
     # One core with both its threads.
@@ -394,7 +394,8 @@ def show(file):
     print("processors for the server, for one core, for those who ask:", r["processors"])
     for name, l in r["loads"].items():
         print(f"{name:32}{l['version']:>22}{l['papers']:12,} papers, searchable {l['searchable']} s, {l.get('instructions', 0) / 1e12:.2f} T instructions, {l['disk'] / 1e9:.2f} GB on disk, {l['memory'] / 1e9:.1f} GB of memory")
-    wrong = [f"{k}: {v['totals apart']} of {v['asked']} totals differ" for k, v in r["check"].items() if v["totals apart"]]
+    wrong = [f"{k}: {v['totals apart']} of {v['asked']} totals differ" for k, v in r.get("check", {}).items() if v["totals apart"]] + ["the totals weren't compared"] * ("check" not in r)
+    missing = [f"{w}, {n}" for w in WAYS for n in ("sic", "seekstorm") if sum(t["way"] == w and t["engine"] == n for t in r["turns"]) < r["planned"]]
     for way in WAYS:
         got = {n: [t for t in r["turns"] if t["way"] == way and t["engine"] == n] for n in ("seekstorm", "sic")}
         if not all(got.values()):
@@ -408,8 +409,13 @@ def show(file):
                 each = [sorted(statistics.median(x) for x in zip(*(t["kinds"][kind]["ms"] for t in g))) for g in got.values()]
                 line += "".join(f"{e[len(e) * q // 100]:{w}.2f}" for q, ws in ((50, (21, 9)), (95, (16, 9))) for e, w in zip(each, ws))
             print(line + "".join(f"{statistics.median(t['kinds'][kind].get('instructions', 0) for t in g) / 1e6:{w}.2f}" for g, w in zip(got.values(), (20, 9))))
-    print("\nRIGHT: every total is the same" if not wrong else "\nWRONG: " + "; ".join(wrong) + ". The times don't count before the reason is known.")
-    sys.exit(bool(wrong))
+    if missing:
+        print("\nINCOMPLETE, turns are missing: " + "; ".join(missing))
+    if wrong:
+        print("\nWRONG: " + "; ".join(wrong) + ". The times don't count before the reason is known.")
+    elif not missing:
+        print("\nRIGHT: every total is the same")
+    sys.exit(1 if wrong else 3 if missing else 0)
 
 
 if __name__ == "__main__":

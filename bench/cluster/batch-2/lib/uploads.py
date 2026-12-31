@@ -13,11 +13,13 @@ do and wrote to the disk, for each paper: neither depends on how fast the machin
 sending, and engines are compared at the largest count of papers that all three have passed. All cases of a job end within M minutes.
 """
 import itertools, json, multiprocessing, os, shutil, subprocess, sys, threading, time
-from engines import ALL, Http, now
+from engines import ALL, Http, cut, now, within
 
 MARKS = [1000, 2500, 5000, 10_000, 25_000, 50_000, 75_000, 100_000]
-WAIT = 300  # seconds that an engine may take at the end until all papers can be searched
+WAIT = float(os.environ.get("WAIT", 300))  # seconds that an engine may take at the end until all papers can be searched
 REST = float(os.environ.get("REST", 10))  # and that it's watched afterwards
+
+LATE = float(os.environ.get("LATE", 90))
 
 
 def client(engine, port, papers, places, size, which, clients, way, limit, ready, sent, out):
@@ -49,6 +51,8 @@ def run(name, folder, papers, places, way, size, clients, limit, over_at):
     engine = ALL[name](folder)
     spawn = multiprocessing.get_context("spawn")
     people, over = [], threading.Event()
+    # Its own time, or what it takes at most, and a little for the start and for those who are late.
+    within(min(over_at - now(), limit + WAIT) + REST + LATE)
     try:
         engine.start().setup()
         ready, out, sent = spawn.Barrier(clients + 1), spawn.Queue(), spawn.Value("q", 0)
@@ -82,6 +86,7 @@ def run(name, folder, papers, places, way, size, clients, limit, over_at):
         x = engine.look()
         return {**result, "rest": spent(x), **{"most_" + k: v for k, v in engine.most.items()}, "version": engine.version, "estimated": engine.shared}
     finally:
+        within(0)
         over.set(), [p.kill() for p in people if p.is_alive()]
         engine.stop()
 
@@ -99,6 +104,14 @@ def measure(papers, out, work, cases, minutes):
         # Who goes first changes from case to case.
         for name in names[n % 3:] + names[:n % 3]:
             todo.append((name, way, int(size), int(clients), f"{name} {way} {size} {clients}" + " again" * bool(again)))
+    # Written before anything runs, so that what never ran is missed.
+    kept["plan"] = [t[4] for t in todo]
+
+    def keep():
+        with open(out + ".new", "w") as f:
+            json.dump(kept, f, indent=1)
+        os.replace(out + ".new", out)
+    keep()
     todo = [t for t in todo if "papers" not in kept.get(t[4], {})]
     print(HEAD, flush=True)
     # Two minutes are kept for each run that's still to come, or half of what each would have if that's less.
@@ -115,11 +128,9 @@ def measure(papers, out, work, cases, minutes):
         try:
             kept[key] = run(name, folder, papers, places, way, size, clients, min(LIMIT, left * 0.8), now() + left)
         except Exception as e:
-            kept[key] = {"failed": repr(e)[:1500]}
+            kept[key] = {"failed": cut(repr(e), 1500)}
         shutil.rmtree(folder, ignore_errors=True)
-        with open(out + ".new", "w") as f:
-            json.dump(kept, f, indent=1)
-        os.replace(out + ".new", out)
+        keep()
         print(row(key, kept[key]), flush=True)
 
 
@@ -129,17 +140,22 @@ HEAD = f"{'':34}{'papers':>8}{'seconds':>9}{'ms':>8}{'M instr.':>10}{'KB wrote':
 
 def row(key, r):
     if "failed" in r:
-        return f"{key:34} FAILED: {r['failed'][:300]}"
+        return f"{key:34} FAILED: {cut(r['failed'], 300)}"
     n = r["papers"]
     return f"{key:34}{n:8}{r['seconds']:9.1f}{r['ms'][0]:8.1f}{r.get('instructions', 0) / n / 1e6:10.2f}{r['written'] / n / 1e3:10.1f}{r['disk'] / 1e6:9.0f}{r['most_disk'] / 1e6:7.0f}{r['most_memory'] / 1e6:9.0f}" \
            + ("" if r["whole"] else "  stopped by time") + ("" if r["done"] else "  NOT ALL SEARCHABLE")
 
 
 def show(files):
-    runs = {}
+    runs, plan = {}, []
     for file in filter(os.path.exists, files):
-        runs |= json.load(open(file))
-    print(HEAD, *(row(k, r) for k, r in sorted(runs.items(), key=lambda kr: kr[0].split()[1:] + [kr[0]])), sep="\n")
+        some = json.load(open(file))
+        plan += some.pop("plan", [])
+        runs |= some
+    missing = [k for k in plan if k not in runs]
+    # Of one job they stand above already, as each ended.
+    if len(files) > 1:
+        print(HEAD, *(row(k, r) for k, r in sorted(runs.items(), key=lambda kr: kr[0].split()[1:] + [kr[0]])), sep="\n")
     wrong, late, table, won = [] if runs else ["nothing was measured"], [], [], {"instructions": [0, 0], "written": [0, 0]}
     for key, r in runs.items():
         if "failed" in r:
@@ -153,8 +169,6 @@ def show(files):
     for case in dict.fromkeys(k.split(" ", 1)[1] for k in runs):
         three = {e: runs.get(f"{e} {case}", {}) for e in ALL}
         if not all("papers" in r for r in three.values()):
-            if not any("failed" in r for r in three.values()):
-                late.append(f"{case} without " + " and ".join(e for e, r in three.items() if not r))
             continue
         if all(r["whole"] and r["done"] for r in three.values()):
             at, by = three["sic"]["papers"], three
@@ -180,8 +194,13 @@ def show(files):
         print("Second rounds differ by at most {:.1%} ({} {})".format(*max(spread)))
     if late:
         print("NOT FINISHED IN THE TIME: " + "; ".join(late))
-    print("RIGHT: every engine that finished found all papers it was sent" if not wrong else "WRONG: " + "; ".join(wrong))
-    sys.exit(bool(wrong))
+    if missing:
+        print("INCOMPLETE, these never ran to their end: " + "; ".join(missing))
+    if wrong:
+        print("WRONG: " + "; ".join(wrong))
+    elif not missing:
+        print("RIGHT: every engine that finished found all papers it was sent")
+    sys.exit(1 if wrong else 3 if missing else 0)
 
 
 def papers(out, count, files):

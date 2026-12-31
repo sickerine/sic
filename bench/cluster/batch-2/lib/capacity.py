@@ -282,6 +282,8 @@ def questions(folder, most):
 
 def load(name, folder, papers, most, server, until, settled):
     side = SIDES[name](folder)
+    # Each step has its own end; this is for a server that doesn't answer at all.
+    engines.within(max(0, settled - now()) + 2400)
     try:
         on(side, server).setup()
         before, began, side.until = side.look(), now(), settled
@@ -294,12 +296,14 @@ def load(name, folder, papers, most, server, until, settled):
         return {"version": side.version, "papers": side.found(), "stopped": why, "searchable_seconds": round(ready - began), "settled_seconds": round(now() - began),
                 "searchable": used(a), "settled": used(b), "disk": side.disk(), **{"most_" + k: v for k, v in side.most.items()}, **rest}
     finally:
+        engines.within(0)
         side.stop()
 
 
 def turn(name, folder, asked, server, people_, seed, until, kept, before):
     """Asks one engine all kinds, and notes each as soon as it's known. Each kind gets the same share of the time that's left."""
     side = SIDES[name](folder)
+    engines.within(max(0, until - now()) + 900)
     try:
         on(side, server)
         size = side.disk()
@@ -316,9 +320,9 @@ def turn(name, folder, asked, server, people_, seed, until, kept, before):
             warm = people.warmed(side.port, requests, seed, WARM, people_)
             kept[kind] = {"totals": totals, "closed": round(warm, 1), **highest(side, requests, seed, warm, people_, mine, server, before.get((name, kind)))}
             before[name, kind] = kept[kind]["held"]
-            print(told(f"{name} {kind}", kept[kind]), flush=True)
         return kept
     finally:
+        engines.within(0)
         side.stop()
 
 
@@ -362,7 +366,7 @@ def highest(side, requests, seed, warm, people_, until, processors, before):
 
 
 def run(out, work, papers, names, most, turns, minutes, loading):
-    end, before, result = now() + minutes * 60, {}, {"asked for": most, "memory": engines.MEMORY, "loads": {}, "turns": []}
+    end, before, result = now() + minutes * 60, {}, {"asked for": most, "engines": names, "planned": turns, "memory": engines.MEMORY, "loads": {}, "turns": []}
     server, people_ = cores()
     # The engines shall see only the processors that they get.
     engines.CORES = len(server)
@@ -385,7 +389,7 @@ def run(out, work, papers, names, most, turns, minutes, loading):
             until = min(end - serving, now() + loading * 60)
             result["loads"][name] = load(name, folder, papers, most, server, until, min(end - serving, until + loading * 30))
         except Exception as e:
-            result["loads"][name] = {"failed": repr(e)[:1500]}
+            result["loads"][name] = {"failed": engines.cut(repr(e), 1500)}
             shutil.rmtree(folder, ignore_errors=True)
         print("load", name, json.dumps(result["loads"][name]), flush=True)
         keep()
@@ -399,16 +403,11 @@ def run(out, work, papers, names, most, turns, minutes, loading):
             try:
                 turn(name, os.path.join(os.path.abspath(work), name), asked, server, people_, 1000 * t, now() + (end - now() - 60) / left, kept, before)
             except Exception as e:
-                kept["failed"] = repr(e)[:1500]
-                print(name, "FAILED", kept["failed"][:300], flush=True)
+                kept["failed"] = engines.cut(repr(e), 1500)
+                print(name, "FAILED", engines.cut(kept["failed"], 300), flush=True)
+            print(f"turn {t + 1} {name}:", ", ".join(f"{k} {v['held']:.1f}{'' if v['whole'] else '+'}" for k, v in kept.items() if k != "failed"), flush=True)
             keep()
     shutil.rmtree(work, ignore_errors=True)
-
-
-def told(what, k):
-    best = next((l for l in reversed(k["levels"]) if l["held"]), k["levels"][0])
-    return f"{what:24} holds {k['held']:9.2f} a second{'' if k['whole'] else ' or more'}; then p50 {best['p50']} ms, p95 {best['p95']}, {best.get('instructions', 0) / 1e6:.1f} M instructions, {best['read'] / 1e6:.1f} MB read an answer" \
-           + (" THE CLIENTS WERE THE LIMIT" if max(l["clients_busy"] for l in k["levels"]) > 0.85 else "")
 
 
 def show(files):
@@ -420,9 +419,10 @@ def show(files):
         r = json.load(open(file))
         print(f"\n{r['asked for']:,} papers asked for, {r['memory'] >> 30} GB, {r['processors'][0]} processors for the server")
         print(f"{'':15}{'papers':>12}{'searchable':>12}{'settled':>9}{'T instr.':>10}{'GB disk':>9}{'most':>7}{'GB mem.':>9}")
+        missing += [f"the load of {name}" for name in r["engines"] if name not in r["loads"]]
         for name, l in r["loads"].items():
             if "failed" in l:
-                wrong.append(f"{name} failed to load: {l['failed'][:200]}")
+                wrong.append(f"{name} failed to load: {engines.cut(l['failed'], 200)}")
                 continue
             print(f"{name:15}{l['papers']:12,}{l['searchable_seconds']:10} s{l['settled_seconds']:7} s{l['settled'].get('instructions', 0) / 1e12:10.2f}{l['disk'] / 1e9:9.1f}{l['most_disk'] / 1e9:7.1f}{l['most_memory'] / 1e9:9.1f}"
                   + (f"  stopped: {l['stopped']}" if l["stopped"] else "") + (f"  {l['merge']}" if l.get("merge", "one segment") != "one segment" else ""))
@@ -437,11 +437,14 @@ def show(files):
                     print(f"{kind:8}{name:15}  nothing")
                     missing.append(f"{kind} {name}")
                     continue
+                if len(got) < r["planned"]:
+                    missing.append(f"{kind} {name} in {r['planned'] - len(got)} of {r['planned']} turns")
                 totals[name] = got[0]["totals"]
                 best = [next((l for l in reversed(k["levels"]) if l["held"]), None) for k in got]
                 best = [b for b in best if b]
                 print(f"{kind:8}{name:15}{statistics.median(k['held'] for k in got):9.1f}  {' '.join(f'''{k['held']:.1f}{'' if k['whole'] else '+'}''' for k in got):28}"
-                      + (f"p95 {statistics.median(b['p95'] for b in best):6.1f} ms {statistics.median(b.get('instructions', 0) for b in best) / 1e6:9.1f} M" if best else "none held"))
+                      + (f"p95 {statistics.median(b['p95'] for b in best):6.1f} ms {statistics.median(b.get('instructions', 0) for b in best) / 1e6:9.1f} M" if best else "none held")
+                      + ("  THE CLIENTS WERE THE LIMIT" if max(l["clients_busy"] for k in got for l in k["levels"]) > 0.85 else ""))
                 # The first rate that wasn't held: were it the engine's processors that ran out, or those who ask?
                 over = [next((l for l in k["levels"] if not l["held"] and l["rate"] > k["held"]), None) for k in got]
                 if over := [l for l in over if l]:
@@ -449,11 +452,14 @@ def show(files):
             for a, b in (("sic", "elasticsearch"), ("sic", "meilisearch")):
                 if a in totals and b in totals and r["loads"][a]["papers"] == r["loads"][b]["papers"]:
                     print(f"{'':8}{a} and {b} count the same for {sum(x == y for x, y in zip(totals[a], totals[b]))} of {len(totals[a])} questions, {sum(totals[a]):,} and {sum(totals[b]):,} papers in all")
-        wrong += [f"{t['engine']} turn {t['turn'] + 1}: {t['kinds']['failed'][:200]}" for t in r["turns"] if "failed" in t["kinds"]]
+        wrong += [f"{t['engine']} turn {t['turn'] + 1}: {engines.cut(t['kinds']['failed'], 200)}" for t in r["turns"] if "failed" in t["kinds"]]
     if missing:
-        print("\nNOT MEASURED: " + ", ".join(missing))
-    print("\nRIGHT" + (", as far as it was measured" if missing else "") if not wrong else "\nWRONG: " + "; ".join(wrong))
-    sys.exit(bool(wrong))
+        print("\nINCOMPLETE, not measured: " + ", ".join(missing))
+    if wrong:
+        print("\nWRONG: " + "; ".join(wrong))
+    elif not missing:
+        print("\nRIGHT")
+    sys.exit(1 if wrong else 3 if missing else 0)
 
 
 def main(do, *rest):
