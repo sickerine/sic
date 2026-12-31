@@ -163,9 +163,9 @@ The numbers above are from before `/ask` looked at the order of the words. Since
 | scifact | 300 | 68.8 | 69.0 | +0.2 ±0.7 |
 | nfcorpus | 323 | 32.4 | 32.7 | +0.3 ±0.3 |
 | scidocs | 1,000 | 15.5 | 15.7 | +0.2 ±0.2 |
-| litsearch | 597 | 42.4 | 44.0 | +1.6 ±0.8 |
-| trec-covid | 50 | 65.5 | 65.4 | -0.1 ±1.9 |
-| fiqa | 648 | 25.2 | 26.2 | +1.0 ±0.5 |
+| litsearch | 597 | 42.4 | 43.9 | +1.5 ±0.8 |
+| trec-covid | 50 | 65.5 | 65.5 | 0.0 ±1.9 |
+| fiqa | 648 | 25.2 | 26.1 | +1.0 ±0.5 |
 | arguana | 1,401 | 47.8 | 47.9 | +0.1 ±0.4 |
 | cqadupstack-gaming | 1,595 | 47.7 | 48.7 | +1.0 ±0.4 |
 | mean of 8 sets | | 43.2 | 43.7 | +0.5 ±0.3 |
