@@ -15,7 +15,7 @@ new=${1:?NEW} base=${2:?BASE} store=${3:?STORE}; batch=${BATCH:-${SLURM_SUBMIT_D
 segments=$(ls "$store"/data/indexes/*/*.seg 2>/dev/null | wc -l); [ "$segments" -gt 0 ] || { echo "NOT STARTED: no store in $store"; exit 2; }
 . "$batch/node.sh" "first465-${new:0:8}-$segments"; asked=$batch/searches/first-200.json b=$tools/bench began=$SECONDS
 left() { local n=$((${MINUTES:-140} - (SECONDS - began) / 60)); echo $((n > $1 ? $1 : n > 1 ? n : 1)); }
-builds "$base" "$new"; work=$here/work; mkdir -p "$work" "$here/small" "$here/cold-base" "$here/cold-new"; cp "$to"/{counts,time-4,time-all}.json "$work/" 2>/dev/null
+BUILT=${BUILT:-download}; builds "$base" "$new"; work=$here/work; mkdir -p "$work" "$here/small" "$here/cold-base" "$here/cold-new"; cp "$to"/{counts,time-4,time-all}.json "$work/" 2>/dev/null
 result() { python3 "$batch/first465_result.py" "$work" "$batch/searches/first-200.tsv" > "$here/result.txt" 2>> "$here/log.txt"; }
 results() { result; cp "$here/result.txt" "$here/log.txt" "$work"/*.json "$work/replies.ndjson" "$work/dearer.tsv" "$to/" 2>/dev/null; }
 links; run 65 python3 "$b/bring.py" "$store" "$here/store" --minutes 55 --servers $((cores * 2 + 1)) > "$here/log.txt" 2>&1 || { tail -3 "$here/log.txt"; echo "NO ANSWER: not copied"; exit 2; }

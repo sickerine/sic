@@ -5,7 +5,7 @@ Eight jobs for sic (https://github.com/sickerine/sic), each a file with its core
 | | job | decides | cores, GB | hours | SU at most, each | likely | when |
 |---|---|---|---:|---:|---:|---:|---|
 | 1 | `1-check.sh NEW BASE` | may this commit go into the next nightly | 8, 20 | 1.5 | 9.8 | 3, with two loads 6 | for each candidate |
-| | `PROFILE=both … NEW NEW --load` | how much of a nightly's gain comes from its profile alone | 8, 20 | 1.5 | 9.8 | 7 | once, for nightly.32 |
+| | `BUILT=both … NEW NEW --load` | how much of a nightly's gain comes from its profile alone | 8, 20 | 1.5 | 9.8 | 7 | once, for nightly.32 |
 | 1b | `1b-count.sh NEW BASE 10 [SEARCHES]` | does a change make these searches cheaper or dearer, with the same replies. Loads nothing | 4, 16 | 0.75 | 3.1 | 1 | for each count that waits |
 | | `… NEW BASE 93 [SEARCHES]` | the same among 93 million papers | 4, 32 | 1.25 | 8 | 4 | |
 | 2 | `2-random.sh HASH SEED` | does it answer anything differently from Meilisearch 1.60.2 | 8, 20 | 1.25 | 8.2 | 7 | once a nightly, a new SEED each time |
@@ -22,19 +22,25 @@ Eight jobs for sic (https://github.com/sickerine/sic), each a file with its core
 
     ./fetch.sh NEW BASE && sbatch 1-check.sh NEW BASE
 
-`fetch.sh` only downloads. The first job that needs a commit builds it, with Clang 16, `lld` and `perl`, and keeps the program. **It's built like the ones people download,** with `version.sh` and `--lto thin`, some 5 minutes each, in `$SHARE/sic-batch/nightly`. The programs in `$SHARE/sic-batch/programs` were built more plainly and aren't used any more, and results from now on end with `-lto`, so nothing is mixed. NOT BUILT: please send what it says. A program that GitHub built can be put there as `nightly/HASH`, or as `profiled/HASH` if it says so itself with `--version`, but then for both sides. Without Slurm the same files run with `bash`.
+`fetch.sh` only downloads. The first job that needs a commit builds it, with Clang 16, `lld` and `perl`, and keeps the program. **It's built like the ones people download,** with `version.sh` and `--lto thin`, some 5 minutes each, in `$SHARE/sic-batch/nightly`. The programs in `$SHARE/sic-batch/programs` were built more plainly and aren't used any more, and results from now on end with `-lto`, so nothing is mixed. NOT BUILT: please send what it says. A program that GitHub built can only be put there if `--version` says that it was `built with --lto thin`, and then for both sides. Without Slurm the same files run with `bash`.
 
-**From nightly.32 on, what people download is also built with a profile:** a program with counters loads and searches made-up documents first, and what it did often is then built to be fast. So the jobs do that too, for each commit whose `version.sh` can. Such a program is in `$SHARE/sic-batch/profiled`, and results end with `-profile` instead of `-lto`.
-- **It adds some 7 minutes to a commit, once: 0.7 SU** with 8 cores and 20 GB, 0.5 with 4 cores and 16 GB. That's reckoned from GitHub's builds, not measured here. It also needs `python3`, `pgrep`, `shasum`, and of Clang `llvm-profdata` and the runtime for counters. The job looks for them first, and says NOT STARTED if one is missing.
-- **Both sides of a comparison are made alike.** If only one commit can make a profile, as with nightly.32 against nightly.31, both are built without, and the first line says ALL BUILT WITHOUT A PROFILE. Such a result says what the changes do, not what people get.
-- **What the profile alone does:** `PROFILE=both sbatch 1-check.sh NEW NEW --load` compares one commit with itself, as the base without its profile and as the new one with it. Its first line says ONE COMMIT TWICE, its results end with `-both`. NOT GOOD isn't a failure there: it names the searches that the profile makes dearer.
+**`BUILT` says what a comparison is about,** and the first line of each result says how both sides were built. Each version builds its own download differently: up to nightly.30 with `--lto` alone, nightly.31 also with marks that build for size what seldom runs, from nightly.32 on with a profile, which marks too. A program with counters loads and searches made-up documents for that first, and what it did often is built to be fast.
+
+| `BUILT=` | how | says | for |
+|---|---|---|---|
+| `alike` | all with `--lto` alone, without profile and without marks | what the change does | single changes. 1, 1b, 4 and the slices do it by themselves |
+| `download` | each like its own download | what people get | the last check before a release. 2, 3, 5 and `6-singles.sh` do it by themselves |
+| `both` | one commit twice: the base like `alike`, the new one with its profile | what the profile alone does. NOT GOOD isn't a failure there: it names the searches that the profile makes dearer | once a nightly at most |
+
+- **A profile adds some 7 minutes to a commit, once: 0.7 SU** with 8 cores and 20 GB. That's reckoned from GitHub's builds, not measured here. Two in one job still fit into the 1.5 hours of `1-check.sh`. It also needs `python3`, `pgrep`, `shasum`, and of Clang `llvm-profdata` and the runtime for counters. The job looks for them first, and says NOT STARTED if one is missing.
+- Programs are kept in `$SHARE/sic-batch/nightly`, `plain` (without the marks that a version would make by itself) and `profiled`, results in folders that end with `-alike`, `-download` or `-both`, or with `-lto` if no side has a profile.
 
 **Meilisearch's program needs glibc 2.39,** as in Ubuntu 24.04. Only `2-random.sh` uses it, and says NOT STARTED at once if it can't start. On an older system: put Ubuntu 24.04's libraries in a folder, name the program `meilisearch-1.60.2.program`, and put this in its place, executable. `fetch.sh` leaves it alone.
 
     #!/bin/sh
     exec LIBRARIES/ld-linux-x86-64.so.2 --library-path LIBRARIES "$0.program" "$@"
 
-**Before anything is loaded: `./stores.sh`.** It lists every finished store under `$SHARE` with its format, its papers and the commit that wrote it. Of each format it marks one as TAKEN: the one that was finished last. Jobs 1b and 4 copy that one to the node and say in their log which it was. For another one, give 1b its whole path instead of `10` or `93`. A store of 93,036,792 papers in format 8 was made with nightly.29 (`d2a2672d`) on 30 December. If it's still there, it isn't loaded again. If it's gone, please say so: another load costs up to 31 SU, and that's the lead's word.
+**Before anything is loaded: `./stores.sh`.** It lists every finished store under `$SHARE` with its format, its papers and the commit that wrote it. **A store belongs to the commit that wrote it,** since two commits can write the same format differently: `1-check.sh` keeps each under its format and commit, like `stores/sic-9-f52e0da2`, the five that were used last, 6 GB each. A job asks the store that BASE wrote, else 1b and 4 NEW's, else the one of the format that was finished last, marked LAST here. The result names it, and says so if neither side wrote it. For a certain one, give 1b its name or its whole path instead of `10` or `93`. A store of 93,036,792 papers in format 8 was made with nightly.29 (`d2a2672d`) on 30 December. If it's still there, it isn't loaded again. If it's gone, please say so: another load costs up to 31 SU, and that's the lead's word.
 
 ## First, small: 4 SU
 In this order, each read before the next one starts. The last one waits for job 3.
@@ -42,7 +48,7 @@ In this order, each read before the next one starts. The last one waits for job 
 | | right is |
 |---|---|
 | `MINUTES=5 CASES=10 sbatch --time=00:30:00 2-random.sh BASE 1` | `RIGHT: … 0 new differences`, nothing under "broke off", nine kinds |
-| `TRY=yes sbatch --time=00:40:00 1-check.sh BASE BASE --load` | first line `GOOD`: the same program against itself, 200,000 papers loaded twice |
+| `TRY=yes sbatch --time=00:40:00 1-check.sh BASE BASE --load` | second line `GOOD`: the same program against itself, 200,000 papers loaded twice |
 | `FIRST=200 sbatch --time=00:30:00 4-survey93.sh BASE BASE` | `200 searches: +0.0…% instructions together`, all replies the same |
 
 If a try says anything else, please send its output and start nothing more of that job.
@@ -56,13 +62,13 @@ If a try says anything else, please send its output and start nothing more of th
    - `SEARCHES=searches/near.json sbatch 1-check.sh 406de915429f69411543c3410bf584fc7193ef05 3f6d02d7ea314b7155b0a72c0e83a0e442c91074 --load`: whether NEAR between very common words gets lists of its own. Two loads, likely 7 SU. A second result stands below the first.
    - `sbatch 1b-count.sh ed856082d2f711aa7b6884b78b0bfc2438322f3f 258ee76bff151634feb472b985f27b27178cecb1 10 searches/at465.json`, once 3 has left a store in format 9: whether reading stored starts before places goes on. Its `replies.ndjson` is needed too.
    - What an exact total costs, one program against itself, so `N=258ee76bff151634feb472b985f27b27178cecb1` twice. **Please send `counts.json` of each**, and stop after the first until somebody has read it: `sbatch 1b-count.sh $N $N 10 searches/total-full.json`, at most 3.1 SU, then `… 10 searches/total-capped.json`, at most 3.1, and only then `sbatch --mem=32G --time=01:15:00 1b-count.sh $N $N 93 searches/total-full.json`, at most 8. If the only store of 93 million is in format 8, the last one is for `44de44c3d7e7993a79599e8c16ba972d0262702a` twice.
-5. **1b and 1** for all else, any number side by side. If the lead says that a format changed under its old number, delete its folder in `$SHARE/sic-batch/stores` first.
+5. **1b and 1** for all else, any number side by side. Stores from before that are only named by their format, like `stores/sic-9`, still work, under the commit that wrote them.
 6. **3** once the lead names the commit, then **4**. **2** again for each nightly: `… HASH SEED large` and `… random` are the older kinds.
 
 ## Can many machines load one index: `6-slices.sh`
 Loads papers in slices, one server each, and once more in one go, puts the slices together and compares the whole replies. Three steps, one after the other, each at most 9.5 SU. `OPENALEX` as above.
 
-    H=4bab3db5b25f99fe7791c8ff8a31b6334e25bbd0; ./fetch.sh $H && TRY=yes sbatch 6-slices.sh $H    # 200,000 papers in 2 slices, likely 3 SU with building
+    H=4bab3db5b25f99fe7791c8ff8a31b6334e25bbd0; ./fetch.sh $H && TRY=yes sbatch 6-slices.sh $H    # 200,000 papers in 2 slices, likely 2 SU with building
     sbatch 6-slices.sh $H            # 10.3 million in 6 slices, likely 5
     sbatch 6-slices.sh $H --all      # a million, every field searchable, vectors, places and shapes, likely 2
 

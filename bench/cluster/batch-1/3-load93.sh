@@ -10,7 +10,7 @@
 #   Ends with   0 only if every upload succeeded, all papers are there and nothing is left to join
 hash=${1:?HASH}; batch=${BATCH:-${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")" && pwd)}}; . "$batch/node.sh" "load93-${hash:0:8}"
 oa=${OA:-$SHARE/sic-oa} kept=$sic/stores93/$hash sorted=${OA:-$SHARE/sic-oa}/sorted-5; [ ! -d "$kept" ] || { cat "$kept/load.txt"; exit 0; }
-room "${ROOM:-170}"; builds "$hash"; work=$here/93; mkdir "$work"; cp "$oa/manifest.json" "$work/" || exit 2
+room "${ROOM:-170}"; BUILT=${BUILT:-download}; builds "$hash"; work=$here/93; mkdir "$work"; cp "$oa/manifest.json" "$work/" || exit 2
 results() { cp "$work"/load.txt "$work"/store/grow.json "$here"/*.txt "$to/" 2>/dev/null; rm -rf "$kept.new-$$"; }
 if [ ! -e "$sorted/plan.json" ]; then
   [ -x "$sic/programs/subjects-$T" ] || program "$T" sic.subjects.main "$sic/programs/subjects-$T"

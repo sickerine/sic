@@ -5,13 +5,13 @@
 #   Does        loads 10.3 million papers as 6 slices and once more in one go, puts the slices together, and compares the whole replies of some 700 searches: at once,
 #               and again after the background joins, whose time it takes. With --all: a million papers with every field searchable, vectors, places and shapes
 #   Needs       8 cores, 24 GB, 80 minutes, 60 GB on the node's own disk. At most 9.5 SU, likely 5. With --all likely 2. TRY=yes: 200,000 papers in 2 slices, likely 1,
-#               and 2 more for whichever comes first, as it builds the program and its profile
+#               and 1 more for whichever comes first, as it builds the program
 #   Before      ./fetch.sh HASH, and slices_proof.py beside this file. OPENALEX is the folder with 0000.ndjson.gz to 0102.ndjson.gz, only read
-#   Comes back  proof.txt, at most 40 lines, printed too. It lies in $SHARE/sic-batch/results/slices-HASH-profile, for a try in slices-HASH-try-profile
+#   Comes back  proof.txt, at most 40 lines, printed too. It lies in $SHARE/sic-batch/results/slices-HASH-alike, for a try in slices-HASH-try-alike
 #   Ends with   0 RIGHT, 1 WRONG, 2 no answer
 hash=${1:?HASH}; shift; batch=${BATCH:-${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")" && pwd)}}; . "$batch/node.sh" "slices-${hash:0:8}${1:-}${TRY:+-try}"
 # What an earlier run left there mustn't pass for this one's.
-rm -f "${to%-lto}"-{lto,profile}/proof.txt; [ -d "${OPENALEX:?the folder with the files of papers}" ] || { echo "NOT STARTED: no folder $OPENALEX"; exit 2; }
+rm -f "${to%-lto}"-{lto,alike,download}/proof.txt; [ -d "${OPENALEX:?the folder with the files of papers}" ] || { echo "NOT STARTED: no folder $OPENALEX"; exit 2; }
 room "${ROOM:-60}"
 # Slices are put together by giving their files a second name in another folder. Not every disk can do that, and then they're copied.
 mkdir "$here/a" "$here/b"; : > "$here/a/file"; ln "$here/a/file" "$here/b/file" 2> "$here/why" && echo "LINKS: the node's own disk gives files a second name in another folder" ||

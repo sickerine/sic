@@ -4,7 +4,7 @@
 #   Decides     which kind of search is mended next, and whether something that's fine at 10 million papers has to come out again because it's dearer at 93
 #   Does        5,427 searches of 71 kinds with both builds, in the 93 million papers and in 10.3 million: counts, and whole replies compared
 #   Needs       8 cores, 48 GB, 1.75 hours, 90 GB on the node's own disk. At most 18.4 SU, likely 11
-#   Before      ./fetch.sh NEW BASE. Of BASE's format, the stores finished last are taken, and copied to the node: those of 3-load93.sh and 1-check.sh, or what stores.sh marks. Both builds have to read it
+#   Before      ./fetch.sh NEW BASE. Of BASE's format, the stores that BASE wrote are copied to the node, else NEW's, else those finished last, of 3-load93.sh, 1-check.sh or what stores.sh marks. Both builds have to read it
 #   When        once a day, only if a search changed since the last time
 #   Comes back  result.txt, at most 50 lines, printed too, and dearest.tsv with the 100 dearest. All else stays in $SHARE/sic-batch/results/survey-NEW-BASE
 #   Ends with   0 all asked, 1 a reply differs, 2 searches are missing: the same command goes on

@@ -10,7 +10,7 @@
 #   Ends with   0 RIGHT, 1 WRONG, 2 no answer
 hash=${1:?HASH} seed=${2:?SEED} job=${3:-wider}; batch=${BATCH:-${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")" && pwd)}}; . "$batch/node.sh" "$job-${hash:0:8}-$seed"
 "$sic/programs/meilisearch-1.60.2" --version > /dev/null 2>&1 || { echo "NOT STARTED: Meilisearch 1.60.2 can't start on this node. It needs glibc 2.39: see the README, 'Before'" >&2; exit 2; }
-room 30; mkdir "$here/tmp" "$here/random"; builds "$hash"; out=$here/random/$job-$seed-${hash:0:12}
+BUILT=${BUILT:-download}; room 30; mkdir "$here/tmp" "$here/random"; builds "$hash"; out=$here/random/$job-$seed-${hash:0:12}
 results() { cp -r "$out/new" "$out/done" "$out/summary.txt" "$here/result.txt" "$to/" 2>/dev/null; }
 zcat "$(ls "${OPENALEX:?}"/*.ndjson.gz | head -1)" 2>/dev/null | head -3000 > "$here/papers"
 export TMPDIR=$here/tmp COMMIT=$hash SIC_BINARY=${programs[0]} MEILISEARCH_BINARY=$sic/programs/meilisearch-1.60.2 RESULTS=$here/random CORES=$cores MINUTES=${MINUTES:-60} PAPERS=$here/papers

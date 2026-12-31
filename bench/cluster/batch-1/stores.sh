@@ -1,6 +1,6 @@
 #!/bin/bash
-# stores.sh   Which finished stores lie under $SHARE, whoever loaded them. Of each format with 10.3 or 93 million papers, the one that was finished last is what the jobs take: it's marked TAKEN, and linked where they look.
-#   Another one: 1b-count.sh and 5-first465.sh take the whole path of any store. Starts nothing and copies nothing. Look here before anything is loaded again.
+# stores.sh   Which finished stores lie under $SHARE, whoever loaded them. A job takes the one that its own commits wrote. Without one it takes, of those of its format, the one that was finished last, and its result says so: that one is marked LAST, and linked where they look.
+#   Another one: 1b-count.sh and 5-first465.sh take the whole path of any store, 1b-count.sh also a name in $SHARE/sic-batch/stores. Starts nothing and copies nothing. Look here before anything is loaded again.
 set -uo pipefail; : "${SHARE:?say where the lasting storage is}"; exec python3 - "$SHARE" <<'P'
 import json, os, subprocess, sys, time
 from pathlib import Path
@@ -20,7 +20,7 @@ found.sort(key=lambda one: (-one[2], one[1], -one[0]))
 taken = {}
 for ended, kind, papers, by, segments, size, load in found:
     first = papers in at and taken.setdefault((papers, kind), load) == load
-    print(f"{kind}, {papers} papers, written by {by}, {segments} segments, {size / 1e9:.1f} GB, finished {time.strftime('%d %b %H:%M', time.gmtime(ended))} UTC: {load}" + "   TAKEN" * first)
+    print(f"{kind}, {papers} papers, written by {by}, {segments} segments, {size / 1e9:.1f} GB, finished {time.strftime('%d %b %H:%M', time.gmtime(ended))} UTC: {load}" + "   LAST" * first)
 for (papers, kind), load in taken.items():
     folder = at[papers]
     folder.mkdir(parents=True, exist_ok=True)
