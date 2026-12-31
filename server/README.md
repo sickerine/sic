@@ -265,7 +265,7 @@ for each processor and at least 10 (`QUICK`), however many clients ask, and up t
 
 | What | At most | For each | Set by |
 | --- | --- | --- | --- |
-| Indexing and joins | 1 GiB, a budget and no hard limit: the peak can be higher, see below | server | `--max-indexing-memory`, `working_memory` in [write.blood](../index/write.blood), `join_limit` in [merge.blood](../index/merge.blood) |
+| Indexing and joins | 1 GiB, or a quarter of the memory there is if that's less: the machine's or the least limit of its groups (cgroup v1 or v2). A budget and no hard limit: the peak can be higher, see below | server | `--max-indexing-memory`, `usual_memory` in [tasks.blood](../tasks/tasks.blood), `working_memory` in [write.blood](../index/write.blood), `join_limit` in [merge.blood](../index/merge.blood) |
 | An upload of documents | its longest document and some MB, the rest is a file | upload | `PIECE`, `STEP` and `WINDOW` in [upload.blood](upload.blood) and [source.blood](source.blood) |
 | A Brotli body | the unpacked body plus a mapped file for large inputs, at most 4 at a time | server | `UNPACKED` in [serve.blood](serve.blood) |
 | Any other JSON body | 100 MB, **with no limit for all together** | connection | `--http-payload-size-limit` |
