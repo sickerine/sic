@@ -48,6 +48,8 @@ store. A snapshot and its segment views must stay together with any cursors made
   With `store.expected`, the number of documents that are going to come here or into slices that begin with this index, it learns once
   for so many, as soon as it has four times as many as `rows_for_announced` says, or 400,000, and not again before there are nine times as many as expected.
   If the memory only allows fewer, it learns again once it can from at least four times as many.
+  `store.beside(.Learning, …)` learns that on another thread while the store writes on, and `swap_in` gives the model to what comes next.
+  Segments from before are written anew by the first merge without `more`.
   Each segment keeps its model until a merge rewrites its records.
 - A merge of 1.5 million documents or more first learns from up to 56,500 of them, from all over. It takes the new model if that
   makes a thousand of them at least 20% smaller. To find out cheaply, it learns from a tenth of these first, and stops there
