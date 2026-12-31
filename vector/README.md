@@ -135,7 +135,7 @@ of retrievable manual vectors and the path for small live sets.
 
 With a `{"source":"builtIn"}` embedder, the index trains one table from
 up to 98,304 generated vectors in the first run. Only its two models use
-paired lists (`SCL3`). The list count
+paired lists (`SCL5`). The list count
 depends on that sample, up to 4,096. The table stays until the embedder is removed
 or gets another `model`.
 
