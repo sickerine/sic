@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Is one build of sic as good as the one it's based on, among 10.3 million papers? Counts, replies and cold searches, in one table.
 
-    candidate.py WORK BASE NEW PAPERS [--stores FOLDER] [--load] [--cores N] [--minutes N] [--each N] [--records N]
+    candidate.py WORK BASE NEW PAPERS [--stores FOLDER] [--load] [--also FILE] [--cores N] [--minutes N] [--each N] [--records N]
 
 BASE and NEW are server programs, best with their commit as file name. PAPERS has the packed files that openalex.py --sample makes. Everything is
 written to WORK, which has to be on a disk of this computer. FOLDER keeps the stores that were loaded, each by its format and the commit that wrote it,
@@ -11,7 +11,7 @@ like sic-9-f52e0da2, since two commits can write one format differently. The fiv
    Without that either, BASE loads the papers. NEW loads its own if it writes another format or can't open that one, and with --load, for a change to loading.
    Then BASE's own load is needed too, and the instructions of both are compared.
 2. 560 searches of 27 kinds, as large.py asks them, with everything in memory: the lowest count of 3 rounds, and of 6 if something seems dearer.
-   All replies are compared whole.
+   All replies are compared whole. Those of FILE, as large.py --questions takes it, are asked too, without sic's limit of 1.5 s. They have a line of their own and count the same.
 3. 3 (--each) searches of each kind, each asked of a server that has just started with nothing of the store in memory: bytes, rounds of the disk and the
    most pages that one thread waited for. Twice, and six times for kinds that seem worse. The replies have to be those of step 2's kind of search again.
 
@@ -43,6 +43,8 @@ COLD = (("bytes", "MB", 1e6, .05, 3), ("rounds", "rounds", 1, 1, 8), ("in_a_row"
 # turns, with the same bytes and waits, and another run of the same programs none. So more rounds alone count only from this on.
 ALONE = 1.5
 LINES, WIDE = 50, 170
+# The name of the file with the searches of --also.
+ALSO = "asked-too"
 
 
 def format_of(server, folder):
@@ -144,11 +146,11 @@ def keep(place, kept):
         shutil.rmtree(old, ignore_errors=True)
 
 
-def warm(work, places, servers, rounds, cores):
-    """large.py's comparison, with so many rounds in all."""
+def warm(work, places, servers, rounds, cores, also=None):
+    """large.py's comparison, with so many rounds in all, of its usual searches or of those in the file `also`."""
     code = subprocess.run([sys.executable, "-B", HERE + "/large.py", str(places[0]), ",".join(servers), "--rounds", str(rounds), "--cores", str(cores),
-                           *(["--new-work", str(places[1])] if places[1] != places[0] else [])], stdout=sys.stderr).returncode
-    found = glob.glob(f"{places[0]}/pairs/*.json")
+                           *(["--new-work", str(places[1])] if places[1] != places[0] else []), *(["--questions", str(also)] if also else [])], stdout=sys.stderr).returncode
+    found = [f for f in glob.glob(f"{places[0]}/pairs/*.json") if f.endswith(f"-{ALSO}.json") == bool(also)]
     if len(found) != 1:
         raise SystemExit(f"the searches broke off with {code}")
     pair = json.loads(Path(found[0]).read_text())
@@ -271,7 +273,21 @@ def worse_cold(state, asked, agree=AGREE):
     return tuple({kind: what for kind, what in found.items() if (kind in few and len(what) == 1) == apart} for apart in (False, True))
 
 
-def told(state, pair, names):
+def told_too(name, pair):
+    """The lines about the searches of --also, and what's wrong with them."""
+    asked, (best, kinds, single) = pair["questions"], judged(pair)
+    together = [sum(both[i] for both in best) for i in (0, 1)]
+    different = {d["question"]: d["what"] for r in pair["rounds"] for d in r["different"]}
+    dearer = sorted(((k, c) for k, c in kinds.items() if c > KIND), key=lambda one: -one[1])
+    apart = sorted((n for n, c in single.items() if c > SINGLE), key=lambda n: -single[n])
+    out = [f"{name}, {len(asked)} searches: {(together[1] / together[0] - 1) * 100:+.2f}% instructions together, {len(apart)} dearer by over {SINGLE}%, {len(dearer)} of {len(kinds)} kinds by over {KIND}%, "
+           + (f"{len(different)} REPLIES DIFFER" if different else "replies all the same")]
+    out += [f"  {what}: {asked[n][0]} {small(asked[n][1])}" for n, what in list(different.items())[:2]] + [f"  {c:+.1f}% {kind}" for kind, c in dearer[:2]]
+    out += [f"  {single[n]:+6.1f}%  {best[n][0] / 1e6:,.2f} -> {best[n][1] / 1e6:,.2f} million, {asked[n][0]} {small(asked[n][1])}" for n in apart[:3]]
+    return out, [f"{n} {what} in {name}" for n, what in ((len(different), "replies differ"), (len(dearer), f"kinds over {KIND}%"), (len(apart), f"searches over {SINGLE}%")) if n]
+
+
+def told(state, pair, names, too=None):
     """The result, at most LINES lines."""
     asked, (best, kinds, single) = pair["questions"], judged(pair)
     loads, why = state["loads"], []
@@ -307,7 +323,11 @@ def told(state, pair, names):
     worse, few = worse_cold(state, asked) if runs else ({}, {})
     if worse:
         why.append(f"{len(worse)} kinds read more when cold")
+    more, wrong = told_too(state["also"], too) if too else ([], [])
+    why += wrong
     missing = [] if state.get("cold_whole") else ["cold searches not all asked, time was up"]
+    if state.get("also") and not too:
+        missing.append(f"{state['also']} not asked, time was up")
     if dirty := sum(not r["clean"] for r in runs.values()):
         missing.append(f"{dirty} cold searches had something in memory")
     verdict = "NOT GOOD: " + ", ".join(why) if why else "NO ANSWER: " + ", ".join(missing) if missing else "GOOD"
@@ -323,6 +343,7 @@ def told(state, pair, names):
     many = lambda low, high=1e9: [n for n in sorted(single, key=lambda n: -single[n]) if low < single[n] <= high]
     out.append(f"searches over 5%: {len(many(5))}, over 1%: {len(many(1))}, cheaper by over 5%: {sum(c < -5 for c in single.values())}")
     out += [f"  {single[n]:+6.1f}%  {best[n][0] / 1e6:,.2f} -> {best[n][1] / 1e6:,.2f} million, {asked[n][0]} {small(asked[n][1])}" for n in (many(5) or many(1, 5)[:5])[:14]]
+    out += ["", *more] if more else []
     if runs:
         totals, unknown = {}, 0
         for kind, name, (was, now) in cold_kinds(state, asked):
@@ -343,7 +364,7 @@ def told(state, pair, names):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("work", type=Path), p.add_argument("base"), p.add_argument("new"), p.add_argument("papers", type=Path)
-    p.add_argument("--stores", type=Path), p.add_argument("--load", action="store_true"), p.add_argument("--records", type=int)
+    p.add_argument("--stores", type=Path), p.add_argument("--load", action="store_true"), p.add_argument("--records", type=int), p.add_argument("--also", type=Path)
     p.add_argument("--cores", type=int, default=8), p.add_argument("--minutes", type=float, default=80), p.add_argument("--each", type=int, default=3)
     a = p.parse_args()
     until, work = time.time() + a.minutes * 60, a.work.resolve()
@@ -387,10 +408,18 @@ def main():
     _, kinds, single = judged(pair)
     if (any(c > KIND for c in kinds.values()) or any(c > SINGLE for c in single.values())) and time.time() < until - 900:
         pair = warm(work, places, servers, MORE, min(4, a.cores))
+    too, state["also"] = None, a.also and a.also.stem
+    if a.also and time.time() < until - 900:
+        given = json.loads(a.also.read_text())
+        given = given if isinstance(given, dict) else {"searches": given}
+        write(work / f"{ALSO}.json", json.dumps({**given, "settings": {"searchCutoffMs": 600_000, **given.get("settings", {})}}, ensure_ascii=False))
+        too = warm(work, places, servers, ROUNDS, min(4, a.cores), work / f"{ALSO}.json")
+        if told_too("", too)[1] and time.time() < until - 900:
+            too = warm(work, places, servers, MORE, min(4, a.cores), work / f"{ALSO}.json")
     cold(work, places, servers, pair["questions"], a.each, until, state)
-    lines, bad, missing = told(state, pair, names)
+    lines, bad, missing = told(state, pair, names, too)
     write(work / "result.txt", "\n".join(lines) + "\n")
-    write(work / "result.json", json.dumps({"names": names, **state, "warm": pair}, ensure_ascii=False))
+    write(work / "result.json", json.dumps({"names": names, **state, "warm": pair, "too": too}, ensure_ascii=False))
     print("\n".join(lines), flush=True)
     sys.exit(1 if bad else 2 if missing else 0)
 

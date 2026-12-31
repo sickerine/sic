@@ -7,7 +7,7 @@ QUESTIONS is a JSON list of bodies for /search. The store is copied to FOLDER, o
 already. In each of 5 rounds (--rounds) every search gets a server that has just started with none of the store's files in memory, which is checked. It shows
 one page of papers first, as any first search has to read what all need. Then the search is asked, and twice again. The last time counts as the
 warm one, as what was read ahead may only have come during the second.
-With --apart the store may still have segments to join, which a small MEILI_MAX_INDEXING_MEMORY keeps as they are.
+With --apart the store may still have segments to join. A folder data/room in it keeps them as they are, since sic then takes the disk for full.
 Searches may take as long as they need: sic's own limit of 1.5 s is lifted, and the result says which would have reached it.
 
 A round of the disk begins with the first read that's sent after something of the round before came back. No rights are needed for that: a process of its own
