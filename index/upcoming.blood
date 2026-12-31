@@ -32,6 +32,8 @@ pub struct Upcoming {
     priv lengths: Option<(u64, u32, u32)> = .None
     // Only these rows of them, if any are named.
     priv sized: Vec<u32> = []
+    // It's about what filters and sorts read of these fields' columns in the segments from the first to before the second.
+    columns: Option<(u64, u64, Vec<u16>)> = .None
 }
 
 /// Wakes a disk worker to remove the files of interrupted joins.
@@ -101,6 +103,54 @@ pub fn LengthsAhead.begin(mut a: LengthsAhead, s: Snapshot, piece: u64, rows: u6
     s.tell(Upcoming { dir: s.state.dir.clone(), generation: s.generation(), lengths: .Some((piece, 0, seg.docs)), sized })
 }
 
+// One thread asks for no more bytes of columns at once than this, except for one segment. With twice as many on the way for each of
+// eight threads that's as much as a search asks for at its start.
+const COLUMNS_AHEAD: u64 = 8 << 20
+
+/// How far a thread that goes through windows has asked for the columns it reads there. What a filter or a sort reads of all segments
+/// can be more than is asked for at the start, and then each window would wait for its part of each column.
+pub struct ColumnsAhead {
+    // The window after the last one, how many it went through up to there without a gap, and how often it asked.
+    priv after: u64 = 0
+    priv row: u64 = 0
+    priv asked: u64 = 0
+    // The segment where it asks again, and the first one it hasn't asked for.
+    priv turn: u64 = 0
+    priv next: u64 = 0
+}
+
+pub fn ColumnsAhead.new() -> ColumnsAhead { ColumnsAhead {} }
+
+/// Says that the thread looks at these fields in a window's rows of a segment.
+@inline
+pub fn ColumnsAhead.reach(mut a: ColumnsAhead, s: Snapshot, n: u64, piece: u64, fields: () -> Vec<u16>) { if s.missed() { a.ask(s, n, piece, fields()) } }
+
+priv fn ColumnsAhead.ask(mut a: ColumnsAhead, s: Snapshot, n: u64, piece: u64, move fields: Vec<u16>) {
+    let .Some((from, to)) = a.claim(n, piece, s.segments(), { i => s.segment(i).columns_size(fields) }) else { return }
+    s.tell(Upcoming { dir: s.state.dir.clone(), generation: s.generation(), columns: .Some((from, to, fields)) })
+}
+
+// The segments to ask for now. A thread that only looks at a window here and there asks for none. One that goes through them in order
+// asks for a segment, and each time it gets to the ones it asked for last, for twice as many of the next ones.
+fn ColumnsAhead.claim(mut a: ColumnsAhead, n: u64, piece: u64, pieces: u64, size: (u64) -> u64) -> Option<(u64, u64)> {
+    if n + 1 != a.after {
+        a.row = if n == a.after { a.row + 1 } else { 1 }
+        a.after = n + 1
+    }
+    let from = std.num.max(a.next, piece)
+    if piece < a.turn || a.row < 2 * (a.asked + 1) || from >= pieces { return .None }
+    let (to, bytes) = (from + 1, size(from))
+    while to < pieces && to - from < 1u64 << std.num.min(a.asked, 32) {
+        bytes += size(to)
+        if bytes > COLUMNS_AHEAD { break }
+        to += 1
+    }
+    a.asked += 1
+    a.turn = from
+    a.next = to
+    .Some((from, to))
+}
+
 /// Whether it asks for the copies of an index's models, which stay in memory.
 pub fn Upcoming.keeps(h: Upcoming) -> bool { h.models }
 
@@ -155,6 +205,10 @@ pub fn Store.follow(s: Store, h: Upcoming, mut useless: u64, room: u64 = std.u64
         now.learn(Ahead { cold: true, empty: true })
         return now.prefetch_spellings(h.words, h.pairs) { => std.perf.now_ns() > h.until }
     }
+    if h.columns is .Some((from, to, fields)) {
+        let a = Ahead {}
+        return now.state.prefetch_columns(fields, mut a, std.u64.MAX, from, to)
+    }
     if useless >= USELESS && !h.sure {
         // Ranking has read the places it looked at, so these are others.
         let before = waited()
@@ -172,7 +226,9 @@ pub fn Store.follow(s: Store, h: Upcoming, mut useless: u64, room: u64 = std.u64
     // A search that found pages missing isn't doubted, so what its hints bring isn't counted.
     let before = if h.sure { Option<u64>.None } else { fetched() }
     let a = Ahead { cold: true }
-    if !h.lists.is_empty() { now.ask_for_lists(h, mut a) }
+    // Where fields end is asked for without waiting for anything, but the blocks of long lists only once their skips are there.
+    let ends = h.rows is .Ends
+    if !ends && !h.lists.is_empty() { now.ask_for_lists(h, mut a) }
     if h.stretches is .Some((piece, all)) {
         let base = now.state.files[piece].sections.words
         let reads: Vec<Read> = [Read { piece, start: base + from, end: base + to } for (from, to) in all]
@@ -197,6 +253,7 @@ pub fn Store.follow(s: Store, h: Upcoming, mut useless: u64, room: u64 = std.u64
         let rows = now.state.rows_of(h.docs)
         now.state.prefetch_rows(mut rows, h.rows, mut a, h.until)
     }
+    if ends && !h.lists.is_empty() { now.ask_for_lists(h, mut a) }
     useless = if before is .Some(n) && fetched() == .Some(n) { useless + 1 } else { 0 }
 }
 
@@ -434,18 +491,23 @@ fn Postings.expect_between(p: Postings, s: Snapshot, first: u32, last: u32) {
     s.tell(Upcoming { dir: s.state.dir.clone(), generation: s.generation(), lists, docs: [first, last], between: true })
 }
 
-/// How many windows to ask for the lists of at once. More would save hardly any waits, and what's read for nothing when a search ends grows with it.
+/// For how many windows at least to ask for the lists at once. How many more pays depends on what a search says about how far it goes.
 pub const LISTS_AHEAD: u64 = 4
 
 /// Says that the lists of all these words are read next, window by window from `n` on, and asks for a few windows at once. It's for a
 /// search that found pages missing before. Gives the first window it didn't ask for, which is none that exists for any other search.
 /// Lists of a single block are asked for the `first` time only, all of them: they're read whole, and each may be on a page of its own.
-pub fn Snapshot.expect_windows(s: Snapshot, words: [Postings], n: u64, first: bool) -> u64 {
+/// A search that has counted `good` of the `wanted` documents after which it may stop asks for more windows at once the longer it still takes.
+pub fn Snapshot.expect_windows(s: Snapshot, words: [Postings], n: u64, first: bool, good: u64 = 0, wanted: u64 = 0) -> u64 {
     if s.hints is .None || !std.os.linux() || !s.ahead().cold { return std.u64.MAX }
-    let next = n + LISTS_AHEAD
-    let (from, end) = ((n << 16).to_u32(), std.num.min(END_DOC, next << 16))
-    let lists: Vec<Listed> = []
-    for p in words { for l in p.covering(s, from, end) { if l.list.df > POSTING_BLOCK && lists.len() < MOST_LISTS { lists.push(l) } } }
+    let (windows, rows) = (s.windows(), 1u64)
+    for p in words { rows += p.df() }
+    let some = Prospect { good, wanted, stop: windows }.whole(n, LISTS_AHEAD, rows, windows)
+    let from = (n << 16).to_u32()
+    let lists = s.long_lists(words, n, n + some) { _ => true }
+    // Those that don't fit would be waited for one by one.
+    if some > LISTS_AHEAD && lists.len() == MOST_LISTS { some = LISTS_AHEAD; lists = s.long_lists(words, n, n + some) { _ => true } }
+    let (next, end) = (n + some, std.num.min(END_DOC, (n + some) << 16))
     // A prefix with very many words has too many of them.
     if first { for p in words { if !p.broad() { for l in p.lists { if l.list.df <= POSTING_BLOCK && lists.len() < MOST_LISTS { lists.push(l) } } } } }
     if !lists.is_empty() { s.tell(Upcoming { dir: s.state.dir.clone(), generation: s.generation(), lists, docs: [from, (end - 1).to_u32()], between: true }) }
@@ -461,67 +523,152 @@ pub struct Reach {
     // The same for the chosen documents of the other words.
     priv chosen: u64 = 0
     priv ahead: u64 = 1
+    // For how many of the words that was.
+    priv asked: u64 = 0
+    priv told: Prospect = Prospect {}
 }
+
+// What a search says about itself: how many hits are as good as any can be, of how many wanted, and the window it stops before. None are
+// wanted if it said nothing. With `together` other threads go through other windows of it.
+@derive(Copy)
+struct Prospect { good: u64 = 0, wanted: u64 = 0, stop: u64 = 0, together: bool = false }
 
 pub fn Reach.new() -> Reach { Reach {} }
 
+/// For a thread that goes through some of the windows of a search. What one of them has asked for the others don't ask for again.
+pub fn Reach.together() -> Reach { Reach { told: Prospect { together: true } } }
+
+/// Says that so many hits up to now are as good as any can be, that the search is done or has far less to read once it has `wanted` of
+/// them, and that it stops before the window `stop`. That tells how many windows it still needs.
+pub fn Reach.tell(mut r: Reach, good: u64, wanted: u64, stop: u64) { r.told = Prospect { good, wanted, stop, together: r.told.together } }
+
+/// Call this before threads go through a search together, with the first window that's left.
+pub fn Snapshot.reach_from(s: Snapshot, n: u64) { Shared.with_mutex(s.opened) { mut all => all.reach = Reach { next: n, chosen: n } } }
+
+// How many windows to ask for at once from window `n` on, mostly at least so many. If hits go on coming as they did, it's half of the windows that
+// the page still needs, so that few are read for nothing. A quarter of those gone through can't cost much more than they did.
+fn Prospect.stretch(t: Prospect, n: u64, least: u64) -> u64 {
+    if t.wanted == 0 { return least }
+    let needed = n.saturating_mul(t.wanted.saturating_sub(t.good)) / (2 * (t.good + 1))
+    let some = std.num.max(least, std.num.max(n / 4, std.num.min(needed, 2 * n)))
+    std.num.min(some, std.num.max(1, t.stop.saturating_sub(n)))
+}
+
+// The same for whole lists that have so many rows in all windows. Their part in some windows is asked for in one step.
+fn Prospect.whole(t: Prospect, n: u64, least: u64, rows: u64, windows: u64) -> u64 { std.num.min(t.stretch(n, least), std.num.max(LISTS_AHEAD, MOST_WHOLE * windows / rows)) }
+
 // If it takes so many documents of a window, most pages about where their fields end have one of them.
 priv const MANY_ENDS: u64 = 64
+// The most rows of whole lists to ask for at once. With their positions that's less than one step may read.
+const MOST_WHOLE: u64 = 8 << 20
+// Of threads that go through a search together none is further behind the others than so many windows.
+priv const BEHIND: u64 = 32
+
+// Which words are read as a whole from window `n` on, if `count` of its documents are read, and the windows to ask for of those from the
+// word `from` on. None if they were asked for before. From now on they count as asked for.
+priv fn Reach.claim_whole(mut r: Reach, t: Prospect, words: [Postings], n: u64, count: u64, windows: u64) -> (Vec<bool>, u64, (u64, u64)) {
+    let new = n >= r.next
+    if new { r.whole.clear() }
+    let from = r.whole.len()
+    let rows = 0u64
+    for p in words[std.num.min(from, words.len)..] {
+        let whole = count * 2 * windows * POSTING_BLOCK >= 4 * p.df()
+        if whole { rows += p.df() }
+        r.whole.push(whole)
+    }
+    let begin = if !t.together { n } else if new { std.num.clamp(r.next, n.saturating_sub(BEHIND), n) } else { n.saturating_sub(BEHIND) }
+    if new {
+        if rows == 0 { r.windows = 1 }
+        r.next = n + if rows == 0 { 1 } else { t.whole(n, r.windows, rows, windows) }
+        if rows != 0 { r.windows = std.num.min(LISTS_AHEAD, 2 * r.windows) }
+    }
+    (r.whole.clone(), from, if rows == 0 { (n, n) } else { (begin, r.next) })
+}
+
+// From which one on so many words still have to be asked for in the chosen documents of window `n`. None if all were.
+priv fn Reach.unasked(r: Reach, n: u64, words: u64) -> Option<u64> { if n >= r.chosen { .Some(0) } else if words > r.asked { .Some(r.asked) } else { .None } }
+
+// The windows whose documents with all words to ask for next, and from which word on, if those of window `n` are the ones that are read. None
+// if another thread has just done so.
+priv fn Reach.claim_chosen(mut r: Reach, t: Prospect, n: u64, words: u64, windows: u64) -> Option<(u64, u64, u64)> {
+    let .Some(from) = r.unasked(n, words) else { return .None }
+    let begin = if !t.together { n } else if from == 0 { std.num.clamp(r.chosen, n.saturating_sub(BEHIND), n) } else { n.saturating_sub(BEHIND) }
+    r.asked = words
+    // More words catch up with the others.
+    if from == 0 {
+        r.ahead = std.num.min(LISTS_AHEAD, 2 * r.ahead)
+        r.chosen = std.num.min(windows, n + t.stretch(n, r.ahead))
+    }
+    .Some((begin, r.chosen, from))
+}
+
+// Takes back the windows from `at` on that were claimed up to `last` and not asked for after all.
+priv fn Reach.give_back(mut r: Reach, at: u64, last: u64) { if r.chosen == last { r.chosen = at } }
+
+// The long lists of these words in some windows.
+priv fn Snapshot.long_lists(s: Snapshot, words: [Postings], from: u64, end: u64, taken: (u64) -> bool) -> Vec<Listed> {
+    let lists: Vec<Listed> = []
+    for i in 0..words.len {
+        if !taken(i) { continue }
+        for l in words[i].covering(s, (from << 16).to_u32(), std.num.min(END_DOC, end << 16)) { if l.list.df > POSTING_BLOCK && lists.len() < MOST_LISTS { lists.push(l) } }
+    }
+    lists
+}
+
+// Asks for all of these lists in some windows, also for their positions if they are read.
+priv fn Snapshot.expect_stretch(s: Snapshot, move lists: Vec<Listed>, from: u64, end: u64, positions: bool, rows: RowPart) {
+    if lists.is_empty() { return }
+    let docs: Vec<u32> = [(from << 16).to_u32(), (std.num.min(END_DOC, end << 16) - 1).to_u32()]
+    s.tell(Upcoming { dir: s.state.dir.clone(), generation: s.generation(), lists, positions, docs, between: true, rows })
+}
 
 /// Says that the positions of all these words are read next in the documents that `bits` chooses in window `n`, or in all, and where
-/// their fields end. If most blocks of a list have one of them, the next windows are asked for as well: one, then two, then four.
+/// their fields end. If most blocks of a list have one of them, the next windows are asked for as well: one, then two, then four, and more
+/// if `to` was told about the hits.
 /// Of the other lists only the documents in `bits` are asked for. `all` tells which documents of a window have all the words: if `bits` has
 /// at least half of them here, those of the next windows are asked for too.
 /// It's for a search that found pages missing before. If it's true, call `rows_read` once they are read.
 pub fn Snapshot.expect_rows(s: Snapshot, words: [Postings], n: u64, bits: [u64], mut to: Reach, all: (Window) -> Vec<u64>) -> bool {
     if words.is_empty() || !s.missed() { return false }
-    let (first, end) = ((n << 16).to_u32(), std.num.min(END_DOC, (n + 1) << 16))
     let count = 0u64
     for b in bits { count += b.popcount() }
     if bits.is_empty() { count = 65536 }
-    if n >= to.next || to.whole.len() != words.len {
-        let blocks = 2 * s.windows() * POSTING_BLOCK
-        to.whole = [count * blocks >= 4 * p.df() for p in words]
-        let any = to.whole.any({ x => x })
-        if !any { to.windows = 1 }
-        to.next = n + to.windows
-        if any {
-            to.windows = std.num.min(LISTS_AHEAD, 2 * to.windows)
-            let until = std.num.min(END_DOC, to.next << 16)
-            let lists: Vec<Listed> = []
-            for i in 0..words.len {
-                if !to.whole[i] { continue }
-                for l in words[i].covering(s, first, until) { if l.list.df > POSTING_BLOCK && lists.len() < MOST_LISTS { lists.push(l) } }
-            }
-            if !lists.is_empty() {
-                s.tell(Upcoming { dir: s.state.dir.clone(), generation: s.generation(), lists, positions: true, docs: [first, (until - 1).to_u32()], between: true,
-                    rows: if count >= MANY_ENDS { RowPart.Ends } else { RowPart.Nothing } })
-            }
-        }
+    let (windows, told) = (s.windows(), to.told)
+    let (whole, from, some) = if told.together { Shared.with_mutex(s.opened) { mut o => o.reach.claim_whole(told, words, n, count, windows) } } else { to.claim_whole(told, words, n, count, windows) }
+    if some.0 < some.1 {
+        let lists = s.long_lists(words, some.0, some.1) { i => i >= from && whole[i] }
+        s.expect_stretch(move lists, some.0, some.1, true, if count >= MANY_ENDS { .Ends } else { .Nothing })
     }
-    if !bits.is_empty() && n >= to.chosen {
+    // With whole stretches of all words and of where fields end nothing is left to ask for.
+    let settled = bits.is_empty() || count >= MANY_ENDS && whole[..words.len].all({ x => x })
+    let unasked: Option<u64> = if settled { .None } else if told.together { Shared.with_mutex(s.opened) { mut o => o.reach.unasked(n, words.len) } } else { to.unasked(n, words.len) }
+    if unasked is .Some(word) {
         let docs: Vec<u32> = []
-        push_rows(bits, first.to_u64(), mut docs)
-        to.chosen = n + 1
-        if n + 1 < s.windows() {
-            let here = 0u64
-            for b in all(Window.new(n)) { here += b.popcount() }
-            if here <= 2 * count {
-                to.ahead = std.num.min(LISTS_AHEAD, 2 * to.ahead)
-                while to.chosen < std.num.min(s.windows(), n + to.ahead) && docs.len() < MOST_AHEAD {
-                    push_rows(all(Window.new(to.chosen)), to.chosen << 16, mut docs)
-                    // The last one may not have fit.
-                    if docs.len() < MOST_AHEAD { to.chosen += 1 }
+        let (begin, end, least) = (n, n + 1, word)
+        let here = 0u64
+        if end < windows { for b in all(Window.new(n)) { here += b.popcount() } }
+        if end < windows && here <= 2 * count {
+            let claimed: Option<(u64, u64, u64)> = if told.together { Shared.with_mutex(s.opened) { mut o => o.reach.claim_chosen(told, n, words.len, windows) } } else { to.claim_chosen(told, n, words.len, windows) }
+            if claimed is .Some((first, last, other)) {
+                least = other
+                // Which documents have all words is read from their lists, and for many windows those may have to come from the disk too.
+                if last - first > LISTS_AHEAD {
+                    let lists = s.long_lists(words, first, last) { _ => true }
+                    s.expect_stretch(move lists, first, last, false, .Nothing)
                 }
-            } else { to.ahead = 1 }
-        }
-        let until = std.num.min(END_DOC, to.chosen << 16)
-        let lists: Vec<Listed> = []
-        for i in 0..words.len {
-            if to.whole[i] { continue }
-            for l in words[i].covering(s, first, until) { if l.list.df > POSTING_BLOCK && lists.len() < MOST_LISTS { lists.push(l) } }
-        }
-        let ends = count < MANY_ENDS || !to.whole.any({ x => x })
+                let at = first
+                while at < last && docs.len() < MOST_AHEAD {
+                    if at == n { push_rows(bits, at << 16, mut docs) } else { push_rows(all(Window.new(at)), at << 16, mut docs) }
+                    // The last one may not have fit.
+                    if docs.len() < MOST_AHEAD || at == n { at += 1 }
+                }
+                if at < last { if told.together { Shared.with_mutex(s.opened) { mut o => o.reach.give_back(at, last) } } else { to.give_back(at, last) } }
+                if at > n { begin = first; end = at } else { docs.clear() }
+            }
+        } else if !told.together { to.chosen = end; to.asked = words.len; to.ahead = 1 }
+        if docs.is_empty() { push_rows(bits, n << 16, mut docs) }
+        let lists = s.long_lists(words, begin, end) { i => i >= least && !whole[i] }
+        let ends = least == 0 && (count < MANY_ENDS || !whole[..words.len].any({ x => x }))
         if !lists.is_empty() || ends { s.leave_word(move lists, docs, true, if ends { .Ends } else { .Nothing }) }
     }
     Shared.with(s.missing) { word => let _ = word.fetch_or(8, .Relaxed) }
