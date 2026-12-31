@@ -158,6 +158,27 @@ if os.environ.get("LOOSE"):
     Group = Loose
 
 
+def io(group):
+    """What /proc says each of the group's processes has read and written. It's there without control groups too."""
+    for pid in group.processes():
+        try:
+            yield {k: int(x) for k, x in (line.split(": ") for line in open(f"/proc/{pid}/io").read().splitlines())}
+        except PermissionError:
+            raise SystemExit("may not read what the engine writes: run as root with all rights, or as the same user as the engine")
+        except OSError:
+            pass
+
+
+def written(group):
+    """Bytes its processes had written to the disk, less those of files removed before."""
+    return sum(x["write_bytes"] - x["cancelled_write_bytes"] for x in io(group))
+
+
+def loaded(group):
+    """Bytes its processes had read from the disk, also through mapped files."""
+    return sum(x["read_bytes"] for x in io(group))
+
+
 def files(folder):
     return [os.path.join(d, f) for d, _, fs in os.walk(folder) for f in fs if not os.path.islink(os.path.join(d, f))]
 

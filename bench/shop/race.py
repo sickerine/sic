@@ -7,12 +7,15 @@
 Linux, as root, for the control groups of ../engines/machine.py. With LOOSE=1 it needs neither, but then nothing limits the memory.
 SIC and MEILISEARCH name the programs.
 """
-import argparse, concurrent.futures, json, multiprocessing as mp, os, queue, random, signal, socket, sys, threading, time
+import argparse, array, collections, concurrent.futures, json, multiprocessing as mp, os, queue, random, signal, socket, sys, threading, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../engines"))
 import machine
 from engines import Elasticsearch, Http, Meilisearch, Sic
 
-TEXTS = ["title", "brand", "color", "points"]
+# No product has an offer at first. Changes of the kind `field` bring one and take it away again.
+TEXTS = ["title", "brand", "color", "points", "offer"]
+# What changes, and the field that tells whether a search sees it. A product that's deleted has to be gone.
+KINDS = {"mix": "price", "price": "price", "label": "color", "text": "points", "field": "offer", "whole": "price", "delete": None}
 now = machine.now
 
 
@@ -29,7 +32,8 @@ class Lucene(Elasticsearch):
         """Half of its memory is for the heap, as its documentation advises. And it doesn't start where the machine's own name leads nowhere, as
         in a container without a network. Then Java is told."""
         out, name = super().env(), socket.gethostname()
-        out["ES_JAVA_OPTS"] = f"-Xms{machine.MEMORY >> 21}m -Xmx{machine.MEMORY >> 21}m"
+        # Without the last one Java leaves a folder in /tmp.
+        out["ES_JAVA_OPTS"] = f"-Xms{machine.MEMORY >> 21}m -Xmx{machine.MEMORY >> 21}m -XX:-UsePerfData"
         try:
             socket.getaddrinfo(name, None)
         except OSError:
@@ -48,7 +52,7 @@ class Lucene(Elasticsearch):
         self.http.ask("PUT", "/docs", {
             "settings": {"number_of_shards": 1, "number_of_replicas": 0, "refresh_interval": "-1", "translog.durability": "async"},
             "mappings": {"dynamic": "strict", "properties": {
-                "id": {"type": "keyword"}, "title": words, "brand": name, "color": name, "points": words, "locale": {"type": "keyword"},
+                "id": {"type": "keyword"}, "title": words, "brand": name, "color": name, "points": words, "offer": words, "locale": {"type": "keyword"},
                 "price": {"type": "double"}, "stock": {"type": "integer"}, "in_stock": {"type": "boolean"}, "rating": {"type": "double"}, "reviews": {"type": "integer"}}}})
 
     def fill(self, file):
@@ -58,16 +62,18 @@ class Lucene(Elasticsearch):
     def open_up(self):
         self.http.ask("PUT", "/docs/_settings", {"index": {"refresh_interval": self.refreshes, "translog.durability": "request"}})
 
-    def body(self, rows):
-        return "".join(f'{{"update":{{"_id":"{k}"}}}}\n{{"doc":{json.dumps(d)}}}\n' for k, d in rows).encode()
+    def body(self, kind, rows):
+        one = {"delete": lambda k, d: f'{{"delete":{{"_id":"{k}"}}}}\n', "whole": lambda k, d: f'{{"index":{{"_id":"{k}"}}}}\n{json.dumps(d)}\n'}
+        update = lambda k, d: f'{{"update":{{"_id":"{k}"}}}}\n{{"doc":{json.dumps(d)}}}\n'
+        return "".join(one.get(kind, update)(k, d) for k, d in rows).encode()
 
-    def send(self, http, body, more=""):
+    def send(self, http, kind, body, more=""):
         answer = http.ask("POST", "/docs/_bulk?filter_path=errors" + more, body, "application/x-ndjson")
         if answer != {"errors": False}:
             raise SystemExit(answer)
 
-    def send_urgent(self, http, body):
-        self.send(http, body, "&refresh=true" if self.asked else "")
+    def send_urgent(self, http, kind, body):
+        self.send(http, kind, body, "&refresh=true" if self.asked else "")
 
     def waiting(self, http):
         return 0  # an answered change is done, but for the refresh
@@ -92,9 +98,13 @@ class Lucene(Elasticsearch):
             body["aggs"] = {f: {"terms": {"field": f, "size": 100}} for f in ("brand.is", "color.is", "rating")}
         return [h["_id"] for h in http.ask("POST", "/docs/_search?request_cache=false", body)["hits"]["hits"]]
 
-    def prices(self, http, ids):
-        a = http.ask("POST", "/docs/_search?request_cache=false", {"query": {"bool": {"filter": [{"terms": {"id": ids}}]}}, "size": len(ids), "_source": ["price"]})
-        return {h["_id"]: h["_source"]["price"] for h in a["hits"]["hits"]}
+    def values(self, http, ids, field):
+        a = http.ask("POST", "/docs/_search?request_cache=false", {"query": {"bool": {"filter": [{"terms": {"id": ids}}]}}, "size": len(ids), "_source": [field]})
+        return {h["_id"]: h["_source"].get(field) for h in a["hits"]["hits"]}
+
+    def having(self, http, word):
+        a = http.ask("POST", "/docs/_search?request_cache=false", {"query": {"multi_match": {"query": word, "fields": TEXTS}}, "size": 2, "_source": False})
+        return [h["_id"] for h in a["hits"]["hits"]]
 
     def count(self, most):
         self.refresh()
@@ -125,14 +135,19 @@ class Tasks:
     def open_up(self):
         pass
 
-    def body(self, rows):
+    def body(self, kind, rows):
+        if kind == "delete":
+            return json.dumps([k for k, _ in rows]).encode()
         return "".join(json.dumps({"id": k, **d}) + "\n" for k, d in rows).encode()
 
-    def send(self, http, body):
-        http.ask("PUT", "/indexes/docs/documents", body, "application/x-ndjson")
+    def send(self, http, kind, body):
+        if kind == "delete":
+            http.ask("POST", "/indexes/docs/documents/delete-batch", body)
+        else:
+            http.ask("POST" if kind == "whole" else "PUT", "/indexes/docs/documents", body, "application/x-ndjson")
 
-    def send_urgent(self, http, body):
-        self.send(http, body)
+    def send_urgent(self, http, kind, body):
+        self.send(http, kind, body)
 
     def waiting(self, http):
         return http.ask("GET", "/tasks?limit=1&statuses=enqueued,processing")["total"]
@@ -152,9 +167,12 @@ class Tasks:
             body["facets"] = ["brand", "color", "rating"]
         return [h["id"] for h in http.ask("POST", "/indexes/docs/search", body)["hits"]]
 
-    def prices(self, http, ids):
-        a = http.ask("POST", "/indexes/docs/search", {"filter": f"id IN {json.dumps(ids)}", "limit": len(ids), "attributesToRetrieve": ["id", "price"]})
-        return {str(h["id"]): h["price"] for h in a["hits"]}
+    def values(self, http, ids, field):
+        a = http.ask("POST", "/indexes/docs/search", {"filter": f"id IN {json.dumps(ids)}", "limit": len(ids), "attributesToRetrieve": ["id", field]})
+        return {str(h["id"]): h.get(field) for h in a["hits"]}
+
+    def having(self, http, word):
+        return [h["id"] for h in http.ask("POST", "/indexes/docs/search", {"q": f'"{word}"', "limit": 2, "attributesToRetrieve": ["id"]})["hits"]]
 
     def count(self, most):
         a = self.http.ask("POST", "/indexes/docs/search", {"filter": f"price <= {most}", "limit": 0, "facets": ["in_stock"]})
@@ -162,6 +180,17 @@ class Tasks:
 
     def product(self, k):
         return self.http.ask("GET", f"/indexes/docs/documents/{k}")
+
+    def has(self, table):
+        """The same table with what the store has now, once all that was sent is done. After a run that was stopped in the middle nobody else knows."""
+        while self.waiting(self.http):
+            time.sleep(0.1)
+        found, at, same = {}, 0, {}
+        while rows := self.http.ask("POST", "/indexes/docs/documents/fetch", {"offset": at, "limit": 20000, "fields": ["id", "price", "stock", "offer"]})["results"]:
+            for d in rows:
+                found[str(d["id"])] = (d["price"], d["stock"], {"offer": d["offer"]} if d.get("offer") else same)
+            at += len(rows)
+        return {k: found.get(k) for k in table}
 
 
 # By themselves both take two thirds of the machine's memory for indexing, whatever this is allowed. So it's two thirds of that.
@@ -219,7 +248,7 @@ class Watch:
     def __init__(self, engine):
         self.engine, self.over, self.high, self.user, self.system = engine, threading.Event(), {}, {}, {}
         self.pss, self.disk, self.loads, self.looks, self.slowest = 0, 0, [], 0, 0
-        self.began, self.first, self.mine = now(), self.ticks(), os.times()
+        self.began, self.first, self.mine, self.held = now(), self.ticks(), os.times(), self.throttled()
         self.look(True)
         self.base = sum(self.user.values()), sum(self.system.values())
         self.thread = threading.Thread(target=self.follow, daemon=True)
@@ -229,6 +258,25 @@ class Watch:
         """Of our cores together: programs, the kernel with interrupts, and what the machine's host took."""
         x = [list(map(int, line.split()[1:9])) for line in open("/proc/stat") if line.startswith("cpu") and line[3].isdigit() and int(line[3:].split()[0]) in CORES]
         return [sum(c[0] + c[1] for c in x), sum(c[2] + c[5] + c[6] for c in x), sum(c[7] for c in x)]
+
+    def throttled(self):
+        """Seconds that the group this runs in, or one above it, was made to wait because it had used up its share of the processors."""
+        most = 0
+        for line in open("/proc/self/cgroup"):
+            _, kinds, path = line.rstrip("\n").split(":", 2)
+            if kinds and "cpu" not in kinds.split(","):
+                continue
+            top = f"/sys/fs/cgroup/{kinds}" if kinds else "/sys/fs/cgroup"
+            while True:
+                try:
+                    x = dict(l.split() for l in open(f"{top}{path.rstrip('/')}/cpu.stat"))
+                    most = max(most, int(x.get("throttled_usec", 0)) / 1e6, int(x.get("throttled_time", 0)) / 1e9)
+                except (OSError, ValueError):
+                    pass
+                if path in ("", "/"):
+                    break
+                path = os.path.dirname(path)
+        return most
 
     def look(self, files=False):
         began, pss, disk = now(), 0, sum(machine.sizes(self.engine.files()).values()) if files else 0
@@ -269,7 +317,8 @@ class Watch:
         own = sum(self.system.values()) - self.base[1] + (t.system + t.children_system - mine.system - mine.children_system) * hz
         return {"PSS": self.pss, "VmHWM": sum(self.high.values()), "disk": self.disk, "looks": self.looks, "slowest look": round(self.slowest, 3),
                 "load": {"mean": round(sum(self.loads) / len(self.loads), 1), "most": max(self.loads)}, "cores": len(CORES), "of the processor": len(FIRST),
-                "others": round((programs - ours) / all, 4), "kernel besides ours": round((kernel - own) / all, 4), "stolen": round(stolen / all, 4)}
+                "others": round((programs - ours) / all, 4), "kernel besides ours": round((kernel - own) / all, 4), "stolen": round(stolen / all, 4),
+                "throttled": round((self.throttled() - self.held) / (now() - self.began) / len(CORES), 4)}
 
 
 def make(name, folder):
@@ -281,20 +330,6 @@ def start(engine):
     os.sched_setaffinity(0, server)
     engine.start()
     os.sched_setaffinity(0, clients)
-
-
-def written(engine):
-    """Bytes its processes had written to the disk, less those of files removed before."""
-    total = 0
-    for pid in engine.group.processes():
-        try:
-            x = dict(line.split(": ") for line in open(f"/proc/{pid}/io").read().splitlines())
-            total += int(x["write_bytes"]) - int(x["cancelled_write_bytes"])
-        except PermissionError:
-            raise SystemExit("may not read what the engine writes: run as root with all rights, or as the same user as the engine")
-        except OSError:
-            pass
-    return total
 
 
 def quiet(engine, most=20):
@@ -324,7 +359,7 @@ def idle_tasks(engine, me, seconds, begin, out):
 def tasks_alone(engine, a):
     engine.wait(engine.http.ask("POST", "/indexes", {"uid": "empty", "primaryKey": "id"}))
     quiet(engine)
-    begin, out, cpu, b = now() + 0.3, mp.Queue(), engine.group.cpu(), written(engine)
+    begin, out, cpu, b = now() + 0.3, mp.Queue(), engine.group.cpu(), machine.written(engine.group)
     jobs = [mp.Process(target=idle_tasks, args=(engine, i, a.seconds, begin, out)) for i in range(a.senders)]
     [j.start() for j in jobs]
     n = sum(out.get() for _ in jobs)
@@ -332,7 +367,7 @@ def tasks_alone(engine, a):
     while engine.waiting(engine.http):
         time.sleep(0.002)
     took, cpu = now() - begin, engine.group.cpu() - cpu
-    return {"tasks": n, "a second": round(n / took), "cpu us each": round(cpu / n * 1e6), "bytes each": round((written(engine) - b) / n)}
+    return {"tasks": n, "a second": round(n / took), "cpu us each": round(cpu / n * 1e6), "bytes each": round((machine.written(engine.group) - b) / n)}
 
 
 def shares(times):
@@ -341,20 +376,57 @@ def shares(times):
     return {"p50": at(.5), "p95": at(.95), "p99": at(.99), "slowest": at(1), "of": len(t)} if t else {"of": 0}
 
 
-def change(r, now_):
-    """Seven changes in ten are a new price, the others a new stock."""
-    price, stock = now_
-    if r.random() < 0.7:
-        price = round(max(0.49, price * r.uniform(0.8, 1.25)), 2)
-        return (price, stock), {"price": price}
-    stock = 0 if stock and r.random() < 0.15 else r.randint(1, 400)
-    return (price, stock), {"stock": stock, "in_stock": stock > 0}
+class Products:
+    """What the file of products has, by the place in it, which is also a product's place in the table."""
+
+    def __init__(self, path):
+        self.file, self.at = open(path, "rb"), array.array("Q", [0])
+        for line in self.file:
+            self.at.append(self.at[-1] + len(line))
+
+    def __getitem__(self, j):
+        return json.loads(os.pread(self.file.fileno(), self.at[j + 1] - self.at[j], self.at[j]))
+
+    def words(self, r, field):
+        """What some product has there."""
+        return self[r.randrange(len(self.at) - 1)][field].split() or ["new"]
 
 
-def sender(engine, me, senders, a, table, rate, seconds, begin, sent, most, stop, out):
+def change(kind, r, products, j, state, word=None):
+    """What a product is next, and what's sent for that: the fields that change, all of it, or nothing if it's deleted. With a word it's one that's
+    looked for, and what it gets differs from what it had."""
+    price, stock, more = state
+    if kind == "delete":
+        return None, None
+    if kind == "mix" and not word and r.random() >= 0.7:
+        # Seven changes in ten are a new price, the others a new stock.
+        stock = 0 if stock and r.random() < 0.15 else r.randint(1, 400)
+        return (price, stock, more), {"stock": stock, "in_stock": stock > 0}
+    if KINDS[kind] == "price":
+        price = round(price + 0.03 if word else max(0.49, price * r.uniform(0.8, 1.25)), 2)
+        d = {"price": price}
+        if kind == "whole":
+            d = {**products[j], **more, **d, "stock": stock, "in_stock": stock > 0}
+        return (price, stock, more), d
+    if kind == "label":
+        d = {"color": word or " ".join(products.words(r, "color"))}
+    elif kind == "text":
+        text = (more.get("points") or products[j]["points"]).split() or [""]
+        text[r.randrange(len(text))] = word or r.choice(products.words(r, "title"))
+        d = {"points": " ".join(text)}
+    else:
+        d = {"offer": None if more.get("offer") else " ".join([word or r.choice(products.words(r, "title")), r.choice(products.words(r, "title"))])}
+    return (price, stock, {**more, **d}), d
+
+
+def sender(engine, me, senders, a, table, products, kind, rate, seconds, begin, sent, most, stop, out):
     """Changes its share of the products. With a rate it sends at fixed times, late or not; without one as fast as `most` allows."""
     r, http = random.Random(f"{a.seed} {me} {begin}"), Http(engine.port, engine.headers)
-    mine, last, i, late = [k for j, k in enumerate(table) if j % senders == me and j % 97], {}, 0, []
+    mine, last, i, late = [(j, k) for j, (k, state) in enumerate(table.items()) if j % senders == me and j % 97 and state], {}, 0, []
+    r.shuffle(mine)
+    if kind == "field":
+        # The same ones again and again, so that soon as many lose it as get it.
+        mine = mine[:max(2 * a.batch, len(mine) // 100)]
     every = a.batch * senders / rate if rate else 0
     wait_until(begin + every * me / senders)
     while True:
@@ -362,16 +434,21 @@ def sender(engine, me, senders, a, table, rate, seconds, begin, sent, most, stop
         if t - begin >= seconds or (not rate and now() - begin >= seconds) or stop.is_set():
             break
         rows = {}
-        for k in r.sample(mine, a.batch):
-            state, d = change(r, last.get(k) or table[k])
-            last[k], rows[k] = state, d
-        body = engine.body(rows.items())
+        if kind == "delete":
+            some, mine = mine[:a.batch], mine[a.batch:]
+            if len(some) < a.batch:
+                raise SystemExit("there are no more products to delete")
+        else:
+            some = r.sample(mine, a.batch)
+        for j, k in some:
+            last[k], rows[k] = change(kind, r, products, j, last.get(k) or table[k])
+        body = engine.body(kind, rows.items())
         wait_until(t)
         # Asking costs the server something too, so not before each of many small requests.
         if not rate and most and i % max(1, most // senders // 2) == 0:
             while engine.waiting(http) > most:
                 time.sleep(0.002)
-        engine.send(http, body)
+        engine.send(http, kind, body)
         late.append(now() - t)
         with sent.get_lock():
             sent.value += a.batch
@@ -379,10 +456,10 @@ def sender(engine, me, senders, a, table, rate, seconds, begin, sent, most, stop
     out.put((last, late))
 
 
-def many_senders(engine, me, senders, a, table, *rest, out):
+def many_senders(engine, me, senders, a, *rest, out):
     """Several senders in one process, each with a connection of its own, so that they share the table."""
     done = queue.SimpleQueue()
-    jobs = [threading.Thread(target=sender, args=(engine, me + i * senders, senders * a.connections, a, table, *rest, done)) for i in range(a.connections)]
+    jobs = [threading.Thread(target=sender, args=(engine, me + i * senders, senders * a.connections, a, *rest, done)) for i in range(a.connections)]
     [j.start() for j in jobs], [j.join() for j in jobs]
     last, late = {}, []
     for _ in jobs:
@@ -405,41 +482,72 @@ def searcher(engine, me, a, questions, begin, seconds, stop, out):
     out.put((took, empty))
 
 
-def prober(engine, a, table, begin, seconds, stop, out):
+def prober(engine, a, table, products, kind, begin, seconds, stop, out):
     """Changes single products at fixed times, however long the ones before take, and asks for all that weren't seen yet until a search has
-    their new price. One after another would look least often while the server is slow. After a minute it gives up on one."""
-    http, r, took, last, waits, answered = Http(engine.port, engine.headers), random.Random(a.seed), [], {}, {}, {}
-    mine = [k for j, k in enumerate(table) if j % 97 == 0]
+    what they are now. One after another would look least often while the server is slow. After GIVE_UP seconds it gives up on one.
+    A new word also has to find its product, and one that was taken away nothing."""
+    http, r, took, last, waits, answered = Http(engine.port, engine.headers), random.Random(f"{a.seed} {begin}"), [], {}, {}, {}
+    mine = [(j, k) for j, (k, state) in enumerate(table.items()) if j % 97 == 0 and state]
     r.shuffle(mine)
-    due = [begin + 0.5 + (i + r.random()) / a.looks for i in range(int((seconds - 1.5) * a.looks))]
-    turns, own = iter(list(zip(due, mine))), threading.local()
+    turns, own = iter([begin + 0.5 + (i + r.random()) / a.looks for i in range(int((seconds - 1.5) * a.looks))]), threading.local()
+    words, with_offer, again, unseen, field = {}, collections.deque(), collections.deque(), 0, KINDS[kind]
 
-    def change_one(t, k):
+    def change_one(t, body):
         if not hasattr(own, "http"):
             own.http = Http(engine.port, engine.headers)
-        engine.send_urgent(own.http, engine.body([(k, {"price": last[k][0]})]))
-        answered[k] = now() - t
+        engine.send_urgent(own.http, kind, body)
+        answered[t] = now() - t
+
+    def seen_of(some):
+        """Those of them that searches see as they are now."""
+        have = engine.values(http, [k for _, k in some], field or "id")
+        for j, k in some:
+            if last[k] is None:
+                right = k not in have
+            elif field == "price":
+                right = have.get(k) == last[k][0]
+            else:
+                right = k in have and have[k] == last[k][2][field] and engine.having(http, words[k]) == ([k] if have[k] else [])
+            if right:
+                yield j, k
 
     with concurrent.futures.ThreadPoolExecutor(64) as pool:
         coming, sent = next(turns, None), []
         while coming or waits:
             if stop.is_set():
                 coming = None
-            while coming and now() >= coming[0]:
-                t, k = coming
-                last[k] = (round(table[k][0] + 0.03, 2), table[k][1])
-                waits[k] = t
-                sent.append(pool.submit(change_one, t, k))
+            while coming and now() >= coming:
+                # Every other one loses the offer that an earlier one got.
+                if len(sent) % 2 and with_offer:
+                    j, k = with_offer.popleft()
+                elif mine or again:
+                    # Once all had their turn they come again, each with a new word. What was deleted can't.
+                    j, k = mine.pop() if mine else again.popleft()
+                    words.pop(k, None)
+                else:
+                    coming = next(turns, None)
+                    continue
+                words.setdefault(k, "zxq" + "".join(r.choice("bdfgklmnprst") + r.choice("aeiou") for _ in range(6)))
+                last[k], d = change(kind, r, products, j, last.get(k) or table[k], words[k])
+                waits[j, k] = coming
+                sent.append(pool.submit(change_one, coming, engine.body(kind, [(k, d)])))
                 coming = next(turns, None)
-            if waits:
-                have = engine.prices(http, list(waits))
-                seen = now()
-                for k in [k for k, t in waits.items() if have.get(k) == last[k][0] or seen - t > GIVE_UP]:
-                    took.append((k, waits.pop(k), seen))
+            # Meilisearch and sic give at most 1,000 at a time by themselves.
+            some = list(waits)
+            for part in (some[i:i + 1000] for i in range(0, len(some), 1000)):
+                for one in seen_of(part):
+                    took.append((waits.pop(one), now()))
+                    if kind == "field" and last[one[1]][2]["offer"]:
+                        with_offer.append(one)
+                    elif kind != "delete":
+                        again.append(one)
+            for one in [one for one, t in waits.items() if now() - t > GIVE_UP]:
+                took.append((waits.pop(one), now()))
+                unseen += 1
             time.sleep(0.0005)
         for x in sent:
             x.result()
-    out.put((last, [(t - begin, seen - t, answered[k]) for k, t, seen in took]))
+    out.put((last, [(t - begin, seen - t, answered[t]) for t, seen in took], unseen))
 
 
 # An engine keeps up when it's never more than so many seconds behind. Some gather changes for seconds and do them together.
@@ -454,8 +562,15 @@ GROWS = 5
 FINISH = 15
 MINUTE = float(os.environ.get("MINUTE", 60))  # shorter only for trying the rule
 
-# After so many seconds a changed product is no longer looked for.
+# After so many seconds a changed product is no longer looked for. It counts as seen then, and how many there were is told.
 GIVE_UP = 60
+
+
+def piles_up(behind, rate):
+    """Whether changes pile up. If they do from the start, half as many more wait after three thirds of the time as after two. Where they don't, but
+    are done many together, it's about as many. So it's drawn halfway between, and what's within LATE seconds isn't looked at."""
+    third = len(behind) // 3
+    return third > 0 and max(behind) > rate * LATE and max(behind[2 * third:]) > 1.25 * max(behind[third:2 * third])
 
 
 def falls_behind(minutes, rate):
@@ -482,7 +597,7 @@ def held_by(processes):
     return total
 
 
-def phase(engine, a, table, questions, seconds, rate=None, updates=True, searches=False, probe=False, most=None):
+def phase(engine, a, table, products, questions, seconds, kind="mix", rate=None, updates=True, searches=False, probe=False, most=None):
     begin, sent, out = now() + 0.3, mp.Value("q", 0), {k: mp.Queue() for k in "usp"}
     jobs, spent, memory = [], mp.Queue(), 0
     # The rule is for the rate that's asked for while people search. The search for the most a second has steps of its own.
@@ -500,18 +615,22 @@ def phase(engine, a, table, questions, seconds, rate=None, updates=True, searche
     def client(kind, what, *args, **more):
         jobs.append((kind, mp.Process(target=timed, args=(what, args, more, spent))))
     for i in range(a.senders if updates else 0):
-        client("u", many_senders, engine, i, a.senders, a, table, rate, seconds, begin, sent, most, stop, out=out["u"])
+        client("u", many_senders, engine, i, a.senders, a, table, products, kind, rate, seconds, begin, sent, most, stop, out=out["u"])
     for i in range(a.clients if searches else 0):
         client("s", searcher, engine, i, a, questions, begin, seconds, stop, out["s"])
     if probe:
-        client("p", prober, engine, a, table, begin, seconds, stop, out["p"])
-    cpu, b, http = engine.group.cpu(), written(engine), Http(engine.port, engine.headers)
+        client("p", prober, engine, a, table, products, kind, begin, seconds, stop, out["p"])
+    cpu, b, http = engine.group.cpu(), machine.written(engine.group), Http(engine.port, engine.headers)
     for _, j in jobs:
         j.start()
-    behind, result, minutes = [], {}, []
+    behind, result, minutes, reads, clock = [], {}, [], [], time.time() - now() + begin
     wait_until(begin)
     while updates and now() < begin + seconds:
         time.sleep(1)
+        if failed := [j.exitcode for _, j in jobs if j.exitcode]:
+            raise SystemExit(f"a client failed, see the log: {failed}")
+        if a.times:
+            reads.append((round(now() - begin, 2), machine.loaded(engine.group)))
         if not memory and now() > begin + seconds * 0.8:
             memory = held_by([mp.current_process(), *(j for _, j in jobs)])
         # Changes that were due but aren't done.
@@ -521,7 +640,7 @@ def phase(engine, a, table, questions, seconds, rate=None, updates=True, searche
             engine.group.look()
             of = behind[-round(MINUTE):]
             waited.append(sum(of) / len(of))
-            minutes.append({"behind": max(of), "behind on average": round(waited[-1]), "cpu": round(engine.group.cpu() - cpu), "written": written(engine) - b,
+            minutes.append({"behind": max(of), "behind on average": round(waited[-1]), "cpu": round(engine.group.cpu() - cpu), "written": machine.written(engine.group) - b,
                             "disk": sum(machine.sizes(engine.files()).values())})
             if ruled and falls_behind(waited, rate):
                 ended = now()
@@ -534,12 +653,21 @@ def phase(engine, a, table, questions, seconds, rate=None, updates=True, searche
     while ended and still() and now() < ended + FINISH * MINUTE:
         time.sleep(0.002)
     got = {k: [] for k in "usp"}
+
+    def told(by):
+        """What a client says in the end. One that failed says nothing, and would be waited for without end."""
+        while True:
+            try:
+                return by.get(timeout=1)
+            except queue.Empty:
+                if failed := [j.exitcode for _, j in jobs if j.exitcode]:
+                    raise SystemExit(f"a client failed, see the log: {failed}")
     for k, _ in jobs:
-        got[k].append(out[k].get())
+        got[k].append(told(out[k]))
     for _, j in jobs:
         j.join()
     over = now()
-    took = [spent.get() for _ in jobs]
+    took = [told(spent) for _ in jobs]
     result["clients"] = {"cores": len(cores()[1]), "busy": round(sum(took) / (over - begin) / len(cores()[1]), 3), "busiest": round(max(took) / (over - begin), 3), "memory": memory}
     over = ended or begin + seconds
     while left := still():
@@ -558,14 +686,16 @@ def phase(engine, a, table, questions, seconds, rate=None, updates=True, searche
         result["changes"], result["seconds until done"] = sent.value, round(now() - begin, 2)
         result["behind"], result["most behind"] = behind[:: max(1, len(behind) // 20)], max(behind)
         result["behind at the end"] = behind[-1]
+        if rate:
+            result["piles up"] = piles_up(behind, rate)
         result.setdefault("done a second", round(sent.value / (now() - begin)))
         result["answered"] = shares([x for _, late in got["u"] for x in late])
         for last, _ in got["u"]:
             table.update(last)
-    result["cpu until done"], result["written until done"] = round(engine.group.cpu() - cpu, 2), written(engine) - b
+    result["cpu until done"], result["written until done"] = round(engine.group.cpu() - cpu, 2), machine.written(engine.group) - b
     if updates and not searches:
         quiet(engine)
-        result["cpu"], result["written"] = round(engine.group.cpu() - cpu, 2), written(engine) - b
+        result["cpu"], result["written"] = round(engine.group.cpu() - cpu, 2), machine.written(engine.group) - b
     if searches:
         all = {}
         for took, _ in got["s"]:
@@ -576,7 +706,7 @@ def phase(engine, a, table, questions, seconds, rate=None, updates=True, searche
             m["searches"] = shares([x for t in all.values() for at_, x in t if at_ // MINUTE == i])
         result["empty"] = sum(e for _, e in got["s"])
     if probe:
-        last, took = got["p"][0]
+        last, took, result["never seen"] = got["p"][0]
         table.update(last)
         result["visible"] = shares([x for _, x, _ in took])
         result["visible change answered"] = shares([x for *_, x in took])
@@ -584,20 +714,28 @@ def phase(engine, a, table, questions, seconds, rate=None, updates=True, searche
             m["visible"] = shares([x for at_, x, _ in took if at_ // MINUTE == i])
     if minutes:
         result["minute by minute"] = minutes
+    if a.times:
+        # When each was due, in seconds since the part began, and the milliseconds it took.
+        short = lambda some: sorted((round(at_, 2), round(x * 1000, 2)) for at_, x in some)
+        result["times"] = {"began": round(clock, 2), "read": reads, "searches": short(x for t in all.values() for x in t) if searches else [],
+                           "visible": short((at_, x) for at_, x, _ in took) if probe else []}
     print(f"{now() - begin:.0f} s: {rate or 'most'} changes a second, {result.get('changes', 0)} made", file=sys.stderr, flush=True)
     return result
 
 
 def check(engine, table, r):
     """Compares what the engine has with what was loaded and sent."""
+    engine.refresh()
     if (w := engine.waiting(engine.http)) != 0:
         raise SystemExit(f"{w} still wait")
     wrong = 0
-    for k in r.sample(list(table), 300):
-        d = engine.product(k)
-        wrong += (d["price"], d["stock"], d["in_stock"]) != (*table[k], table[k][1] > 0)
+    there, gone = [k for k, state in table.items() if state], [k for k, state in table.items() if not state]
+    for k in r.sample(there, 300):
+        d, (price, stock, more) = engine.product(k), table[k]
+        wrong += any(d.get(f) != x for f, x in {"price": price, "stock": stock, "in_stock": stock > 0, **more}.items())
+    wrong += len(engine.values(engine.http, r.sample(gone, min(300, len(gone))), "price")) if gone else 0
     for most in (5, 20, 50.49, 9999):
-        want = sum(1 for p, s in table.values() if s > 0 and p <= most)
+        want = sum(1 for state in table.values() if state and state[1] > 0 and state[0] <= most)
         if (have := engine.count(most)) != want:
             wrong += 1
             print(f"under {most}: {have} instead of {want}", file=sys.stderr)
@@ -628,17 +766,20 @@ def load(a):
 
 
 def run(a):
-    table = {}
+    table, same = {}, {}
     for line in open(f"{a.folder}/numbers-{a.products}.tsv"):
         k, price, stock = line.rstrip("\n").split("\t")
-        table[k] = (float(price), int(stock))
+        table[k] = (float(price), int(stock), same)
+    products = Products(f"{a.folder}/products-{a.products}.ndjson")
     questions = json.load(open(f"{a.folder}/questions-{a.products}.json"))
     engine, r = make(a.engine, a.store), random.Random(a.seed)
     result = {"engine": a.engine, "products": a.products, "batch": a.batch, "searches a second": a.searches}
     try:
         start(engine)
-        if a.changed and os.path.exists(a.changed):
-            table = {k: tuple(v) for k, v in json.load(open(a.changed)).items()}
+        if a.unfinished:
+            table = engine.has(table)
+        elif a.changed and os.path.exists(a.changed):
+            table = {k: v and tuple(v) for k, v in json.load(open(a.changed)).items()}
         # Changes from an earlier run leave other prices and more segments, and then its times would be those of another race.
         if wrong := check(engine, table, random.Random(a.seed)):
             raise SystemExit(f"The store doesn't have what it was loaded with ({wrong} differences found): load it anew, or name the file of the run before with --changed")
@@ -653,13 +794,13 @@ def run(a):
         print(f"{now() - began:.0f} s: 1,000 searches to warm up", file=sys.stderr, flush=True)
         quiet(engine)
         watch = Watch(engine)
-        result["searched"] = engine.searched()
+        result["version"], result["searched"] = engine.version, engine.searched()
         if isinstance(engine, Lucene):
             if a.refresh == "asked":
                 engine.asked, engine.refreshes = True, "1s"
                 engine.open_up()
             result["refresh"] = a.refresh
-        go = lambda **how: phase(engine, a, table, questions, **how)
+        go = lambda **how: phase(engine, a, table, products, questions, **how)
         if "searches" in a.parts:
             result["alone"] = go(seconds=a.alone or a.seconds, updates=False, searches=True)
         if "tasks" in a.parts and isinstance(engine, Tasks):
@@ -676,9 +817,18 @@ def run(a):
                 if held and strictly:
                     break
         if "both" in a.parts:
-            for rate in a.rates:
-                result.setdefault("both", []).append({"a second": rate, **go(seconds=a.seconds, rate=rate, searches=True, probe=True)})
-                if "fell behind after" in result["both"][-1]:
+            if a.warm:
+                # Kept, but never counted: a server that has just started is slow with whatever comes first.
+                result["warm"] = go(seconds=a.warm, kind="price", rate=a.rates[0], searches=True, probe=True)
+            for kind in a.kinds:
+                for rate in a.rates:
+                    quiet(engine, 60)
+                    x = go(seconds=a.seconds, kind=kind, rate=rate, searches=True, probe=True)
+                    result.setdefault("both", []).append({"kind": kind, "a second": rate, "held": x["most behind"] <= rate * LATE, **x})
+                    if "fell behind after" in x or x["piles up"]:
+                        break
+                # The next kind goes on once all is done. If it isn't after that long, there's nothing more to learn.
+                if "fell behind after" in x and engine.waiting(engine.http):
                     break
         result["used"] = watch.result()
         # Nobody waits for what an engine that fell behind still has to do, so there's nothing to compare.
@@ -716,7 +866,9 @@ def main():
         if name == "load":
             x.add_argument("--searched", choices=["texts", "all"], default="texts", help="the four texts, or every field as sic and Meilisearch do by themselves")
     x.add_argument("--batch", type=int, default=100, help="changes in one request")
-    x.add_argument("--rates", type=float, nargs="*", default=[1000], help="changes a second while people search")
+    x.add_argument("--kinds", nargs="*", choices=KINDS, default=["mix"], help="what changes while people search, one kind after the other: seven prices in ten and else the stock, only prices, "
+                   "colors, a word in the bullet points, an offer that comes and goes, all of a product, or it's deleted, which has to come last")
+    x.add_argument("--rates", type=float, nargs="*", default=[1000], help="changes a second while people search, from the lowest up: it stops at the first at which they pile up")
     x.add_argument("--searches", type=float, default=100, help="searches a second")
     x.add_argument("--clients", type=int, default=8), x.add_argument("--senders", type=int, default=4)
     x.add_argument("--connections", type=int, default=1, help="how many each sender has, to send as many shops at once do")
@@ -727,7 +879,10 @@ def main():
     x.add_argument("--most", type=float, help="seconds of looking for the most changes a second, if not --seconds")
     x.add_argument("--alone", type=float, help="seconds of searches without changes, if not --seconds")
     x.add_argument("--parts", nargs="*", default=["searches", "most", "both"]), x.add_argument("--seed", type=int, default=1)
+    x.add_argument("--warm", type=float, default=0, help="seconds of price changes with searches beside them before the first kind, at the first rate, which don't count")
+    x.add_argument("--times", action="store_true", help="keep when each search and each change that was looked for was due and how long it took, and the bytes read from the disk by second")
     x.add_argument("--changed", help="a file that keeps what the store has now, for a further run on it")
+    x.add_argument("--unfinished", action="store_true", help="sic and Meilisearch: a run on this store was stopped in the middle, so ask the engine what it has")
     a = p.parse_args()
     a.go(a)
 
