@@ -44,7 +44,9 @@ struct App {
     tuned: Mutex<Vec<Tuned>>
     /// The dynamic search rules, read.
     steering: Mutex<Steering>
-    tally: Mutex<Tally>
+    /// What each thread that answers has counted, and in the first what anybody else has.
+    tallies: Vec<Mutex<Tally>>
+    priv seats: std.sync.Atomic<u64>
     logs: Mutex<Logs>
     /// Who wants to hear about requests, as `Ears.number` tells it.
     heard: std.sync.Atomic<u64>
@@ -181,14 +183,15 @@ fn quick_threads(processors: u64) -> u64 { std.num.max(QUICK, processors) }
 pub fn App.new(move options: Options, processors: u64 = 1) -> App needs { std.os.KqueueSys, std.os.EpollSys } fails { std.sys.IoError } {
     let queue = Queue.open()?
     let places = all_places(options.ask)
-    let tally = Tally.new(places)
     let room = processors.saturating_mul(options.searches_per_core).saturating_add(options.search_queue)
     let own = options.log
     let kept = sic.embedders.Kept.new() ?? fail std.sys.IoError { path: "", kind: .Invalid }
     let recent = Recent.new(options.vectors) catch { _ => { sic.embedders.Kept.close(move kept); fail std.sys.IoError { path: "", kind: .Invalid } } }
+    let tallies = Vec.new_linear<Mutex<Tally>>()
+    for _ in 0..quick_threads(processors) + THREADS + 1 { tallies.push_linear(Mutex.new(Tally.new(places))) }
     let app = App {
         options: move options, queue: move queue, places: move places, forms: Forms.new(), followers: std.sync.Channel.unbounded(), talks: std.sync.Channel.unbounded(), talking: Mutex.new(0), parked: Mutex.new(Parking { all: Map.new() }), packed: Mutex.new(Packed {}), shut_out: Mutex.new(ShutOut {}), promised: Mutex.new(Promised {})
-        questions: sic.bm25.Cache.new(), counted: sic.filter.Counted.new(), numbered: sic.filter.Numberings.new(), recent: move recent, kept: move kept, tuned: Mutex.new([]), steering: Mutex.new(Steering {}), tally: Mutex.new(move tally), logs: Mutex.new(Logs { unsent: Pile.new(), own, unwritten: Pile.new() }), heard: std.sync.Atomic.new(0u64), unwritten: std.sync.Channel.new(1), told: Mutex.new(Told {})
+        questions: sic.bm25.Cache.new(), counted: sic.filter.Counted.new(), numbered: sic.filter.Numberings.new(), recent: move recent, kept: move kept, tuned: Mutex.new([]), steering: Mutex.new(Steering {}), tallies: move tallies, seats: std.sync.Atomic.new(0u64), logs: Mutex.new(Logs { unsent: Pile.new(), own, unwritten: Pile.new() }), heard: std.sync.Atomic.new(0u64), unwritten: std.sync.Channel.new(1), told: Mutex.new(Told {})
         searches: std.sync.Atomic.new(0u64), waiting: std.sync.Atomic.new(0u64), room, line: Mutex.new(Crowd {}), standing: std.sync.Atomic.new(0u64)
         quick: quick_threads(processors), busy: std.sync.Atomic.new(0u64), open: std.sync.Atomic.new(0u64), unasked: std.sync.Atomic.new(false), bell: std.sync.Channel.new(1), dozing: std.sync.Atomic.new(0u64)
     }
@@ -211,7 +214,7 @@ pub fn App.close(move app: App) {
     sic.embedders.Kept.close(move app.kept)
     let _ = Mutex.into_inner(move app.tuned)
     let _ = Mutex.into_inner(move app.steering)
-    let _ = Mutex.into_inner(move app.tally)
+    Vec.drain_with(move app.tallies) { move t => let _ = Mutex.into_inner(move t) }
     let _ = Mutex.into_inner(move app.logs)
     let _ = Mutex.into_inner(move app.told)
     let _ = Mutex.into_inner(move app.line)
@@ -329,6 +332,7 @@ fn App.serve(app: App, e: sic.tasks.Engine, patient: std.sync.Sink<Job>) needs {
     let rx = std.bytes.Bytes.with_capacity(READ)
     let out = std.bytes.Bytes.with_capacity(READ)
     let desk = Desk.new(false)
+    desk.seat = app.seat()
     let watch: Option<Watch> = .None
     let _ = app.busy.fetch_add(1, .SeqCst)
     while true {
@@ -531,6 +535,7 @@ priv const CONTINUE: str = "HTTP/1.1 100 Continue\r\n\r\n"
 /// A patient thread's work. It doesn't return.
 pub fn App.attend(app: App, e: sic.tasks.Engine, jobs: std.sync.Receiver<Job>, patient: std.sync.Sink<Job>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
     let desk = Desk.new(true)
+    desk.seat = app.seat()
     let out = std.bytes.Bytes.new()
     while true {
         let job = jobs.recv() ?? return
@@ -635,13 +640,15 @@ fn App.page_of(app: App, head: Head, lines: [u8]) -> Page { match app.door(head.
 
 /// What a thread keeps from one request to the next.
 struct Desk {
+    /// Which of the app's tallies it counts in.
+    seat: u64
     priv patient: bool
     priv today: Today
     priv answer: Answer
     priv packer: Packer
 }
 
-pub fn Desk.new(patient: bool) -> Desk { Desk { patient, today: Today {}, answer: Answer.new(), packer: Packer.new() } }
+pub fn Desk.new(patient: bool) -> Desk { Desk { patient, seat: 0, today: Today {}, answer: Answer.new(), packer: Packer.new() } }
 
 priv fn request_of(app: App, head: Head, lines: [u8], body: [u8], patient: bool) -> Request from { lines, body } {
     let path = lines[head.path.from..head.path.to]
@@ -651,7 +658,7 @@ priv fn request_of(app: App, head: Head, lines: [u8], body: [u8], patient: bool)
 
 /// Adds the answer to `out`, and to the counts. `begun` is when the request began.
 priv fn Desk.write(mut d: Desk, app: App, r: Request, begun: Begun, mut out: std.bytes.Bytes) needs { std.sys.Clock } {
-    app.end(r, begun, d.answer)
+    app.end(d.seat, r, begun, d.answer)
     d.answer.pack(r.head.encoding, mut d.packer)
     d.answer.write(r, d.today.text(), r.head.close, mut out)
 }
