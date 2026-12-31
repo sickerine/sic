@@ -210,7 +210,7 @@ stores four bytes per row and eight per list boundary. Reuse it while the filter
 and segment are unchanged.
 
 For paired lists `lists.scan_selected(route, signs, selection, first, mut search, accept)?`
-scores all selected rows, and few others.
+scores the selected rows and no others.
 
 Pass `lists.filtered(route, selection, target)?` to either scan method.
 The target counts selected rows. If the selection fits, the spans cover
