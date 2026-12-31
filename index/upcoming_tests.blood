@@ -189,6 +189,173 @@ test "the rows of the next windows are asked for too, if those that have all wor
     }
 }
 
+test "a search asks for no more windows than it's likely to need, but for some" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..500 {
+        let (n, wanted, least) = (r.below(4000), 1 + r.below(60), 1 + r.below(LISTS_AHEAD))
+        let good = r.below(wanted + 1)
+        let t = Prospect { good, wanted, stop: n + 1 + r.below(8000) }
+        let got = t.stretch(n, least)
+        // Window by window: up to half of what's missing comes in as many windows as it takes at one hit more than there are.
+        let some = 0u64
+        while some < 2 * n && 2 * (some + 1) * (good + 1) <= n * (wanted - good) { some += 1 }
+        let want = std.num.min(std.num.max(least, std.num.max(n / 4, some)), t.stop - n)
+        assert got == want && got != 0
+        // The more hits there are, the fewer windows.
+        if good < wanted { assert Prospect { good: good + 1, wanted, stop: t.stop }.stretch(n, least) <= got }
+    }
+    // Whoever says nothing gets as many as before, and at the end one is asked for anyway.
+    assert Prospect {}.stretch(1000, 4) == 4 && Prospect { wanted: 20, stop: 5 }.stretch(5, 4) == 1
+}
+
+// A store of twelve windows. All documents have "x", all but the first "y", and one in a hundred "rare".
+priv fn twelve_windows(store: Store) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let b = Batch.new()
+    for i in 0..12u64 << 16 { b.put("{\"id\":$i,\"t\":\"${if i == 0 { "x" } else if i % 100 == 7 { "x y rare" } else { "x y" }}\"}") }
+    let _ = store.write(b, 1 << 30)?
+}
+
+// The first documents of a window.
+priv fn first_rows(count: u64) -> Vec<u64> { [if (i + 1) * 64 <= count { std.u64.MAX } else if i * 64 < count { (1u64 << (count & 63)) - 1 } else { 0u64 } for i in 0..1024u64] }
+
+priv fn Postings.has_list(p: Postings, l: Listed) -> bool { p.lists.any({ x => x.piece == l.piece && x.list.docs == l.list.docs }) }
+
+test "a page with few hits asks for more windows at once, and all of their documents once" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let hints = std.sync.Channel.new<Upcoming>(64)
+        defer std.sync.Channel.release(move hints)
+        let opened = Store.open("db")?
+        let store = Store.hinting(move opened, hints.sink())
+        defer Store.close(move store)
+        twelve_windows(store)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.windows() == 12
+        s.learn(Ahead { cold: true })
+        let rare = s.postings("rare")
+        let words = [s.postings("x"), s.postings("y")]
+        let every: Vec<u32> = []
+        rare.ids(s, Window { start: 0, end: 12 << 16 }, mut every)
+        let few: Vec<(u32, u32)> = [(0, 2), (2, 6), (6, 12)]
+        let more: Vec<(u32, u32)> = [(0, 2), (2, 6), (6, 10), (10, 12)]
+        for (good, wanted) in [(0u64, 20u64), (19, 20), (0, 0)] {
+            let to = Reach.new()
+            let asked: Vec<(u32, u32)> = []
+            let docs: Vec<u32> = []
+            for n in 0..12u64 {
+                to.tell(good, wanted, 12)
+                assert s.expect_rows(words[..1], n, rare.bitmap(s, Window.new(n)), mut to) { w => rare.bitmap(s, w) }
+                s.rows_read()
+                while hints.len() != 0 {
+                    let h: Upcoming = hints.recv()?
+                    // The lists of many windows are asked for before anybody looks there for the documents.
+                    if h.between { assert !h.positions && (h.docs[1] - h.docs[0]) >> 16 >= LISTS_AHEAD.to_u32(); continue }
+                    assert h.positions && h.rows is .Ends && h.docs[0] >> 16 == n.to_u32() && words[0].has_list(h.lists[0])
+                    asked.push((h.docs[0] >> 16, (h.docs[h.docs.len() - 1] >> 16) + 1))
+                    for d in h.docs { docs.push(d) }
+                }
+            }
+            assert asked == (if good < wanted && good == 0 { few } else { more }) && docs == every
+            // One word more in documents that were asked for already: only its own places are new.
+            let both = Reach.new()
+            both.tell(0, 20, 12)
+            for n in 0..3u64 {
+                for some in 1..3u64 {
+                    let _ = s.expect_rows(words[..some], n, rare.bitmap(s, Window.new(n)), mut both) { w => rare.bitmap(s, w) }
+                    s.rows_read()
+                }
+            }
+            let firsts: Vec<bool> = []
+            while hints.len() != 0 {
+                let h: Upcoming = hints.recv()?
+                if h.between { continue }
+                let is_first = words[0].has_list(h.lists[0])
+                assert (h.rows is .Ends) == is_first && words[1].has_list(h.lists[0]) != is_first
+                firsts.push(is_first)
+            }
+            assert firsts == [true, false, true, false]
+        }
+        // The fourth window has more documents than a hint has room for, so it isn't done with after the third.
+        let full = Reach.new()
+        full.tell(0, 20, 12)
+        for n in 0..4u64 {
+            assert s.expect_rows(words[..1], n, first_rows(500), mut full) { w => first_rows(if w.start >> 16 == 3 { MOST_AHEAD } else { 500 }) }
+            s.rows_read()
+            assert hints.len() == (if n == 1 { 0u64 } else { 1u64 })
+            if n == 1 { continue }
+            let h: Upcoming = hints.recv()?
+            assert h.docs.len() == [1000u64, 0, MOST_AHEAD, 500][n] && h.docs[0] == (n << 16).to_u32()
+        }
+        // Nearly all documents of a word are read as a whole, for as many windows as the hits say.
+        let whole = Reach.new()
+        let stretches: Vec<(u32, u32)> = []
+        for n in 0..12u64 {
+            whole.tell(0, 20, 12)
+            let _ = s.expect_rows(words[..1], n, [], mut whole) { _ => [] }
+            s.rows_read()
+            while hints.len() != 0 {
+                let h: Upcoming = hints.recv()?
+                assert h.between && h.positions && h.rows is .Ends
+                stretches.push((h.docs[0] >> 16, (h.docs[1] >> 16) + 1))
+            }
+        }
+        assert stretches == [(0, 1), (1, 3), (3, 9), (9, 12)]
+    }
+}
+
+test "threads that go through a search together ask for each document once, before any of them reads it" (seed: u64) {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let hints = std.sync.Channel.new<Upcoming>(64)
+        defer std.sync.Channel.release(move hints)
+        let opened = Store.open("db")?
+        let store = Store.hinting(move opened, hints.sink())
+        defer Store.close(move store)
+        twelve_windows(store)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        s.learn(Ahead { cold: true })
+        let (words, rare) = ([s.postings("x")], s.postings("rare"))
+        for _ in 0..8 {
+            let (begin, turn) = (r.below(4), 1 + r.below(3))
+            s.reach_from(begin)
+            // Each thread goes through its turn and then takes the next one that nobody has.
+            let threads = [Reach.together(), Reach.together(), Reach.together()]
+            let (at, end, free) = ([0u64; 3], [0u64; 3], begin)
+            let (docs, notes): (Vec<u32>, u64) = ([], 0)
+            while free < 12 || at != end {
+                let i = r.below(3)
+                if at[i] == end[i] {
+                    if free >= 12 { continue }
+                    at[i] = free
+                    end[i] = std.num.min(12, free + turn)
+                    free = end[i]
+                }
+                let n = at[i]
+                at[i] += 1
+                threads[i].tell(r.below(4), 20, 12)
+                let _ = s.expect_rows(words, n, rare.bitmap(s, Window.new(n)), mut threads[i]) { w => rare.bitmap(s, w) }
+                s.rows_read()
+                while hints.len() != 0 {
+                    let h: Upcoming = hints.recv()?
+                    if h.between { continue }
+                    notes += 1
+                    for d in h.docs { docs.push(d) }
+                }
+                let own: Vec<u32> = []
+                rare.ids(s, Window.new(n), mut own)
+                assert docs.contains(own[0]) && docs.contains(own[own.len() - 1])
+            }
+            let count = docs.len()
+            docs.sort_unstable()
+            docs.dedup()
+            assert docs.len() == count && notes <= 5
+        }
+    }
+}
+
 test "a rare spelling asks only for its own documents among those chosen, and a common one for all of them" {
     if !std.os.linux() { return }
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
