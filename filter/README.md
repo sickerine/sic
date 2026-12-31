@@ -34,6 +34,9 @@ Asking a window needs no bitmap of the whole index. `found.settled(snapshot)` lo
 if they're few, or a bit for each row; use it if a finder is asked several times.
 For one page and a total that's cut off, `settled(snapshot, upto, false)` stops once it has `upto`. `Finder.of`, `among`, `and`, `or` and `without` make new ones.
 
+Whether a place is in a circle is told by the parts of the two columns that its latitude and longitude are in (circle.blood). Only near
+the edge the exact numbers are read. What's known of a distance without them comes from `Belt.across` alone, for sorting by it too.
+
 Conditions on other indexes (`_foreign`) are asked first: `Filter.joins` says what to ask, `with_joins` puts in what was found.
 
 ## Lists
