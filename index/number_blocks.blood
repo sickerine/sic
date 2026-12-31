@@ -1,0 +1,296 @@
+namespace sic.index
+
+// Number keys in their order, with the row beside each, in blocks of 4 KB. One read of the disk finds a key, if it's known before which
+// block has it.
+//
+// The header is that of push_header, with where the first block begins in place of the number of links. A block starts with how many keys
+// it has, how many bits their high parts take and its first number. Then come the low bits of the numbers less that one, their high
+// parts as in Elias-Fano (a zero for each value, followed by a one for each number that has it), and the rows. Only the last block may
+// be shorter than 4 KB. After it come the first numbers of all blocks, packed, and how many blocks there are.
+//
+// Whoever writes knows how many keys there are, the lowest and the highest, and hands them over in order. Nothing that was written is
+// changed later, and how much goes into a block depends on nothing else, so a load and a join write the same bytes.
+
+const NUMBER_BLOCK: u64 = 4096
+/// A row is read as 8 bytes, which mustn't reach into the next page.
+priv const BLOCK_ROOM: u64 = NUMBER_BLOCK - 7
+priv const BLOCK_HEAD: u64 = 8
+/// From so many keys on blocks begin where pages of the file do. For fewer that would take more than it saves.
+priv const ALIGNED: u64 = 1 << 14
+
+@inline
+priv fn number_bits(x: u64) -> u64 { 64 - x.leading_zeros() }
+
+/// Where the first block begins, if the header begins at `at` in the file.
+priv fn first_block(at: u64, prefix: u64, n: u64) -> u64 {
+    let head = HEADER + prefix
+    if n < ALIGNED { return head }
+    (at + head + NUMBER_BLOCK - 1) / NUMBER_BLOCK * NUMBER_BLOCK - at
+}
+
+/// Packs numbers in their order. It holds one block, and gives the ones before to `out`.
+struct NumberWriter {
+    priv first: u64
+    priv low: u64
+    priv width: u64
+    priv span: u64
+    /// Those of the block in hand, less the lowest of all, and their rows.
+    priv numbers: Vec<u64>
+    priv rows: Vec<u32>
+    /// The first number of each block.
+    priv firsts: Vec<u64>
+}
+
+/// Begins with `n` keys from `first` to `last`, whose header is written at `at` in the file.
+fn NumberWriter.new(at: u64, n: u64, first: u64, last: u64, prefix: [u8], mut out: std.bytes.Bytes) -> NumberWriter {
+    let span = last - first
+    let (low, width) = (number_bits(span / n), number_bits(n - 1))
+    let start = out.len()
+    push_header(mut out, first, span, n, prefix, width, low)
+    let begin = first_block(at, prefix.len, n)
+    out.put_u32_le(start + 20, begin.to_u32())
+    out.resize(start + begin, 0)
+    NumberWriter { first, low, width, span, numbers: [], rows: [], firsts: [] }
+}
+
+/// How many bytes a block takes with `k` keys, whose high parts take `high` bits.
+@inline
+priv fn block_size(k: u64, high: u64, low: u64, width: u64) -> u64 { BLOCK_HEAD + packed(k, low) + packed(high, 1) + packed(k, width) }
+
+fn NumberWriter.push(mut w: NumberWriter, number: u64, row: u32, mut out: std.bytes.Bytes) {
+    let x = number - w.first
+    let k = w.numbers.len()
+    if k > 0 {
+        let high = k + 1 + ((x - w.numbers[0]) >> w.low) + 1
+        if block_size(k + 1, high, w.low, w.width) > BLOCK_ROOM {
+            let start = out.len()
+            w.write_block(mut out)
+            out.resize(start + NUMBER_BLOCK, 0)
+        }
+    }
+    w.numbers.push(x)
+    w.rows.push(row)
+}
+
+priv fn NumberWriter.write_block(mut w: NumberWriter, mut out: std.bytes.Bytes) {
+    let (k, base) = (w.numbers.len(), w.numbers[0])
+    let high = k + ((w.numbers[k - 1] - base) >> w.low) + 1
+    let start = out.len()
+    let highs = start + BLOCK_HEAD + packed(k, w.low)
+    let rows = highs + packed(high, 1)
+    // Eight more, as bits are put into whole words.
+    out.resize(rows + packed(k, w.width) + 8, 0)
+    out.put_u64_le(start, k | (high << 13) | (base << 29))
+    for i in 0..k {
+        let x = w.numbers[i] - base
+        put_bits(mut out, start + BLOCK_HEAD, i * w.low, x & ((1u64 << w.low) - 1))
+        put_bits(mut out, highs, i + (x >> w.low) + 1, 1)
+        put_bits(mut out, rows, i * w.width, w.rows[i].to_u64())
+    }
+    out.truncate(rows + packed(k, w.width))
+    w.firsts.push(base)
+    w.numbers.clear()
+    w.rows.clear()
+}
+
+/// Writes what's left. Call it once all keys were given.
+fn NumberWriter.end(mut w: NumberWriter, mut out: std.bytes.Bytes) {
+    w.write_block(mut out)
+    let (start, bits) = (out.len(), number_bits(w.span))
+    out.resize(start + packed(w.firsts.len(), bits) + 8, 0)
+    for i in 0..w.firsts.len() { put_bits(mut out, start, i * bits, w.firsts[i]) }
+    // The words above reached into these bytes, but only with zeros.
+    out.put_u64_le(out.len() - 8, w.firsts.len())
+}
+
+/// Where everything is in the keys of a segment that are numbers but not consecutive.
+@derive(Copy)
+struct NumberBlocks {
+    first: u64
+    span: u64
+    priv rows: u64
+    priv low: u64
+    priv width: u64
+    priv begin: u64
+    count: u64
+    /// Where the blocks' first numbers are, and in how many bits each.
+    priv list: u64
+    priv bits: u64
+}
+
+@inline
+fn NumberBlocks.of(bytes: [u8]) -> NumberBlocks {
+    let span = std.bytes.load_u64_le(bytes, 8)
+    let (count, bits) = (std.bytes.load_u64_le(bytes, bytes.len - 8), number_bits(span))
+    NumberBlocks {
+        first: std.bytes.load_u64_le(bytes, 0), span, rows: load32(bytes, 16), low: bytes[27].to_u64(), width: bytes[26].to_u64(), begin: load32(bytes, 20),
+        count, list: bytes.len - 8 - packed(count, bits), bits,
+    }
+}
+
+/// Whether these are as they can have been written for `n` rows at `at` in a file. What's in the blocks is looked at when it's used.
+fn check_blocks(bytes: [u8], at: u64, count: u32) -> bool {
+    let n = count.to_u64()
+    if n < 2 || n > MOST_NUMBERS || bytes.len < HEADER + BLOCK_HEAD || load32(bytes, 16) != n { return false }
+    let (first, span) = (std.bytes.load_u64_le(bytes, 0), std.bytes.load_u64_le(bytes, 8))
+    if span < n - 1 || span > 9999999999 || first > 9999999999 - span || prefix_len(bytes) > 510 { return false }
+    if bytes[26].to_u64() != number_bits(n - 1) || bytes[27].to_u64() != number_bits(span / n) { return false }
+    let begin = first_block(at, prefix_len(bytes), n)
+    let blocks = std.bytes.load_u64_le(bytes, bytes.len - 8)
+    if load32(bytes, 20) != begin || blocks == 0 || blocks > n { return false }
+    let before = begin + (blocks - 1) * NUMBER_BLOCK
+    let after = packed(blocks, number_bits(span)) + 8
+    bytes.len > before + BLOCK_HEAD + after && bytes.len <= before + BLOCK_ROOM + after
+}
+
+/// The number that a block begins with, less the first of all.
+@inline
+priv fn NumberBlocks.starts(p: NumberBlocks, list: [u8], b: u64) -> u64 { get_bits(list, 0, b * p.bits) & ((1u64 << p.bits) - 1) }
+
+/// The bytes that have the blocks' first numbers, for whoever keeps them in memory.
+fn NumberBlocks.list_place(p: NumberBlocks, bytes: [u8]) -> (u64, u64) { (p.list, bytes.len) }
+
+/// The bytes of a block.
+@inline
+fn NumberBlocks.place(p: NumberBlocks, b: u64) -> (u64, u64) {
+    let at = p.begin + b * NUMBER_BLOCK
+    (at, std.num.min(at + NUMBER_BLOCK, p.list))
+}
+
+/// The only block that can have this number, which is less the first of all. `list` has the first numbers. A search for numbers in order
+/// begins at the block of the one before. `sound` hears which bytes of the list are used, and ends it with false.
+priv fn NumberBlocks.find(p: NumberBlocks, list: [u8], x: u64, from: u64, sound: (u64, u64) -> bool) -> Option<u64> {
+    // At `lo` it's known to begin at or before x, at `hi` after it.
+    let (lo, step) = (from, 1u64)
+    while lo + step < p.count {
+        if !sound(((lo + step) * p.bits) >> 3, (((lo + step) * p.bits) >> 3) + 8) { return .None }
+        if p.starts(list, lo + step) > x { break }
+        lo += step
+        step *= 2
+    }
+    let hi = std.num.min(lo + step, p.count)
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if !sound((mid * p.bits) >> 3, ((mid * p.bits) >> 3) + 8) { return .None }
+        if p.starts(list, mid) <= x { lo = mid } else { hi = mid }
+    }
+    .Some(lo)
+}
+
+/// One block, once it was seen that all it says it has is in it.
+@derive(Copy)
+priv struct OpenBlock { base: u64, keys: u64, high: u64, lows: u64, highs: u64, rows: u64 }
+
+@inline
+priv fn NumberBlocks.open(p: NumberBlocks, bytes: [u8], b: u64) -> Option<OpenBlock> {
+    let (at, end) = p.place(b)
+    if at + BLOCK_HEAD > end { return .None }
+    let head = std.bytes.load_u64_le(bytes, at)
+    let (keys, high) = (head & 0x1fff, (head >> 13) & 0xffff)
+    if keys == 0 || high <= keys || block_size(keys, high, p.low, p.width) > std.num.min(end - at, BLOCK_ROOM) { return .None }
+    let lows = at + BLOCK_HEAD
+    let highs = lows + packed(keys, p.low)
+    .Some(OpenBlock { base: head >> 29, keys, high, lows, highs, rows: highs + packed(high, 1) })
+}
+
+@inline
+priv fn OpenBlock.row(o: OpenBlock, bytes: [u8], p: NumberBlocks, i: u64) -> u32 { (get_bits(bytes, o.rows, i * p.width) & ((1u64 << p.width) - 1)).to_u32() }
+
+/// The row of a number in the block, which is less the first of all. None too if damage made it one that the segment doesn't have.
+priv fn OpenBlock.find(o: OpenBlock, bytes: [u8], p: NumberBlocks, x: u64) -> Option<u32> {
+    if x < o.base { return .None }
+    let high = (x - o.base) >> p.low
+    if high >= o.high - o.keys { return .None }
+    let (word, left) = (0u64, high)
+    let zeros = ~std.bytes.load_u64_le(bytes, o.highs)
+    while left >= zeros.popcount() {
+        left -= zeros.popcount()
+        word += 1
+        if word * 64 >= o.high { return .None }
+        zeros = ~std.bytes.load_u64_le(bytes, o.highs + word * 8)
+    }
+    for _ in 0..left { zeros &= zeros - 1 }
+    let at = word * 64 + zeros.trailing_zeros()
+    let mask = (1u64 << p.low) - 1
+    let want = (x - o.base) & mask
+    // The ones after that zero are the numbers with this high part.
+    for i in at - high..o.keys {
+        at += 1
+        if at >= o.high || get_bits(bytes, o.highs, at) & 1 == 0 { return .None }
+        let low = get_bits(bytes, o.lows, i * p.low) & mask
+        if low == want {
+            let row = o.row(bytes, p, i)
+            return if row.to_u64() < p.rows { .Some(row) } else { .None }
+        }
+        if low > want { return .None }
+    }
+    .None
+}
+
+/// The row of a key. `block` is where a search for keys in order goes on, and 0 for any other.
+@inline
+fn NumberBlocks.row_of(p: NumberBlocks, bytes: [u8], list: [u8], number: u64, mut block: u64) -> Option<u32> {
+    if number < p.first || number - p.first > p.span { return .None }
+    let .Some(b) = p.find(list, number - p.first, block, { _, _ => true }) else { return .None }
+    block = b
+    let .Some(o) = p.open(bytes, b) else { return .None }
+    o.find(bytes, p, number - p.first)
+}
+
+/// Tells `sound` which bytes finding this number reads, each before it leads to the next ones. The header and the number of blocks count
+/// as sound.
+fn NumberBlocks.sound_row(p: NumberBlocks, bytes: [u8], number: u64, sound: (u64, u64) -> bool) -> bool {
+    if number < p.first || number - p.first > p.span { return true }
+    let list = bytes[p.list..]
+    let .Some(b) = p.find(list, number - p.first, 0, { from, to => sound(p.list + from, std.num.min(p.list + to, bytes.len)) }) else { return false }
+    let (from, to) = p.place(b)
+    sound(from, to)
+}
+
+/// Goes through all numbers in order, with their rows. It holds nothing but its place.
+struct NumberCursor {
+    number: u64 = 0
+    row: u32 = 0
+    /// Which block the current one is in. Those before aren't read again.
+    block: u64 = 0
+    priv open: Option<OpenBlock> = .None
+    priv next: u64 = 0
+    /// What's left of a word of the high parts, and which one.
+    priv word: u64 = 0
+    priv left: u64 = 0
+}
+
+fn NumberCursor.new() -> NumberCursor { NumberCursor {} }
+
+/// Goes on to the next one. False at the end, or if a block isn't as it was written, which `at_end` tells apart.
+fn NumberCursor.advance(mut c: NumberCursor, p: NumberBlocks, bytes: [u8]) -> bool {
+    if c.open is .Some(o) && c.next == o.keys {
+        if c.block + 1 == p.count { return false }
+        c.block += 1
+        c.open = .None
+    }
+    if c.open is .None {
+        c.open = p.open(bytes, c.block)
+        let .Some(o) = c.open else { return false }
+        c.next = 0
+        c.word = 0
+        c.left = std.bytes.load_u64_le(bytes, o.highs)
+    }
+    let .Some(o) = c.open else { return false }
+    while c.left == 0 {
+        c.word += 1
+        if c.word * 64 >= o.high { return false }
+        c.left = std.bytes.load_u64_le(bytes, o.highs + c.word * 8)
+    }
+    let at = c.word * 64 + c.left.trailing_zeros()
+    c.left &= c.left - 1
+    let i = c.next
+    if at >= o.high || at <= i { return false }
+    c.number = p.first + o.base + (((at - i - 1) << p.low) | (get_bits(bytes, o.lows, i * p.low) & ((1u64 << p.low) - 1)))
+    c.row = o.row(bytes, p, i)
+    c.next = i + 1
+    c.row.to_u64() < p.rows
+}
+
+/// Whether it came to the end of the last block.
+fn NumberCursor.at_end(c: NumberCursor, p: NumberBlocks) -> bool { c.block + 1 == p.count && c.open is .Some(o) && c.next == o.keys }
