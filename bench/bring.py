@@ -54,6 +54,8 @@ def bring(store, target, link=False, minutes=None, servers=0):
                 some = os.pread(source.fileno(), min(READ, end - at), at)
                 if not some:
                     raise OSError(f"{f} became shorter")
+                if over.is_set():
+                    return
                 written = os.pwrite(copy.fileno(), some, at)
                 at += written
                 through(copy.fileno())
@@ -86,8 +88,9 @@ def bring(store, target, link=False, minutes=None, servers=0):
                     if now - started + (whole - there) / speed > minutes * 60:
                         raise OSError(f"TOO SLOW: {there / 1e9:.1f} GB were there after {now - started:.0f} s, at {speed / 1e6:.0f} MB/s by then. That's more than the {minutes:g} minutes there are")
         finally:
+            # Nobody waits for the pieces under way: each ends after its 16 MB, and what it writes to is removed meanwhile.
             over.set()
-            pool.shutdown(cancel_futures=True)
+            pool.shutdown(wait=False, cancel_futures=True)
         if listed(store) != files or {f: size for f, (size, _) in listed(new).items()} != {f: size for f, (size, _) in files.items()}:
             raise OSError("the store changed while it was copied: a server still writes to it")
     except BaseException:
