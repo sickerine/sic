@@ -148,6 +148,7 @@ s.expect_records(docs: [u32]) -> bool
 p.waits(s, docs: [u32]) -> bool                      // Only looks, at where these documents have the word.
 p.expect(s, n: u64, bits: [u64]) -> u64           // The word counts of rows with this word, and from which window on to call it again.
 ahead.reach(s, piece: u64, from: u32, rows: u64)     // A `LengthsAhead`: ranking goes on from this row of a segment.
+columns.reach(s, window: u64, piece: u64) { => fields }  // A `ColumnsAhead`: a filter, sort or count looks at these columns there.
 Store.hinting(store, sink: Sink<Upcoming>) -> Store  // Where the notes go. Without it nothing is said.
 store.follow(note, useless: mut u64)              // Requests it all. After eight in a row about nothing that was missing,
                                                   // only if one of a few other places is.
