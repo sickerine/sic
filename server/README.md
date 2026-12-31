@@ -262,7 +262,7 @@ for each processor and at least 10 (`QUICK`), however many clients ask, and up t
 | Open indexes | 64 | server | `OPEN` in [shelf.blood](../tasks/shelf.blood) |
 | Models of documents | 256 MiB, but at most 1/16 of `--max-indexing-memory`. Those of a single index always stay | server | `MODELS` in [shelf.blood](../tasks/shelf.blood) |
 | Remembered counts of filters | 4 MiB | server | `MOST` in [counted.blood](../filter/counted.blood) |
-| Remembered numbers of facet values | 32 MiB | server | `MOST_KEPT` in [numbered.blood](../filter/numbered.blood) |
+| Remembered numbers of facet values, and how often each is in removed rows | 32 MiB | server | `MOST_KEPT` in [numbered.blood](../filter/numbered.blood) |
 | Remembered vectors of questions | none, unless asked for | embedder, 64 of them | `--experimental-embedding-cache-entries`, [recent.blood](recent.blood) |
 | Vectors that a built-in model made again for `retrieveVectors` | 1,024, about 1.7 MB, and none until somebody asks | server | `MOST_KEPT` in [kept.blood](../embedders/kept.blood) |
 | Tasks | about 80 bytes each, and some 200 for each batch, for 1,000,000 tasks | server | `max_tasks` in [tasks.blood](../tasks/tasks.blood) |
