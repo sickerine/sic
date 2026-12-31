@@ -153,27 +153,19 @@ fn Manifest.apply(mut m: Manifest, move c: Delta, generation: u64) fails { Error
 /// of the directories next to this one have to be safe already. `lost` is what `has_failed` said about the store before, and
 /// `after` its `marks`, if it was open in this process and had something that doesn't count. If the log isn't `sure` to keep
 /// the newest record, no file is removed, for an older one may need it. `holding` counts what new columns take in memory,
-/// and `room` what searches lay out together.
+/// `room` what searches lay out together, and `remembering` the words that they looked up in large indexes.
 pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = false, after: Option<(u64, u64)> = .None, sure: bool = true,
-    move holding: Shared<Mutex<Holding>> = Holding.new(HOLDING), move room: Shared<Mutex<Holding>> = Holding.new(COMMONS)) -> Store needs { std.sys.Fs } fails { Error } {
+    move holding: Shared<Mutex<Holding>> = Holding.new(HOLDING), move room: Shared<Mutex<Holding>> = Holding.new(COMMONS), move remembering: Shared<Mutex<Holding>> = Holding.new(REMEMBERED)) -> Store needs { std.sys.Fs } fails { Error } {
     errdefer Shared.release_mutex(move holding)
     errdefer Shared.release_mutex(move room)
+    errdefer Shared.release_mutex(move remembering)
     let saved = try {
         std.sys.Fs.make_dir_all(dir)?
         std.sys.Fs.exists("$dir/manifest")?
     } catch { e => fail io(e) }
     let old = if saved { Manifest.read(dir)? } else { Manifest.new() }
-    let info = old.clone()
     clear_staged(dir)?
-    let (behind, changed) = (false, false)
-    for i in last_whole(records)..records.len() {
-        let r = std.bytes.Reader.new(records[i])
-        let generation = r.u64_le() ?? fail damaged("commit record")
-        if generation <= info.generation { continue }
-        changed = read_state(mut r, generation, mut info, dir)?
-        behind = true
-    }
-    if changed { info.check_rows()? }
+    let (info, behind) = old.after(records, dir)?
     let unsynced: Vec<u64> = []
     let marked = try { std.sys.Fs.exists(lost_mark(dir))? } catch { e => fail io(e) }
     let lost = lost || marked
@@ -196,11 +188,11 @@ pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = fals
     }
     let state = open_with(dir, mut info, old, made, numbers, holding)?
     let checked = state.checked()
-    let pool = Pool { info, idle: [], checked, behind: behind || !saved || lost, saved, named: saved && !lost, unsynced, lost: refused, failed: lost, large, told }
+    let pool = Pool { words: Words.new(info.windows(), remembering), info, idle: [], checked, behind: behind || !saved || lost, saved, named: saved && !lost, unsynced, lost: refused, failed: lost, large, told }
     pool.install(move state)
     Store {
         dir: dir.clone(), pool: Shared.new_mutex(move pool)
-        writer: Shared.new_mutex(Carried {}), round: Shared.new_mutex(Round {}), meanwhile: Shared.new_mutex(Meanwhile {}), out: Shared.new_mutex([]), stops: Shared.new_atomic<u64>(0), holding: move holding, commons: Commons.new(move room), logged: true
+        writer: Shared.new_mutex(Carried {}), round: Shared.new_mutex(Round {}), meanwhile: Shared.new_mutex(Meanwhile {}), out: Shared.new_mutex([]), stops: Shared.new_atomic<u64>(0), holding: move holding, remembering: move remembering, commons: Commons.new(move room), logged: true
     }
 }
 
@@ -220,6 +212,21 @@ priv fn open_with(dir: str, mut info: Manifest, old: Manifest, made: [(u64, u64)
     state.unsynced.clear()
     info = state.info.clone()
     state
+}
+
+/// What the index is after these commits, and whether the manifest lacks some of them.
+fn Manifest.after(m: Manifest, records: [std.bytes.Bytes], dir: str) -> (Manifest, bool) needs { std.sys.Fs } fails { Error } {
+    let info = m.clone()
+    let (behind, changed) = (false, false)
+    for i in last_whole(records)..records.len() {
+        let r = std.bytes.Reader.new(records[i])
+        let generation = r.u64_le() ?? fail damaged("commit record")
+        if generation <= info.generation { continue }
+        changed = read_state(mut r, generation, mut info, dir)?
+        behind = true
+    }
+    if changed { info.check_rows()? }
+    (info, behind)
 }
 
 /// The last record with a whole manifest, for what's before it doesn't matter.
@@ -520,10 +527,18 @@ fn sync_part(path: str) needs { std.sys.Fs } fails { Error } {
     std.sys.Fs.sync(fd, .Stable) catch { e => fail io(e) }
 }
 
+// Takes the set of mappings that waited longest. With `spare` only if another one waits and nobody has used it for long.
+priv fn Store.first_old(s: Store, spare: bool = false) -> Option<Generation> {
+    Shared.with_mutex(s.pool) { mut p =>
+        if spare && (p.old.len_linear() < 2 || p.old.view_linear()[0].used + UNUSED > std.perf.now_ns()) { return .None }
+        match try p.old.remove(0) { .Ok(g) => .Some(move g), .Err(_) => .None }
+    }
+}
+
 // With a record the generation is only in memory and in the segments that it names.
 fn Store.publish(s: Store, move state: Generation, move record: Option<std.bytes.Bytes>, batch: bool = false) needs { std.sys.Fs } {
     let late = record is .Some(_)
-    let next = Pool { info: state.info.clone(), idle: [], checked: state.checked(), told: if late { .Some(state.info.generation) } else { .None } }
+    let next = Pool { words: Words.new(state.info.windows(), s.remembering), info: state.info.clone(), idle: [], checked: state.checked(), told: if late { .Some(state.info.generation) } else { .None } }
     if late { next.unsynced.append_cloned(state.unsynced) }
     state.unsynced.clear()
     state.renewed.clear()
@@ -531,6 +546,8 @@ fn Store.publish(s: Store, move state: Generation, move record: Option<std.bytes
     next.install(move state)
     let replaced: Vec<u64> = []
     let stay: Vec<u64> = s.in_round()
+    // How many sets of mappings the state before had.
+    let sets = 0u64
     let gone: Vec<Kept> = Shared.with_mutex(s.pool) { mut p =>
         // Readers of the previous settings can still open these. Let the next manifest collect them.
         if !p.separate {
@@ -558,18 +575,25 @@ fn Store.publish(s: Store, move state: Generation, move record: Option<std.bytes
             for id in p.unsynced { if next.info.path("", id) is .Some(_) { next.unsynced.push(id) } }
         } else { next.records.clear() }
         std.mem.swap(mut p, mut next)
+        // A reader that comes now takes one of these and maps what's new. Without any it would have to map every file.
+        std.mem.swap(mut p.old, mut next.old)
+        while next.idle.len_linear() > 0 { if (try next.idle.remove(0)) is .Ok(g) { p.old.push_linear(move g) } }
+        sets = p.old.len_linear()
         move gone
     }
-    let Pool { idle, old, kept, checked, full, .. } = move next
+    if s.turns is .Some(x) { Shared.with(x) { x => let _ = x.fetch_add(1, .AcqRel) } }
+    let Pool { words, idle, old, kept, checked, full, .. } = move next
+    Words.release(move words)
     release_rows(move full)
     close_checked(move checked)
-    idle.drain_with { move g => keep(s.pool, move g) }
+    drain(move idle)
+    drain(move old)
     drop_strides(move kept)
     drop_strides(move gone)
-    // No reader wanted these since the last commit, but the next ones may. They go one by one, as it takes a while to let go of
-    // large files, for which a small commit shouldn't wait.
-    if old.len() > 1 { if (try old.pop_linear()) is .Ok(g) { Generation.close(move g) } }
-    old.drain_with { move g => keep(s.pool, move g) }
+    // Only one is away at a time, to lose the files that are gone. Of those that nobody has used for long one goes, as it takes a while
+    // to let go of large files, for which a small commit shouldn't wait.
+    for _ in 0..sets { if s.first_old() is .Some(g) { keep(s.pool, move g) } }
+    if s.first_old(true) is .Some(g) { Generation.close(move g) }
     // No manifest names these and the log can do without them. There may be some for every commit.
     for id in replaced { let _ = try std.sys.Fs.remove(asset_path(s.dir, id)) }
 }

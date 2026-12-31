@@ -1,7 +1,7 @@
 # Lists of a segment's own
 
 A segment with many vectors of a built-in model is cut into lists of its own, and a question reads the 196,608 rows
-that promise most, wherever they are ([how](../../vector/README.md#lists-of-a-segments-own)). Before, all segments had
+(more from 3.7 million documents on) that promise most, wherever they are ([how](../../vector/README.md#lists-of-a-segments-own)). Before, all segments had
 the same lists, made from the first documents, and a question read the 128 nearest of every segment.
 
 One million real vectors of `english` (mdbr-leaf-ir, 384 numbers): the papers of five judged sets, then records of
