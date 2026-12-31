@@ -530,6 +530,166 @@ priv fn Engine.join_while(e: Engine, asked: Shared<Mutex<bool>>) needs { std.sys
     Shared.with_mutex(asked) { mut a => a = false }
 }
 
+/// A disk that gets full at one of the things somebody does, and stays so until whoever asks it for room is through.
+priv struct Filled {
+    /// How many there were, and the one it's to get full at.
+    n: u64 = 0
+    at: u64
+    full: bool = false
+    refused: u64 = 0
+    kinds: Vec<str> = []
+}
+
+priv layer FullAt(disk: Shared<Mutex<Filled>>, reached: Shared<std.sync.WaitFlag>, asked: Shared<std.sync.WaitFlag>, refused: Shared<std.sync.WaitFlag>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if !(how is .Read) { get_full(disk, reached, asked, refused, "open")? }
+        std.sys.Fs.open(path, how)?
+    }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        get_full(disk, reached, asked, refused, "whole file")?
+        std.sys.Fs.write(path, bytes)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        get_full(disk, reached, asked, refused, "create")?
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        get_full(disk, reached, asked, refused, "write")?
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if (try get_full(disk, reached, asked, refused, "write all")) is .Err(x) {
+            // Some of it still fits.
+            std.sys.Fs.write_all(fd, bytes[..bytes.len() / 2])?
+            fail x
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        get_full(disk, reached, asked, refused, "rename")?
+        std.sys.Fs.rename_os(from, to)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        get_full(disk, reached, asked, refused, "move")?
+        std.sys.Fs.rename(from, to)?
+    }
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        get_full(disk, reached, asked, refused, "swap")?
+        std.sys.Fs.exchange(from, to)?
+    }
+    ..
+}
+
+priv fn get_full(disk: Shared<Mutex<Filled>>, reached: Shared<std.sync.WaitFlag>, asked: Shared<std.sync.WaitFlag>, refused: Shared<std.sync.WaitFlag>, kind: str) fails { std.sys.IoError } {
+    let hit: bool = Shared.with_mutex(disk) { mut d =>
+        d.n += 1
+        if d.n == d.at { d.full = true; d.kinds.push(kind.clone()) }
+        d.n == d.at
+    }
+    if hit {
+        reached.with { f => f.notify_all() }
+        asked.with { f => { let _ = f.wait_timeout(20_000_000_000) } }
+    }
+    let full: bool = Shared.with_mutex(disk) { mut d =>
+        if d.full { d.refused += 1 }
+        d.full
+    }
+    if !full { return }
+    refused.with { f => f.notify_all() }
+    fail std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "" }
+}
+
+/// The thread that joins, or that makes indexes safe and writes the log anew, on such a disk.
+priv linear struct Joiner { engine: Engine, disk: Shared<Mutex<Filled>>, reached: Shared<std.sync.WaitFlag>, asked: Shared<std.sync.WaitFlag>, refused: Shared<std.sync.WaitFlag> }
+
+priv fn Joiner.close(move j: Joiner) needs { std.sys.Fs } {
+    let Joiner { engine, disk, reached, asked, refused } = move j
+    Engine.close(move engine)
+    Shared.release_mutex(move disk)
+    Shared.release_with(move reached) { move f => std.sync.WaitFlag.close(move f) }
+    Shared.release_with(move asked) { move f => std.sync.WaitFlag.close(move f) }
+    Shared.release_with(move refused) { move f => std.sync.WaitFlag.close(move f) }
+}
+
+priv fn Joiner.run(move j: Joiner) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+    provide { FullAt(j.disk, j.reached, j.asked, j.refused) } { if j.engine.is_joining() { j.engine.join_next() } else { j.engine.settle_next() } }
+    j.reached.with { f => f.notify_all() }
+    Joiner.close(move j)
+}
+
+/// What gets smaller by it.
+priv fn size_beside(e: Engine, what: str, dir: u32) -> u64 needs { std.sys.Fs } fails { Error } { if what == "join" { parts(e, "a")? } else if what == "round" { logged(e, dir) } else { e.ledger.size().0 } }
+
+test "whatever is refused beside the worker while that asks for room is done once nobody asks" {
+    // A join, making an index safe, and writing the log anew.
+    for what in ["join", "round", "log"] {
+        let needed: Vec<str> = if what == "log" { ["open", "write", "whole file", "swap"] } else { ["create", "write all", "rename"] }
+        let (at, kinds): (u64, Vec<str>) = (0, [])
+        loop {
+            at += 1
+            let disk: Shared<Mutex<Filled>> = Shared.new_mutex(Filled { at })
+            let (reached, asked, refused) = (Shared.new(std.sync.WaitFlag.new()), Shared.new(std.sync.WaitFlag.new()), Shared.new(std.sync.WaitFlag.new()))
+            defer {
+                Shared.release_mutex(move disk)
+                Shared.release_with(move reached) { move f => std.sync.WaitFlag.close(move f) }
+                Shared.release_with(move asked) { move f => std.sync.WaitFlag.close(move f) }
+                Shared.release_with(move refused) { move f => std.sync.WaitFlag.close(move f) }
+            }
+            provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+                let dir = std.r#test.TempDir.new()?
+                defer { let _ = try std.r#test.TempDir.close(move dir) }
+                let e = Engine.open(Options { dir: dir.join("db")? })?
+                defer Engine.close(move e)
+                let dir: u32 = if what == "join" { 0 } else { settling(e, 1)? }
+                if what == "join" {
+                    e.give_hands()
+                    let i: u64 = 0
+                    while !e.is_joining() && i < 40 { do_changes(e, "a", 1, i, i + 1)?; i += 1 }
+                    assert e.is_joining()
+                }
+                if what == "log" {
+                    e.settle_next()
+                    e.end_round()
+                    assert e.rewrite_aside()
+                }
+                let (before, now): (u64, str) = (size_beside(e, what, dir)?, all_told(e, "a")?)
+                match move std.sys.Thread.spawn(Joiner { engine: e.share(), disk: disk.share(), reached: reached.share(), asked: asked.share(), refused: refused.share() }, std.sys.Thread.Options {}, { move j => Joiner.run(move j) }) {
+                    .Ok(t) => {
+                        reached.with { f => { let _ = f.wait_timeout(20_000_000_000) } }
+                        if Shared.with_mutex(disk, { mut d => d.full }) {
+                            assert e.asks(1) { b => e.finds_room(b) { _ =>
+                                asked.with { f => f.notify_all() }
+                                refused.with { f => { let _ = f.wait_timeout(20_000_000_000) } }
+                                // Time enough to try again too soon.
+                                let _ = std.sync.WaitFlag.new().wait_timeout(20_000_000)
+                                Shared.with_mutex(disk) { mut d => d.full = false }
+                                .None
+                            } }
+                        }
+                        std.sys.Thread.join(move t)
+                    },
+                    .Err(x) => {
+                        let std.sys.Thread.SpawnError { arg, .. } = move x
+                        Joiner.close(move arg)
+                        std.test.fail_msg("no thread")
+                    },
+                }
+                e.end_join()
+                e.end_round()
+                assert !e.is_joining() && !e.is_settling(dir) && !e.is_rewriting() && size_beside(e, what, dir)? < before && all_told(e, "a")? == now
+            }
+            let (hit, times): (bool, u64) = Shared.with_mutex(disk) { mut d =>
+                for k in d.kinds { kinds.push(k.clone()) }
+                (!d.kinds.is_empty(), d.refused)
+            }
+            assert times == if hit { 1 } else { 0 }
+            if !hit { break }
+        }
+        // Something of each kind was refused.
+        for k in needed { if !kinds.contains(k) { std.test.fail_msg("$what: no $k in $kinds") } }
+    }
+}
+
 test "nobody asks the disk for room while something is joined beside the batches, of whichever index" (seed: u64) {
     let (asked, refused) = (Shared.new_mutex(false), Shared.new_mutex(0u64))
     defer { Shared.release_mutex(move asked); Shared.release_mutex(move refused) }
