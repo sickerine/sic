@@ -26,8 +26,6 @@ linear struct Pool {
     failed: bool = false
     /// Segments that made a join fail. They aren't joined again until the index is opened anew.
     unjoined: Vec<u64> = []
-    /// A model is being learned right now.
-    learns: bool = false
     records: Vec<std.bytes.Bytes> = []
     // What was committed last is part of a batch that the owner's log doesn't have yet.
     uncounted: bool = false
@@ -70,6 +68,8 @@ pub linear struct Store {
     // What makes the index safe beside the writer, see round.blood. All who write have the same.
     priv round: Shared<Mutex<Round>>
     priv meanwhile: Shared<Mutex<Meanwhile>>
+    /// The groups of segments that are being joined, or that a model is learned from, as the file `joining` has them.
+    priv out: Shared<Mutex<Vec<Vec<u64>>>>
     // What new columns take in memory, of this index and all others that share it.
     priv holding: Shared<Mutex<Holding>>
     priv commons: Shared<Mutex<Commons>>
@@ -112,6 +112,23 @@ pub linear struct Snapshot {
     rows_a_window: u64 = 1
     /// From how many windows on it can pay to look at the values of a sort before the words. Tests take fewer.
     pub values_from: u64 = 8
+    // The lowest and the highest document of every `SEGMENTS_AT_ONCE` segments in a row, or nothing with only a few segments.
+    ranges: Vec<(u32, u32)> = []
+}
+
+/// Of how many segments in a row [[Snapshot.place]] looks at the documents at once.
+priv const SEGMENTS_AT_ONCE: u64 = 16
+
+/// The lowest and the highest document of every `SEGMENTS_AT_ONCE` of these segments. With no more than that it saves nothing.
+fn ranges_together(pieces: [Piece]) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if pieces.len <= SEGMENTS_AT_ONCE { return out }
+    for i in 0..pieces.len {
+        if i % SEGMENTS_AT_ONCE == 0 { out.push((pieces[i].first, pieces[i].last)); continue }
+        let (low, high) = out[i / SEGMENTS_AT_ONCE]
+        out[i / SEGMENTS_AT_ONCE] = (std.num.min(low, pieces[i].first), std.num.max(high, pieces[i].last))
+    }
+    out
 }
 
 fn release_rows(move full: Option<Shared<Manifest>>) {
@@ -165,13 +182,13 @@ pub fn Store.open(dir: str) -> Store needs { std.sys.Fs } fails { Error } {
     pool.install(move state)
     Store {
         dir: dir.clone(), pool: Shared.new_mutex(move pool)
-        writer: Shared.new_mutex(Carried {}), round: Shared.new_mutex(Round {}), meanwhile: Shared.new_mutex(Meanwhile {}), stops: Shared.new_atomic<u64>(0), holding: Holding.new(), commons: Commons.new(Holding.new(COMMONS))
+        writer: Shared.new_mutex(Carried {}), round: Shared.new_mutex(Round {}), meanwhile: Shared.new_mutex(Meanwhile {}), out: Shared.new_mutex([]), stops: Shared.new_atomic<u64>(0), holding: Holding.new(), commons: Commons.new(Holding.new(COMMONS))
     }
 }
 
 /// Gives another worker a handle on the same index.
 pub fn Store.share(s: Store) -> Store {
-    Store { dir: s.dir.clone(), pool: s.pool.share(), writer: s.writer.share(), round: s.round.share(), meanwhile: s.meanwhile.share(), stops: s.stops.share(), holding: s.holding.share(), commons: s.commons.share(), logged: s.logged, hints: share_sink(s.hints), large_join: s.large_join, group_after: s.group_after }
+    Store { dir: s.dir.clone(), pool: s.pool.share(), writer: s.writer.share(), round: s.round.share(), meanwhile: s.meanwhile.share(), out: s.out.share(), stops: s.stops.share(), holding: s.holding.share(), commons: s.commons.share(), logged: s.logged, hints: share_sink(s.hints), large_join: s.large_join, group_after: s.group_after }
 }
 
 /// Gives the sole writer of a logged index a separate pool for a change of settings.
@@ -186,17 +203,18 @@ pub fn Store.separate(s: Store) -> Store {
     }
     // Its segments may get numbers that others get here if it's given up.
     let commons = Shared.with_mutex(s.commons) { mut all => Commons.new(all.room.share()) }
-    Store { dir: s.dir.clone(), pool: Shared.new_mutex(move pool), writer: s.writer.share(), round: s.round.share(), meanwhile: s.meanwhile.share(), stops: s.stops.share(), holding: s.holding.share(), commons: move commons, logged: s.logged, hints: share_sink(s.hints), large_join: s.large_join, group_after: s.group_after }
+    Store { dir: s.dir.clone(), pool: Shared.new_mutex(move pool), writer: s.writer.share(), round: s.round.share(), meanwhile: s.meanwhile.share(), out: s.out.share(), stops: s.stops.share(), holding: s.holding.share(), commons: move commons, logged: s.logged, hints: share_sink(s.hints), large_join: s.large_join, group_after: s.group_after }
 }
 
 /// Releases this handle. Readers can finish on their own snapshots.
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
-    let Store { pool, writer, stops, round, meanwhile, holding, commons, hints, .. } = move s
+    let Store { pool, writer, stops, round, meanwhile, out, holding, commons, hints, .. } = move s
     drop_sink(move hints)
     release(move pool)
     Shared.release_mutex(move writer)
     Shared.release_mutex(move round)
     Shared.release_mutex(move meanwhile)
+    Shared.release_mutex(move out)
     Shared.release_atomic(move stops)
     Shared.release_mutex(move holding)
     Commons.release(move commons)
@@ -253,7 +271,8 @@ priv fn Store.mapped(s: Store) -> Generation needs { std.sys.Fs } fails { Error 
 /// Holds the current view until Snapshot.close, without stopping writes.
 pub fn Store.snapshot(s: Store) -> Snapshot needs { std.sys.Fs } fails { Error } {
     let state = s.acquire(true)?
-    Snapshot { pool: s.pool.share(), state, opened: Shared.new_mutex(Openings {}), commons: s.commons.share(), hints: share_sink(s.hints), group_after: s.group_after }
+    let ranges = ranges_together(state.info.pieces)
+    Snapshot { pool: s.pool.share(), state, opened: Shared.new_mutex(Openings {}), commons: s.commons.share(), hints: share_sink(s.hints), group_after: s.group_after, ranges: move ranges }
 }
 
 /// Returns current mappings to the pool or closes retired ones.
@@ -384,7 +403,8 @@ pub fn Snapshot.prefetch_documents(s: Snapshot, docs: [u32]) needs { std.sys.Fs 
     let a = s.ahead()
     if !a.cold {
         if !s.waits_for_rows(docs, .Records) { return }
-        a = Ahead.after_one()
+        // For a single one asking in vain costs less than making sure.
+        a = if docs.len == 1 { Ahead { cold: true } } else { Ahead.after_one() }
     }
     s.state.prefetch_documents(docs, mut a)
     s.learn(a)
@@ -435,10 +455,57 @@ pub fn Snapshot.number(s: Snapshot, key: str) -> Option<u32> {
     .Some(s.segment(p.piece).global(p.local))
 }
 
-/// The external key of a live document.
+/// The same, for a request that reads the document next. If finding it took so long that pages were missing, the next steps ask for
+/// theirs without looking.
+pub fn Snapshot.find(s: Snapshot, key: str) -> Option<u32> needs { std.sys.Fs } {
+    let asked = s.ask_for_papers([key.clone()])
+    let began = std.perf.now_ns()
+    let found = s.number(key)
+    s.note_wait(asked, std.perf.now_ns() - began > WAIT)
+    found
+}
+
+/// The same for a page of keys, in their order. Of more keys than that it only asks for where their numbers are.
+pub fn Snapshot.find_all(s: Snapshot, keys: [str]) -> Vec<Option<u32>> needs { std.sys.Fs, std.tasks.Tasks } {
+    let few = keys.len <= GUESSES
+    let asked = if few { s.ask_for_papers(keys) } else { Option<bool>.None }
+    let a = s.ahead()
+    if asked is .None && keys.len > 1 && std.os.linux() {
+        let reads = s.state.key_reads(keys)
+        s.state.step(mut reads, mut a)
+        s.learn(a)
+    }
+    let began = std.perf.now_ns()
+    let found = s.numbers(keys)
+    if few { s.note_wait(asked, a.cold || std.perf.now_ns() - began > WAIT) }
+    found
+}
+
+/// Asks the disk for what finding these keys reads, if the last look waited for that. With a table of their rows the records come along,
+/// and then nothing else is left to wait for. Tells whether the disk had to read any of that, or nothing if it didn't ask.
+priv fn Snapshot.ask_for_papers(s: Snapshot, keys: [str]) -> Option<bool> needs { std.sys.Fs } {
+    let st = s.state
+    if !std.os.linux() || !st.files.any({ f => Shared.with(f.compared, { c => c.waited.load(.Relaxed) }) }) { return .None }
+    let reads = st.key_reads(keys)
+    for key in keys { for (piece, from, to) in st.likely_rows(key) { st.guess_rows(piece, from, to, true, mut reads) } }
+    let before = fetched()
+    st.request(mut reads, mut Ahead { cold: true }, 4096)
+    .Some(before is .Some(_) && fetched() != before)
+}
+
+/// Remembers for the next look whether this one waited. What was asked for can be there before anybody looks at it, so then it's what the
+/// disk read that counts, and not only the time.
+fn Snapshot.note_wait(s: Snapshot, asked: Option<bool>, slow: bool) {
+    if !std.os.linux() { return }
+    let (before, late) = (asked is .Some(_), slow || asked == .Some(true))
+    if late { s.learn(Ahead { cold: true }) }
+    if late != before { for f in s.state.files { Shared.with(f.compared) { c => c.waited.store(late, .Relaxed) } } }
+}
+
+/// The external key of a live document. None too if it's in a damaged one, which reading that tells.
 pub fn Snapshot.key(s: Snapshot, doc: u32) -> Option<str> {
-    let .Some(p) = s.state.place(doc) else { return .None }
-    .Some(s.segment(p.piece).key(p.local))
+    let .Some(p) = s.place(doc) else { return .None }
+    (try s.state.key_at(p)).ok()
 }
 
 /// Looks up external keys in request order, keeping repeats and misses.
@@ -517,6 +584,10 @@ pub fn Snapshot.needs_trim(s: Snapshot, memory: u64, limit: u64) -> bool needs {
 
 fn Snapshot.pieces(s: Snapshot) -> [Piece] { s.state.info.pieces.view_of() }
 
+/// Between which documents all of a segment's are. This doesn't open it.
+@inline(always)
+pub fn Snapshot.range(s: Snapshot, i: u64) -> (u32, u32) { (s.state.info.pieces[i].first, s.state.info.pieces[i].last) }
+
 /// Borrows a segment for as long as this snapshot stays open.
 @inline(always)
 pub fn Snapshot.segment(s: Snapshot, i: u64) -> Segment {
@@ -540,7 +611,17 @@ pub fn Snapshot.documents(s: Snapshot, w: Window) -> Vec<u32> {
     docs
 }
 
-fn Snapshot.place(s: Snapshot, doc: u32) -> Option<Place> { s.state.place(doc) }
+/// The first segment that has a document, and its row there. A sort asks this for thousands of documents, so with many segments most are
+/// passed over `SEGMENTS_AT_ONCE` at a time.
+fn Snapshot.place(s: Snapshot, doc: u32) -> Option<Place> {
+    if s.ranges.is_empty() { return s.state.place(doc) }
+    for i in 0..s.ranges.len() {
+        let (low, high) = s.ranges[i]
+        if doc < low || doc > high { continue }
+        if s.state.place_among(doc, i * SEGMENTS_AT_ONCE, std.num.min((i + 1) * SEGMENTS_AT_ONCE, s.segments())) is .Some(p) { return .Some(p) }
+    }
+    .None
+}
 
 /// Which row of which segment has a document.
 pub fn Snapshot.row(s: Snapshot, doc: u32) -> Option<(u64, u32)> { if s.place(doc) is .Some(p) { .Some((p.piece, p.local)) } else { .None } }

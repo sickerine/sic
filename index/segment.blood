@@ -82,6 +82,8 @@ pub struct Segment {
     id: u64
     /// Where to remember what was counted, for questions.
     pool: Option<view Shared<Mutex<Pool>>> = .None
+    /// What all mappings of the file share.
+    priv shared: Option<view Shared<Compared>> = .None
 }
 
 @inline
@@ -97,10 +99,10 @@ fn another_version() -> Error {
     Error { code: "internal", message: "This index was made by another version of sic. Load your documents again." }
 }
 
-/// Writes the keys of `n` rows. `push` adds the key of a row and is asked for them in order, maybe twice.
-fn write_keys(n: u64, push: (u64, mut std.bytes.Bytes) -> (), mut out: std.bytes.Bytes) -> u64 fails { Error } {
+/// Writes the keys of `n` rows, which will begin at `at` in the file. `push` adds the key of a row and is asked for them in order, maybe twice.
+fn write_keys(n: u64, push: (u64, mut std.bytes.Bytes) -> (), at: u64, mut out: std.bytes.Bytes) -> u64 fails { Error } {
     let start = out.len()
-    if n > 1 && write_numbers(n, push, mut out) {
+    if n > 1 && write_numbers(n, push, at, mut out) {
         // For very small pieces the header can outweigh the keys.
         let (size, limit) = (out.len() - start, n * 8 + 4)
         if size <= limit { return NUMBERS }
@@ -109,7 +111,7 @@ fn write_keys(n: u64, push: (u64, mut std.bytes.Bytes) -> (), mut out: std.bytes
         limit += out.len() - start
         out.truncate(start)
         if size <= limit {
-            let _ = write_numbers(n, push, mut out)
+            let _ = write_numbers(n, push, at, mut out)
             return NUMBERS
         }
     }
@@ -172,7 +174,7 @@ fn Piece.compare(p: Piece, file: [u8], from: u64, to: u64) fails { Error } {
 fn Piece.begin(id: u64, n: u64, number: (u64) -> u32, push_key: (u64, mut std.bytes.Bytes) -> (), model: u64, mut out: std.bytes.Bytes) -> (Piece, u64) fails { Error } {
     let (first, last) = (number(0), number(n - 1))
     if last.to_u64() + 1 - first.to_u64() != n { for i in 0..n { out.push_u32_le(number(i)) } }
-    let format = write_keys(n, push_key, mut out)?
+    let format = write_keys(n, push_key, out.len(), mut out)?
     (Piece.start(id, n, first, last, model), format)
 }
 
@@ -227,8 +229,10 @@ linear struct MappedPiece {
     renewed_compared: Shared<std.sync.Atomic<u64>> = Shared.new_atomic<u64>(0)
     /// The same since the last batch began.
     renewed_lately: Shared<std.sync.Atomic<u64>> = Shared.new_atomic<u64>(0)
-    /// Which blocks were compared since the index was opened.
+    /// Which blocks were compared since the index was opened, and what else all mappings of the file share.
     compared: Shared<Compared>
+    /// Where the rows of its number keys are, once that's worth its memory. All mappings share that too.
+    near: Shared<Mutex<NearRows>>
 }
 
 fn Piece.map(p: Piece, path: str, checked: [Checked]) -> MappedPiece needs { std.sys.Fs } fails { Error } {
@@ -238,16 +242,21 @@ fn Piece.map(p: Piece, path: str, checked: [Checked]) -> MappedPiece needs { std
     let sums = body_end(file.view_of()) / SUMMED + 1
     let compared = match compared_of(checked, p.id, is) {
         .Some(c) => move c,
-        .None => Shared.new(Compared { blocks: Vec.zeroed_atomic_u64((sums + 63) / 64), keys: std.sync.Atomic.new(false) }),
+        .None => {
+            let keys = p.view(file.view_of(), sections.layout).numeric_keys()
+            let numbers: Option<NumberIndex> = if keys is .Some(bytes) { .Some(NumberIndex.read(bytes)) } else { .None }
+            Shared.new(Compared { blocks: Vec.zeroed_atomic_u64((sums + 63) / 64), keys: std.sync.Atomic.new(false), starts: RecordStarts.new(p.docs), numbers, waited: std.sync.Atomic.new(false) })
+        },
     }
-    MappedPiece { file: move file, is, sections, compared: move compared }
+    MappedPiece { file: move file, is, sections, compared: move compared, near: near_of(checked, p.id, is) }
 }
 
 fn MappedPiece.close(move piece: MappedPiece) {
-    let MappedPiece { file, renewed_compared, renewed_lately, compared, .. } = move piece
+    let MappedPiece { file, renewed_compared, renewed_lately, compared, near, .. } = move piece
     Shared.release_atomic(move renewed_compared)
     Shared.release_atomic(move renewed_lately)
     Shared.release(move compared)
+    Shared.release_mutex(move near)
     unmap(move file)
 }
 
@@ -273,7 +282,8 @@ fn Piece.check(p: Piece, file: [u8]) -> Sections fails { Error } {
     let columns = std.bytes.load_u64_le(file, n - FOOTER + 8)
     let words = std.bytes.load_u64_le(file, n - FOOTER + 16)
     let vectors = std.bytes.load_u64_le(file, n - FOOTER + 24)
-    let segment = p.view(file, FieldLayout { words, words_end: vectors })
+    let known = FieldLayout { words, words_end: vectors, records: documents, records_end: columns, end, numeric: format == NUMBERS }
+    let segment = p.view(file, known)
     let keys = segment.key_start()
     if vectors > end || words > vectors ||
         columns > words || documents > columns || columns - documents < 16 ||
@@ -282,7 +292,10 @@ fn Piece.check(p: Piece, file: [u8]) -> Sections fails { Error } {
     }
     p.compare_directories(file, keys, documents, columns, words, vectors, end)?
     if format == NUMBERS {
-        if !check_numbers(file[keys..documents], p.docs) { fail damaged("numeric keys") }
+        let bytes = file[keys..documents]
+        if !check_numbers(bytes, keys, p.docs) { fail damaged("numeric keys") }
+        // The first number of each block stays in memory, and everybody trusts it.
+        if !is_consecutive(bytes) { p.compare(file, keys + NumberBlocks.of(bytes).list_place(bytes).0, documents)? }
     } else if documents - keys < p.docs.to_u64() * 8 + 4 {
         fail damaged("keys")
     }
@@ -306,6 +319,10 @@ fn Piece.check(p: Piece, file: [u8]) -> Sections fails { Error } {
         if from < to { p.compare(file, from, to)? }
     }
     let layout = d.layout(words, p.docs, start)
+    layout.records = known.records
+    layout.records_end = known.records_end
+    layout.end = known.end
+    layout.numeric = known.numeric
     layout.field = segment.outward(layout.field)
     Sections {
         layout, record_lengths, count_lengths
@@ -508,23 +525,14 @@ pub fn Segment.documents(s: Segment, w: Window) -> Vec<u32> {
 fn Segment.key_start(s: Segment) -> u64 { if s.dense() { 0 } else { s.docs.to_u64() * 4 } }
 
 @inline
-fn Segment.docs_start(s: Segment) -> u64 { std.bytes.load_u64_le(s.file, s.file.len() - FOOTER) }
+fn Segment.docs_start(s: Segment) -> u64 { if s.layout.records_end != 0 { s.layout.records } else { std.bytes.load_u64_le(s.file, s.file.len() - FOOTER) } }
 
 @inline
 fn Segment.format(s: Segment) -> u64 { std.bytes.load_u64_le(s.file, s.file.len() - 8) }
 
 fn Segment.numeric_keys(s: Segment) -> Option<[u8]> from { s } {
-    if s.format() == NUMBERS { .Some(s.file[s.key_start()..s.docs_start()]) } else { .None }
-}
-
-fn Segment.key(s: Segment, local: u32) -> str {
-    let out = std.bytes.Bytes.new()
-    s.push_key(local, mut out)
-    std.bytes.Bytes.into_str_lossy(move out)
-}
-
-fn Segment.push_key(s: Segment, local: u32, mut out: std.bytes.Bytes) {
-    if s.numeric_keys() is .Some(bytes) { push_numeric_key(bytes, s.docs, local, mut out) } else { out.push_bytes(s.key_bytes(local)) }
+    let numeric = if s.layout.records_end != 0 { s.layout.numeric } else { s.format() == NUMBERS }
+    if numeric { .Some(s.file[s.key_start()..s.docs_start()]) } else { .None }
 }
 
 /// Where the file says where the text key of a row starts, and after that where it ends.
@@ -553,8 +561,8 @@ fn Segment.sorted_row(s: Segment, rank: u32) -> u32 { std.bytes.load_u32_le(s.fi
 fn Segment.sorted_key(s: Segment, rank: u32) -> [u8] { s.key_bytes(s.sorted_row(rank)) }
 
 fn Segment.lookup(s: Segment, key: [u8], include_dead: bool = false) -> Option<u32> {
-    let row = if s.numeric_keys() is .Some(bytes) { numeric_lookup(bytes, s.docs, key) }
-        else { s.string_row(key) { _, _ => true } }
+    let row: Option<u32> = .None
+    if s.numeric_keys() is .Some(bytes) { s.with_numbers(bytes) { x => row = x.find(bytes, key) } } else { row = s.string_row(key) { _, _ => true } }
     if row is .Some(i) && (include_dead || s.alive(i)) { return row }
     .None
 }
@@ -633,18 +641,8 @@ priv fn compare_keys(a: [u8], b: [u8]) -> Ordering {
 /// Tells `sound` which bytes of the file finding a key reads, each before it leads to the next ones, until that says false.
 fn Segment.sound_key(s: Segment, key: [u8], sound: (u64, u64) -> bool) {
     let start = s.key_start()
-    if s.numeric_keys() is .Some(bytes) { let _ = sound_lookup(bytes, s.docs, key) { from, to => sound(start + from, start + to) } }
+    if s.numeric_keys() is .Some(bytes) { s.with_numbers(bytes) { x => if x.place(key) is .Some((from, to)) { let _ = sound(start + from, start + to) } } }
     else { let _ = s.string_row(key, sound) }
-}
-
-/// The same for the key of a row.
-fn Segment.sound_key_of(s: Segment, local: u32, sound: (u64, u64) -> bool) {
-    let start = s.key_start()
-    if s.numeric_keys() is .Some(bytes) { let _ = sound_number(bytes, s.docs, local.to_u64()) { from, to => sound(start + from, start + to) } }
-    else {
-        let at = s.key_place(local)
-        if sound(at, at + 8) { let _ = sound(start + load32(s.file, at), start + load32(s.file, at + 4)) }
-    }
 }
 
 fn Segment.record_size(s: Segment) -> u64 { s.columns_start() - s.docs_start() }
@@ -670,13 +668,15 @@ fn Segment.record(s: Segment, local: u32, model: sic.documents.Model) -> str fai
 /// Puts the changed values into a record, and with `components` the vectors that it keeps apart.
 fn Segment.whole(s: Segment, local: u32, move json: str, components: bool) -> str fails { Error } {
     if s.is_renewed() { json = s.with_changes(local, json)? }
-    if components && s.vectors_start() != body_end(s.file) && json.contains("\"_vectors\"") {
+    if components && s.vectors_start() != s.body_end() && json.contains("\"_vectors\"") {
         return s.restore_components(s.global(local), json)?
     }
     json
 }
 
-fn Segment.columns_start(s: Segment) -> u64 { std.bytes.load_u64_le(s.file, s.file.len() - FOOTER + 8) }
+fn Segment.body_end(s: Segment) -> u64 { if s.layout.records_end != 0 { s.layout.end } else { body_end(s.file) } }
+
+fn Segment.columns_start(s: Segment) -> u64 { if s.layout.records_end != 0 { s.layout.records_end } else { std.bytes.load_u64_le(s.file, s.file.len() - FOOTER + 8) } }
 
 /// Borrows the encoded column, if present. Pass its bytes to Column.open.
 pub fn Segment.column_bytes(s: Segment, field: u16) -> Option<[u8]> {
@@ -774,7 +774,7 @@ pub fn Segment.attachment(s: Segment, name: str) -> Option<[u8]> from { s } {
 
 fn Segment.attachment_range(s: Segment, name: str) -> Option<(u64, u64)> {
     let at = s.vectors_start()
-    match attachment_range(s.file[at..body_end(s.file)], name) {
+    match attachment_range(s.file[at..s.body_end()], name) {
         .Some((a, b)) => .Some((at + a, at + b)),
         .None => .None,
     }

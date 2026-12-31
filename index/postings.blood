@@ -52,9 +52,21 @@ pub fn Snapshot.beginning(s: Snapshot, word: str) -> (u64, u64) {
     (words, bytes)
 }
 
-/// About how many instructions it takes to split all fields of a record into words, and for each of its bytes.
-pub const RECORD_COST: u64 = 200000
+/// About how many instructions it takes to split a byte of a record into words.
 pub const BYTE_COST: u64 = 70
+
+/// About how many instructions it takes to split all fields of a usual record into words. It's no more than for a paper, as those that are
+/// much longer are given up.
+pub fn Snapshot.record_cost(s: Snapshot) -> u64 {
+    let size = s.state.info.mean_bytes
+    if size == 0 {
+        // Nothing was learned from them yet, so they're stored about as long as they are.
+        let (bytes, rows) = (0u64, 0u64)
+        for i in 0..s.segments() { bytes += s.segment(i).records().len(); rows += s.segment(i).docs.to_u64() }
+        size = bytes / std.num.max(1, rows)
+    }
+    std.num.min(200000, 5000 + size * BYTE_COST)
+}
 
 /// About how many instructions it takes to go through the lists of words that begin alike for a part of so many documents: how many words
 /// there are and how many bytes their rows take is what [[Snapshot.beginning]] says. Each list is looked up again for every part.
@@ -306,6 +318,15 @@ pub fn Postings.df(p: Postings) -> u64 {
     n
 }
 
+/// Lower bound on the number of live documents: in each segment those of the longest list that can't all be removed.
+pub fn Postings.at_least(p: Postings, s: Snapshot) -> u64 {
+    let most = Vec.filled<u64>(s.segments(), 0)
+    for c in p.lists { most[c.piece] = std.num.max(most[c.piece], c.list.df) }
+    let n = 0u64
+    for i in 0..most.len() { n += most[i].saturating_sub(s.state_of(i).1.to_u64()) }
+    n
+}
+
 /// With at most one list per segment no live row can occur twice.
 /// A prefix summary can overlap a list, so leave those to the bitmap walk.
 pub fn Postings.disjoint_count(p: Postings, s: Snapshot) -> Option<u64> {
@@ -336,6 +357,18 @@ pub fn Postings.select(mut p: Postings, tag: u32) {
 /// The cursor can still be used to read positions after this call.
 pub fn Postings.bitmap(p: Postings, s: Snapshot, w: Window) -> Vec<u64> {
     p.rows(s, w, false, { => false })
+}
+
+/// Adds them to the documents from the window's first one on. For words with few documents that costs no more than their lists, however
+/// many windows there are.
+pub fn Postings.unite(p: Postings, s: Snapshot, w: Window, mut result: [u64]) {
+    if p.many(64) || !p.summaries.is_empty() {
+        let bits = p.rows(s, w, false, { => false })
+        for j in 0..bits.len() { result[j] |= bits[j] }
+        return
+    }
+    let rows: [u32; 128] = [0; 128]
+    let _ = p.lists_in(s, w.start, w.end, { => false }) { c, x => c.list.bitmap(x, w.start.to_u64(), mut rows, mut result, false) }
 }
 
 /// Whether a scan can avoid reopening a large number of lists in the next window.
@@ -570,7 +603,8 @@ priv fn Postings.replay_rows(p: Postings, s: Snapshot, start: u32, end: u64, bit
     // The words of a letter are only looked up once for a search. So a few records never pay for that, and more have to cost less than what
     // these windows have of the lists.
     if p.long(s) { if hits > 16 * windows && hits * RECORD_ROWS * s.windows() > size.1 * windows { return .None } }
-    else if hits * RECORD_COST > lists { return .None }
+    // In a small index the lists take up to half as much again as reckoned.
+    else if hits * s.record_cost() > lists * 3 / 2 { return .None }
     // Reading one record costs about as much as going through this many rows of open lists, and opening the lists about three times that again.
     if p.long(s) && hits * 65536 > p.df() * if ready { 1u64 } else { 4u64 } { return .None }
     for i in 0..mask.len() {
@@ -1429,6 +1463,31 @@ pub fn Postings.first_in(p: Postings, s: Snapshot, w: Window, field: u16, bits: 
 /// With single, the matching field must contain just one word, and for None any field that a spelling at such a place is in. With bits, only documents among them. Leaves the cursor unchanged.
 pub fn Postings.first_bitmap(p: Postings, s: Snapshot, w: Window, field: Option<u16>, single: bool, bits: [u64] = [], last: u16 = 0) -> Vec<u64> {
     p.matching(s, w, field, .Some(last), single, bits)
+}
+
+/// Documents with a match in the field, or no later than at `last` in what comes after it, among `bits` if there are any. For an index with
+/// two searchable fields, of which `field` is the first. Leaves the cursor unchanged.
+pub fn Postings.early_bitmap(p: Postings, s: Snapshot, w: Window, field: u16, last: u16, bits: [u64] = []) -> Vec<u64> {
+    let base = w.start.to_u64()
+    let end = std.num.min(END_DOC, w.end)
+    if end <= base { return [] }
+    let result = Vec.filled<u64>((end - base + 63) / 64, 0)
+    if p.summaries.is_empty() && p.by_blocks(s, w.start, end, field, bits, true) {
+        let (rows, places): ([u32; 128], [u32; 128]) = ([0; 128], [0; 128])
+        let _ = p.lists_in(s, w.start, end, { => false }) { c, x =>
+            if c.list.dense_in(x.segment) { c.list.leading_or_after(x, base, bits, last, mut rows, mut places, mut result); return }
+            let cursor = c.list.cursor(c.piece, c.tag)
+            cursor.scan(x, base, bits, [], mut rows) { c, segment =>
+                if c.early(segment, field, last) { result[(c.doc - base) >> 6] |= 1u64 << ((c.doc - base) & 63) }
+            }
+        }
+        return result
+    }
+    p.scan(s, w.start, end, true, base, bits) { c, segment =>
+        let bit = c.doc - base
+        if c.early(segment, field, last) { result[bit >> 6] |= 1u64 << (bit & 63) }
+    }
+    result
 }
 
 /// Adds the documents among `bits` with a match no later in a field than each of the limits, which go up, to the bits for that limit.
