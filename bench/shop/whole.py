@@ -264,7 +264,7 @@ def highest(result, rule):
 def summary(a, lines, last=False):
     head, runs = lines[0], lines[1:]
     out = [f"# Price and stock changes on {head['how']['products']:,} products", "",
-           f"sic {head['how']['commit'] or head['how']['sic']}, Meilisearch {head['how'].get('meilisearch', '1.60.1')}, Elasticsearch 9.5.5, in turns on one machine, {max((x['round'] for x in runs), default=0)} rounds. "
+           f"{', '.join(dict.fromkeys(x['name'].split(',')[0] + ' ' + x['result']['version'] for x in runs if x['result'])) or 'Nothing yet'}, in turns on one machine, {max((x['round'] for x in runs), default=0)} rounds. "
            "The middle of the rounds, with the lowest and highest.", ""]
     out += [f"- {k}: {json.dumps(v) if isinstance(v, dict) else v}" for k, v in head["machine"].items()]
     by = {name: [x["result"] for x in runs if x["name"] == name and x["result"]] for *_, name in RUNS}

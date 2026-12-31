@@ -746,7 +746,7 @@ def run(a):
         print(f"{now() - began:.0f} s: 1,000 searches to warm up", file=sys.stderr, flush=True)
         quiet(engine)
         watch = Watch(engine)
-        result["searched"] = engine.searched()
+        result["version"], result["searched"] = engine.version, engine.searched()
         if isinstance(engine, Lucene):
             if a.refresh == "asked":
                 engine.asked, engine.refreshes = True, "1s"
