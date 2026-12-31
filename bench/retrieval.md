@@ -154,6 +154,22 @@ sic 3d6367af, Meilisearch 1.60.1, Elasticsearch 9.5.5, Typesense 30.2 and Quickw
 
 nDCG@10 goes from 0 to 100 and is 100 if the best documents come first. Recall@100 is how many of the right documents are among the first hundred, and MRR@10 is 100 if the first document is a right one, 50 if the second is, and so on. A mean counts every set the same. *Against sic* is the difference in nDCG@10 to sic in the same row of ways, ± what it has to exceed to mean something (95%, the same questions compared in pairs).
 
+## Words that follow each other
+
+The numbers above are from before `/ask` looked at the order of the words. Since then a document counts for a little more if words follow each other in it [as in the question](../bm25/README.md). Both builds were asked over HTTP on 31 December 2026, with words alone, set up for questions.
+
+| nDCG@10 | questions | without | with | difference |
+|---|---:|---:|---:|---:|
+| scifact | 300 | 68.8 | 69.0 | +0.2 ±0.7 |
+| nfcorpus | 323 | 32.4 | 32.7 | +0.3 ±0.3 |
+| scidocs | 1,000 | 15.5 | 15.7 | +0.2 ±0.2 |
+| litsearch | 597 | 42.4 | 44.0 | +1.6 ±0.8 |
+| trec-covid | 50 | 65.5 | 65.4 | -0.1 ±1.9 |
+| fiqa | 648 | 25.2 | 26.2 | +1.0 ±0.5 |
+| arguana | 1,401 | 47.8 | 47.9 | +0.1 ±0.4 |
+| cqadupstack-gaming | 1,595 | 47.7 | 48.7 | +1.0 ±0.4 |
+| mean of 8 sets | | 43.2 | 43.7 | +0.5 ±0.3 |
+
 ## How each was asked
 
 | | sic | Meilisearch | Elasticsearch |
