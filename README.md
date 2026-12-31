@@ -89,8 +89,7 @@ sic brings its own model, so a search by meaning needs no other service, and not
 ```json
 {"embedders": {"mine": {
   "source": "builtIn",
-  "documentTemplate": "{{doc.title}} {{doc.abstract}}",
-  "documentTemplateMaxBytes": 2000
+  "documentTemplate": "{{doc.title}} {{doc.abstract}}"
 }}}
 ```
 
