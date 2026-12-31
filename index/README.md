@@ -409,6 +409,48 @@ with zeros past the last row. Then come u64s of unary counts, low bit first,
 one terminal bit per hit and zero padding. For counts 2 and 3, bits 1 and 4
 are set. The segment's block checksums cover the whole attachment.
 
+### Lists of near words
+
+A segment with at least 32,768 rows and 64 times as many words of text may
+have a `\0close` attachment. It says in which rows two very common words come
+near each other, in either order and in one field, so `NEAR` between them
+finds and counts its rows without positions. A missing pair says nothing.
+Ordered `NEAR`, a word next to itself, prefixes and chosen fields still use
+positions.
+
+Of the words that are in at least an eighth of the rows, the writer takes up to
+four with the most positions, since `NEAR` without lists would read those. It
+lists each pair of them. The eight lists have the rows
+by the least distance between the two words: 1, 2, up to 3, 4, 5, 6, 7 to
+11, and 12 to 16. The third one repeats the rows of the first two. `NEAR/2`
+allows two words between, which is a distance of 3, so it takes only that
+list. A distance between two of these limits needs positions, but only in the
+rows of one list.
+
+Rows are also in blocks of up to 64. For each pair, limit and block there is
+a code for the most that the pair's occurrences within the limit, divided by
+what makes half the BM25 score at the row's length, come to. The code is 0 for
+none, or 96 plus eight times the binary logarithm, rounded up, between 1 and
+255. The lengths count by the average in the footer. If a search has a larger
+average, it multiplies by the quotient of both.
+
+A join copies the lists of inputs whose rows stay together and that have all
+the pairs, without removed rows. Blocks move as they are and only shrink, or
+are joined while both fit into 64 rows. A block at the edge of a stretch is
+split, and both parts keep the code. The footer gets the smallest average of
+those inputs. The rows of other inputs are read from the joined positions.
+Later deletions leave the lists alone. Readers apply the mask of live rows.
+
+All numbers are little-endian. Each stretch of 65,536 rows has the first rows
+of its blocks as u16s, then for each pair the eight lists and after them the
+codes, by limit and then by block. A list with fewer than 4,096 rows has them
+as u16s, others are a bitmap of 8,192 bytes. The table behind the stretches has
+for each a u64 offset, the number of blocks as a u32, and for each pair a u32
+offset from the start of the stretch and the eight row counts as u32s. Then come
+two u64 word list offsets for each pair, and the footer: the table's offset as
+a u64, the average length as an f32, and the number of pairs, the number of
+stretches and version 1 as u32s.
+
 ## Columns
 
 ```blood
