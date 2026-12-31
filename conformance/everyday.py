@@ -157,11 +157,17 @@ class Part:
             self.new = (state, servers)
         return self.new[1]
 
-    def judge(self, real, ours, again, about, renewed=lambda: []):
-        if isinstance(real, list):
-            ours = [*ours[:2], untie(real[2], ours[2])] if len(real) == 3 else ours
-            if self.near and len(real) == 3 and "hits" in real[2] and "hits" in ours[2]:
-                ours[2] = {**ours[2], "hits": level(real[2]["hits"], ours[2]["hits"], self.near)}
+    def fit(self, real, ours):
+        """Our answer, with Meilisearch's choice wherever equals can be chosen from."""
+        if not isinstance(real, list) or len(real) != 3:
+            return ours
+        body = untie(real[2], ours[2])
+        if self.near and "hits" in real[2] and "hits" in body:
+            body = {**body, "hits": level(real[2]["hits"], body["hits"], self.near)}
+        return [*ours[:2], body]
+
+    def judge(self, real, said, again, about, renewed=lambda: []):
+        ours = self.fit(real, said)
         differ = differences(real, ours, 1e-12)
         if not differ:
             self.count["same"] += 1
@@ -175,7 +181,7 @@ class Part:
         others, new = again(), []
         if any(differences(real, other, 1e-12) for other in others):
             kind = "Meilisearch wavers"
-        elif (new := renewed()) and not differences(new[0], ours, 1e-12):
+        elif (new := renewed()) and not differences(new[0], self.fit(new[0], said), 1e-12):
             # It keeps some of what words once began with, see not-tested.md.
             kind = "Meilisearch right only in a new index"
         else:
@@ -183,7 +189,7 @@ class Part:
         differ = [d for d in differ if not digit(d[1], d[2])]
         self.count[kind] += 1
         self.found.append({"part": self.name, "kind": kind, "asked": about, "differ": [[at, str(x)[:300], str(y)[:300]] for at, x, y in differ[:12]], "places": len(differ), "real": str(real)[:6000], "sic": str(ours)[:6000],
-                           **({"a new sic says the same": not differences(ours, new[1], 1e-12), "a new Meilisearch and a new sic": [[at, str(x)[:200], str(y)[:200]] for at, x, y in differences(new[0], new[1], 1e-12)[:6]]} if new else {})})
+                           **({"a new sic says the same": not differences(new[1], self.fit(new[1], said), 1e-12), "a new Meilisearch and a new sic": [[at, str(x)[:200], str(y)[:200]] for at, x, y in differences(new[0], self.fit(new[0], new[1]), 1e-12)[:6]]} if new else {})})
 
     def write(self, method, path, body=None, wait=True, sure=False, **more):
         """Sends a write to all, and compares the task it becomes. Without wait only its number counts. If it's sure, Meilisearch has to do it."""
