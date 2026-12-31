@@ -74,6 +74,7 @@ store. A snapshot and its segment views must stay together with any cursors made
   isn't told that they don't, or there's too little memory for the words of the largest segment, the writer reindexes.
   For other separators, stop words, dictionaries or languages it reads the texts once, and writes only those rows again that get
   other words. If these are more than a quarter, the texts are read again as those of new fields are. See [resplit.blood](resplit.blood).
+  Numbers that changed without their documents go into these the same way once their field has no column any more, see [renewed.blood](renewed.blood).
   `filterable` has legacy field names, `patterns` has attribute patterns from rules.
   Other settings and validation of settings belong to the caller.
 
