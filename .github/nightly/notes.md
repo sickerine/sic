@@ -3,6 +3,7 @@ only the points that weren't there for the one before, of the others all. A poin
 
 ## What's new
 
+- The programs are built with a profile since 0.1.0-nightly.32, as `sic --version` says: a program that counted its steps loaded and searched made-up documents first, so the compiler knows what runs often. Tried on ARM64 Linux with the code of 0.1.0-nightly.30 and other documents than those, loads take 5 to 14% fewer processor instructions and nearly all of 146 kinds of searches and changes 1 to 26% fewer. Deleting documents by their ids takes 0.5% more. The answers are the same, and the program is about 1 MB smaller.
 - sic is under the GNU Affero General Public License, version 3, since 0.1.0-nightly.23. Versions up to 0.1.0-nightly.22 stay under the MIT licence.
 - The first release of any kind, for anyone who wants to try sic without building it.
 - Mended in 0.1.0-nightly.9: on a full disk a search could stop the server, and again after each start. On file systems that write every change to a new place, as btrfs and ZFS do, that may still happen.
@@ -140,6 +141,21 @@ only the points that weren't there for the one before, of the others all. A poin
 - Making a field filterable or sortable in a large index takes less memory since 0.1.0-nightly.30: a new column over 128 MiB is made by way of files instead of in memory, or several at once in memory where they fit. In a test with 160,000 documents a column of 193 MiB took 9.8 seconds instead of 11.6. Meanwhile it takes room on the disk, at most 940 MB in that test, and if the disk gets full the change fails and the index stays as it was (cc808b87b against 6f53fbf19).
 - Very large indexes end up in fewer files since 0.1.0-nightly.30: if five large segments don't fit into memory together, as many as do are joined, once. Up to 50 million papers nothing changes. For 465 million we reckon with 7 to 10 segments instead of 10 to 23, which nobody has loaded yet (6cbcbd371).
 - Changes to a large index show up much sooner since 0.1.0-nightly.31, because small files are joined beside the batches and not between them. With 2,000 price changes a second to 2 million products for ten minutes, 99 of 100 could be found within 246 ms instead of 16.4 seconds, and searches meanwhile took 26 ms on average in the tenth minute instead of 40. It still gets slower with time: 99 of 100 changes took 78 ms in the first minute and 192 in the tenth, and searches 9 ms and 26. Four cores, one run of each (the change up to a80982eef, on top of 6f53fbf19 and against it).
+- The files have a new form again since 0.1.0-nightly.31, and a folder that an earlier nightly has written is refused with one clear error. Load your documents again, or make a dump with the version you have and start the new one with `--import-dump`.
+- Usual searches need 4.2% fewer processor instructions together since 0.1.0-nightly.31, among 10.3 million papers and with the same answers: a quarter less in chosen fields, 15% less in titles and 9% less for one word (560 searches). With nothing in memory they read 5% less from the disk. Words are now kept in a tree of groups of spellings, so that a misspelled or half-typed word is looked up with less reading.
+- The program is smaller since 0.1.0-nightly.31: 34.9 MB on x86-64 Linux instead of 49.
+- Searches for quoted common words in long texts take far less work since 0.1.0-nightly.31: one that took 34.2 ms takes 3.1 (27cf5b6bf).
+- Boolean searches with a filter on words that nearly every document has can take far less work since 0.1.0-nightly.31, if the index has many files: two of the dearest need 0.9 billion processor instructions instead of 25.3, and 16.0 instead of 37.8 (402e4738c).
+- Searches for people's names with typos off for the field of the authors take far less work since 0.1.0-nightly.31: 39 million processor instructions instead of 708 (af7688ff0).
+- Many people searching at once get more answers since 0.1.0-nightly.31: 33,641 a second instead of 27,784 with 16 clients, and 34,125 instead of 28,060 with 256, among Hacker News titles. With one client nothing changes (medians of five runs, 70f13b916).
+- Searches by meaning are faster since 0.1.0-nightly.31, with exactly the same hits: 355 a second instead of 268 with one client and 5,229 instead of 3,846 with 16, with 98.8% of the nearest ones found (947279d against 0.1.0-nightly.29).
+- Ten people typing at once among 93 million papers need 598 MB instead of 705, because a large beginning is laid out in fewer bytes since 0.1.0-nightly.31 (907a606c3, by suzuya1331).
+- Searches of titles for two words, the first common and the last still being typed, take less work since 0.1.0-nightly.31: 78 of them together 2.4% less among 10.3 million papers, and up to 15% less among 93 million (80853a8c2, by suzuya1331).
+- A page of titles that begin with common words, such as `the role of`, takes a fifth less work since 0.1.0-nightly.31: 22% fewer processor instructions for 20 hits and 12% fewer while typing, among 10.3 million papers. Usual searches stay as they were (eb1bc0e84 against 425044fb9, by suzuya1331).
+- First searches for two common words wait for the disk 4% less often since 0.1.0-nightly.31 (1a24edec2).
+- Papers sent one at a time write half as much to the disk since 0.1.0-nightly.31: 10,000 of them 1.6 GB instead of 3.5 (35da9dd9b).
+- A few nearly empty documents sent first no longer spoil how those after them are packed, since 0.1.0-nightly.31. With 1.7 million of them and then 175,500 whole papers the documents take 122 MB instead of 1,615 (e99697a69). If the first uploads were small, an index could stay ten times as large as it had to, 512 MB instead of 53 in the case we found, and that's mended too (8ed9f8f58).
+- Mended in 0.1.0-nightly.31: a filter with `!=` on `_geo` didn't find every document, although no document has a value of it (40271832648).
 
 ## What got slower
 
@@ -163,10 +179,18 @@ only the points that weren't there for the one before, of the others all. A poin
 - Ten new prices sent at once take 1.59 ms to be searchable with 0.1.0-nightly.29 instead of 1.12 among 900,000 products, and write a quarter as much to the disk (4318a00).
 - Uploads of 32 to 100 documents need 0.5 to 1.9% more processor instructions since 0.1.0-nightly.29, because their files now keep more about single letters (31d9060).
 - With a built-in model the first question with nothing in memory takes 9 to 11% longer since 0.1.0-nightly.30 on processors with AVX-512 VNNI, 41 ms instead of 38 with `english`, because the second program starts then. While documents load the two hold 186 MB together instead of 119, and 383 instead of 301 with `multilingual` (363fa24a8).
+- Loading 10.3 million papers needs 3.3% more processor instructions since 0.1.0-nightly.31, a million about as many as before. Short made-up documents in small uploads need 5 to 6% more.
+- A million papers take 2.5% more room on the disk since 0.1.0-nightly.31, 10.3 million 0.4%.
+- A few cheap searches got dearer since 0.1.0-nightly.31, by 0.3 to 6.5 million processor instructions each among 10.3 million papers: the single letter `q` 85%, a long Greek title 28%, two quoted Japanese words 19%, and some rare quoted names 6 to 8%.
+- Quoted common words in short texts need 5 to 12% more processor instructions since 0.1.0-nightly.31, at most a million each.
+- With a single searchable field, `of`, `by ` and `this` need 7 to 11% more processor instructions among 10.3 million papers since 0.1.0-nightly.31, about 4 million each, while dear words need 61 to 76% fewer.
+- Two words in titles whose last is a single letter can be dearer since 0.1.0-nightly.31 in indexes under a million papers: `australia s` 10.9%, `iiif e` 7.6%, `data m` 7.4% and `org i` 6.2%, while 68 such searches together need 9.8% fewer.
+- `the the ` in titles needs 6.8% more processor instructions among 10.3 million papers since 0.1.0-nightly.31, 4.2 billion instead of 3.9, and `new new` 2.2%.
 
 ## Known faults
 
-- If documents change without a pause for minutes, sic gets slower and slower. With 2,000 price changes a second among 2 million products a new price was found after 47 ms in the first minute and after 716 in the tenth, and a search took 56 ms instead of 8.
+- If documents change without a pause for minutes, sic gets slower. With 2,000 price changes a second among 2 million products 99 of 100 could be found within 78 ms in the first minute and within 192 in the tenth, and a search took 26 ms on average instead of 9.
+- A filter often makes a search dearer instead of cheaper, most of all a rare value together with a short word or a sort, and long lists of values. Among 10.3 million papers 80 of 100 searches needed more processor instructions with a filter than without, and `co` with the papers of one early year 0.9 billion instead of 2 million.
 - A search can give missing or garbled documents without an error if a file was damaged on disk and sic hasn't checked it yet.
 - A nested Boolean `NEAR` can still run out of memory if an inner expression has many matching pairs in one document.
 - If the same field appears both as a dotted name and inside an object, changing the searchable fields can still give different matches or scores from rebuilding the index.

@@ -70,9 +70,9 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 - `e.settings(uid: str) -> std.json.Value`: all of them, with defaults and hidden secrets, in the order
   of `GET /indexes/{uid}/settings`, without those of features that are off. A sub-route answers with one
   member.
-- `e.read(uid: str, known: Option<u64> = .None) -> Reader`: for searching and for reading documents.
+- `e.read(uid: str, known: Option<u64> = .None, settings: bool = true) -> Reader`: for searching and for reading documents.
   `Reader { snapshot: sic.index.Snapshot, settings: std.json.Value }`, with secrets this time, as they
-  were when that snapshot was committed, or `null` if their version is `known`. End it with `Reader.close(move r)`.
+  were when that snapshot was committed, or `null` if their version is `known` or they aren't wanted. End it with `Reader.close(move r)`.
 
 ## Keys
 

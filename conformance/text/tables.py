@@ -11,6 +11,8 @@ Chinese character variants are read from there.
 import re
 import sys
 
+from sparse import sparse
+
 ucd, charabia = sys.argv[1:3]
 LIMIT = 0x30000  # Nothing beyond has a script, a decomposition or a case.
 BLOCK = 64
@@ -258,19 +260,16 @@ array("Per character: 5 bits script, 3 bits class, whether it's a digit or ASCII
 every = []
 for _, _, f in MAPS:
     every += [entry(f, c) for c in range(LIMIT)]
-blocks, seen, index = [], {}, []
-for i in range(0, len(every), BLOCK):
-    b = tuple(every[i:i + BLOCK])
-    if b not in seen:
-        seen[b] = len(blocks)
-        blocks.append(b)
-    index.append(seen[b])
 for i, (name, doc, _) in enumerate(MAPS):
     print(f"/// {doc[0].upper() if doc[0] != '`' else doc[0]}{doc[1:]}.\npriv const {name}: u64 = {i * (LIMIT // BLOCK)}")
 print()
-array("Per way of normalizing and 64 characters, their block in `MAPPED`.", "MAPPED_AT", "u16", index)
-array("Per character, 0 if it stays, 1 for a Hangul syllable, or else bit 7, the length in bytes and in the upper three "
-      "bytes the new text, or with bit 6 where it is in `MAPPED_BYTES`.", "MAPPED", "u32", [x for b in blocks for x in b])
+rows, index, has, begins, entries = sparse(every)
+array("Per way of normalizing and 1,024 characters, their row in `MAPPED_AT`.", "MAPPED_ROWS", "u16", rows)
+array("Rows of 16: per 64 characters, their place in `MAPPED_HAS` and `MAPPED_FROM`.", "MAPPED_AT", "u16", index)
+array("A bit for each of 64 characters that doesn't stay as it is.", "MAPPED_HAS", "u64", has)
+array("Where the first of these is in `MAPPED`.", "MAPPED_FROM", "u16", begins)
+array("Per character that doesn't stay: 1 for a Hangul syllable, or else bit 7, the length in bytes and in the upper three "
+      "bytes the new text, or with bit 6 where it is in `MAPPED_BYTES`.", "MAPPED", "u32", entries)
 print(f"/// Texts of more than three bytes that characters turn into.\npriv const MAPPED_BYTES: [u8; {len(pool)}] = b\"" +
       "".join(f"\\x{b:02x}" for b in pool) + '"\n')
 for name in ("Cased", "Case_Ignorable"):
@@ -282,4 +281,4 @@ for name in ("Cased", "Case_Ignorable"):
             out += [c, c + 1]
         last = c
     array(f"Unicode's {name}: starts of runs of characters with and without it, in turn.", name.upper(), "u32", out)
-sys.stderr.write(f"mapped {len(blocks)} blocks, pool {len(pool)}\n")
+sys.stderr.write(f"mapped {len(has)} blocks, {len(entries)} entries, pool {len(pool)}\n")
