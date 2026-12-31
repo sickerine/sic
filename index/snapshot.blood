@@ -8,7 +8,7 @@ linear struct Pool {
     info: Manifest
     // With removals, only this immutable copy holds the bits. The mappings carry a share while in use.
     full: Option<Shared<Manifest>> = .None
-    recent: Recent = Recent {}
+    words: Shared<Vec<Mutex<Recent>>>
     idle: Vec<Generation>
     old: Vec<Generation> = []
     check_after: u64 = 0
@@ -87,6 +87,8 @@ pub linear struct Store {
 /// A stable view of a whole generation, including its settings and deletions.
 pub linear struct Snapshot {
     priv pool: Shared<Mutex<Pool>>
+    // What searches of the same generation looked up lately.
+    words: Shared<Vec<Mutex<Recent>>>
     priv state: Generation
     // The short prefixes read so far. Copies of their Postings share them.
     opened: Shared<Mutex<Openings>>
@@ -159,7 +161,8 @@ fn drain(move idle: Vec<Generation>) needs { std.sys.Fs } { idle.drain_with { mo
 
 priv fn release(move pool: Shared<Mutex<Pool>>) needs { std.sys.Fs } {
     Shared.release_mutex_with(move pool) { move p =>
-        let Pool { idle, old, kept, checked, full, .. } = move p
+        let Pool { words, idle, old, kept, checked, full, .. } = move p
+        release_words(move words)
         release_rows(move full)
         close_checked(move checked)
         drain(move idle)
@@ -180,7 +183,7 @@ pub fn Store.open(dir: str) -> Store needs { std.sys.Fs } fails { Error } {
     let state = Generation.open(dir, info.clone())?
     if exists { info.collect(dir, false) catch { e => { Generation.close(move state); fail e } } }
     let checked = state.checked()
-    let pool = Pool { info, idle: [], checked }
+    let pool = Pool { words: new_words(info.windows()), info, idle: [], checked }
     pool.install(move state)
     Store {
         dir: dir.clone(), pool: Shared.new_mutex(move pool)
@@ -198,7 +201,7 @@ pub fn Store.share(s: Store) -> Store {
 pub fn Store.separate(s: Store) -> Store {
     let pool = Shared.with_mutex(s.pool) { mut p =>
         Pool {
-            info: p.info.clone(), full: p.share_rows(), checked: share_checked(p.checked), idle: [], separate: true
+            words: new_words(p.info.windows()), info: p.info.clone(), full: p.share_rows(), checked: share_checked(p.checked), idle: [], separate: true
             behind: p.behind, saved: p.saved, named: p.named, unsynced: p.unsynced.clone(), lost: p.lost, failed: p.failed
             unjoined: p.unjoined.clone(), large: p.large, replaced: p.replaced, aside: p.aside, joined: p.joined.clone(), told: p.told, records: p.records.clone()
         }
@@ -275,19 +278,22 @@ priv fn Store.mapped(s: Store) -> Generation needs { std.sys.Fs } fails { Error 
 pub fn Store.snapshot(s: Store) -> Snapshot needs { std.sys.Fs } fails { Error } {
     let state = s.acquire(true)?
     let ranges = ranges_together(state.info.pieces)
-    Snapshot { pool: s.pool.share(), state, opened: Shared.new_mutex(Openings {}), commons: s.commons.share(), hints: share_sink(s.hints), group_after: s.group_after, ranges: move ranges }
+    // After a write in between, the words there are of another generation.
+    let words: Option<Shared<Vec<Mutex<Recent>>>> = Shared.with_mutex(s.pool) { mut p => if p.info.generation == state.info.generation { .Some(p.words.share()) } else { .None } }
+    let words = if move words is .Some(w) { move w } else { new_words(state.info.windows()) }
+    Snapshot { pool: s.pool.share(), words: move words, state, opened: Shared.new_mutex(Openings {}), commons: s.commons.share(), hints: share_sink(s.hints), group_after: s.group_after, ranges: move ranges }
 }
 
 /// The same snapshot for another search, which finds nothing that this one has left in it.
 pub fn Snapshot.rested(move s: Snapshot) -> Snapshot needs { std.sys.Fs } {
     if s.ahead().cold { s.release_idle() }
     s.search_again()
-    let Snapshot { pool, state, opened, opening, commons, hints, missing, group_after, ranges, .. } = move s
+    let Snapshot { pool, words, state, opened, opening, commons, hints, missing, group_after, ranges, .. } = move s
     if !(Shared.with_mutex(opened) { mut all => all.is_unused() }) {
         close_all(pool, commons, state.info.pieces, move opened)
         opened = Shared.new_mutex(Openings {})
     }
-    Snapshot { pool: move pool, state: move state, opened: move opened, opening: move opening, commons: move commons, hints: move hints, missing: move missing, group_after, ranges: move ranges }
+    Snapshot { pool: move pool, words: move words, state: move state, opened: move opened, opening: move opening, commons: move commons, hints: move hints, missing: move missing, group_after, ranges: move ranges }
 }
 
 /// Returns current mappings to the pool or closes retired ones.
@@ -297,7 +303,8 @@ pub fn Snapshot.close(move s: Snapshot) needs { std.sys.Fs } {
 }
 
 fn Snapshot.put_back(move s: Snapshot) needs { std.sys.Fs } {
-    let Snapshot { pool, state, opened, opening, commons, hints, missing, .. } = move s
+    let Snapshot { pool, words, state, opened, opening, commons, hints, missing, .. } = move s
+    release_words(move words)
     Shared.release_mutex(move opening)
     Shared.release_atomic(move missing)
     drop_sink(move hints)
@@ -336,13 +343,9 @@ fn keep(pool: view Shared<Mutex<Pool>>, move state: Generation, clean: Option<u6
 /// Number of the committed batch this snapshot sees.
 pub fn Snapshot.generation(s: Snapshot) -> u64 { s.state.info.generation }
 
-// A publish swaps out the pool. A reader finishing a lookup after
-// that swap must neither use nor populate the new spelling lists.
-fn Snapshot.recent(s: Snapshot, f: (mut Recent) -> ()) {
-    let generation = s.generation()
-    Shared.with_mutex(s.pool) { mut p =>
-        if p.info.generation == generation { f(mut p.recent) }
-    }
+// Those of a reader that goes on after a write are its own generation's.
+fn Snapshot.recent(s: Snapshot, hash: u64, f: (mut Recent) -> ()) {
+    Shared.with(s.words) { w => w[word_part(hash, w.len_linear())].with({ mut x => f(mut x) }) }
 }
 
 /// The field naming documents, if specified or inferred so far.
@@ -605,11 +608,7 @@ pub fn Snapshot.segment(s: Snapshot, i: u64) -> Segment {
 }
 
 /// Number of windows needed to cover every document, including holes.
-pub fn Snapshot.windows(s: Snapshot) -> u64 {
-    let n: u64 = 0
-    for p in s.state.info.pieces { n = std.num.max(n, (p.last.to_u64() >> 16) + 1) }
-    n
-}
+pub fn Snapshot.windows(s: Snapshot) -> u64 { s.state.info.windows() }
 
 /// The live internal numbers in this window, in ascending order.
 pub fn Snapshot.documents(s: Snapshot, w: Window) -> Vec<u32> {
