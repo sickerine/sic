@@ -1,8 +1,8 @@
 #!/bin/bash
 # seekstorm-fetch.sh: SeekStorm's source with what it's built from, and sic's, for its splitter of words. After `fetch.sh 31`, once.
-# Needs the internet, git and the home folder that the job will have, for sic's compiler. Builds nothing. Decides nothing by itself.
+# Needs the internet and git. Builds nothing. Decides nothing by itself.
 set -euo pipefail; mkdir -p "$SHARE/batch-2/seekstorm"; cd "$SHARE/batch-2/seekstorm"
-export RUSTUP_HOME=$PWD/rustup CARGO_HOME=$PWD/cargo BLOOD_TOOLCHAIN_AUTO=1; export PATH=$CARGO_HOME/bin:$PATH
+export RUSTUP_HOME=$PWD/rustup CARGO_HOME=$PWD/cargo BLOOD_TOOLCHAIN_AUTO=1 BLOOD_CACHE_DIR=$PWD/blood; export PATH=$CARGO_HOME/bin:$PATH
 [ -x cargo/bin/cargo ] || curl -fsSL https://sh.rustup.rs | sh -s -- -y -q --profile minimal --no-modify-path
 [ -d storm ] || git clone -q https://github.com/SeekStorm/SeekStorm storm; git -C storm checkout -q --detach 890be13ac
 # Its author strongly recommends this allocator, but each program has to choose it. Two lines, nothing else is changed.

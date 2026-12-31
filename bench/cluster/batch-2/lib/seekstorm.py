@@ -183,7 +183,7 @@ class Ours(capacity.Sic):
 
     def setup(self):
         self.task(self.http.ask("POST", "/indexes", {"uid": "docs", "primaryKey": "id"}))
-        self.task(self.http.ask("PATCH", "/indexes/docs/settings", {"searchableAttributes": engines.SEARCHED, "pagination": {"maxTotalHits": 1 << 30}}))
+        self.task(self.http.ask("PATCH", "/indexes/docs/settings", {"searchableAttributes": engines.SEARCHED, "pagination": {"maxTotalHits": 1 << 30}, "searchCutoffMs": 60_000}))
 
     def load(self, files, words, count):
         for file in files:
@@ -409,6 +409,7 @@ def show(file):
                 line += "".join(f"{e[len(e) * q // 100]:{w}.2f}" for q, ws in ((50, (21, 9)), (95, (16, 9))) for e, w in zip(each, ws))
             print(line + "".join(f"{statistics.median(t['kinds'][kind].get('instructions', 0) for t in g) / 1e6:{w}.2f}" for g, w in zip(got.values(), (20, 9))))
     print("\nRIGHT: every total is the same" if not wrong else "\nWRONG: " + "; ".join(wrong) + ". The times don't count before the reason is known.")
+    sys.exit(bool(wrong))
 
 
 if __name__ == "__main__":

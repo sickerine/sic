@@ -46,6 +46,18 @@ def cores():
     return set(sum(whole[:cut], [])), set(sum(whole[cut:], [])) or ours
 
 
+def worked(processors):
+    """Seconds that these processors have been busy with anything, and all seconds."""
+    busy = whole = 0
+    with open("/proc/stat") as f:
+        for line in f:
+            name, *t = line.split()
+            if name[:3] == "cpu" and name[3:].isdigit() and int(name[3:]) in processors:
+                t = [int(x) for x in t[:8]]
+                busy, whole = busy + sum(t) - t[3] - t[4], whole + sum(t)
+    return busy, whole
+
+
 def lines(folder, most):
     n = 0
     for file in sorted(f for f in os.listdir(folder) if re.fullmatch(r"papers-\d+\.jsonl\.gz", f)):
@@ -171,6 +183,17 @@ class Elasticsearch(engines.Elasticsearch):
 
 
 class Meilisearch(engines.Meilisearch):
+    trouble = None
+
+    def over_with(self, task, until):
+        """Waits for an upload. One that fails since the disk is full ends the load, and what was taken before counts. Any other failure is one."""
+        try:
+            return engines.follow(self.http, task, until)
+        except RuntimeError as e:
+            if shutil.disk_usage(self.data).free > ROOM and not re.search("no space|MDB_MAP_FULL", str(e), re.I):
+                raise
+            self.trouble = "the disk is full"
+
     def setup(self):
         self.task(self.http.ask("POST", "/indexes", {"uid": "docs", "primaryKey": "id"}))
         self.task(self.http.ask("PATCH", "/indexes/docs/settings", {"searchableAttributes": SEARCHED, "filterableAttributes": FILTERED, "sortableAttributes": SORTED}))
@@ -178,18 +201,17 @@ class Meilisearch(engines.Meilisearch):
     def load(self, folder, most, until):
         tasks, why = [], None
         for part, n in parts(folder, most, UPLOAD):
-            if why := self.full(until):
+            if why := self.trouble or self.full(until):
                 break
             tasks.append(self.http.ask("POST", "/indexes/docs/documents", part, "application/x-ndjson")["taskUid"])
             # Six uploads may wait: enough to put several into one batch, and not more on the disk than that.
             if len(tasks) > 6:
-                engines.follow(self.http, tasks[-7])
-        if tasks:
-            engines.follow(self.http, tasks[-1])
-        failed = self.http.ask("GET", "/tasks?statuses=failed,canceled&limit=1")["total"]
-        if failed:
-            raise RuntimeError(f"{failed} uploads failed")
-        return why
+                self.over_with(tasks[-7], self.until)
+        if tasks and not self.trouble and not self.over_with(tasks[-1], self.until) and not self.trouble:
+            # It isn't waited for any longer: what still waits is taken back, and it's asked with what it has.
+            why = "no time left"
+            self.over_with(self.http.ask("POST", "/tasks/cancel?statuses=enqueued,processing")["taskUid"], now() + 600)
+        return self.trouble or why
 
     def settle(self, until):
         return {}
@@ -262,7 +284,7 @@ def load(name, folder, papers, most, server, until, settled):
     side = SIDES[name](folder)
     try:
         on(side, server).setup()
-        before, began = side.look(), now()
+        before, began, side.until = side.look(), now(), settled
         why = side.load(papers, most, until)
         ready = now()
         a = side.look()
@@ -292,7 +314,7 @@ def turn(name, folder, asked, server, people_, seed, until, kept, before):
             requests = [b"POST %s HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s" % (side.path.encode(), len(b), b) for b in bodies]
             totals = [side.total(side.http.ask("POST", side.path, b)) for b in bodies[:100]]
             warm = people.warmed(side.port, requests, seed, WARM, people_)
-            kept[kind] = {"totals": totals, "closed": round(warm, 1), **highest(side, requests, seed, warm, people_, mine, len(server), before.get((name, kind)))}
+            kept[kind] = {"totals": totals, "closed": round(warm, 1), **highest(side, requests, seed, warm, people_, mine, server, before.get((name, kind)))}
             before[name, kind] = kept[kind]["held"]
             print(told(f"{name} {kind}", kept[kind]), flush=True)
         return kept
@@ -308,11 +330,12 @@ def highest(side, requests, seed, warm, people_, until, processors, before):
         rate = STEP ** step
         # Rare questions need longer for a fair 95th of 100.
         seconds = min(60, max(LEVEL, 60 / rate))
-        before = side.look(False)
+        before, all_before = side.look(False), worked(processors)
         level = people.at_rate(side.port, requests, seed + step, rate, 3, seconds, people_)
-        after = side.look(False)
+        after, all_after = side.look(False), worked(processors)
         level |= {k: round((after[k] - before[k]) / max(1, rate * (seconds + 3)), 6) for k in ("instructions", "cpu", "read") if k in after}
-        level["server_busy"] = round((after["cpu"] - before["cpu"]) / level["seconds"] / processors, 2)
+        level["server_busy"] = round((after["cpu"] - before["cpu"]) / level["seconds"] / len(processors), 2)
+        level["processors_busy"] = round((all_after[0] - all_before[0]) / max(1, all_after[1] - all_before[1]), 2)
         level["held"] = bool(level["asked"]) and not level["failed"] and level["p95"] <= WITHIN and level["p99"] <= WORST
         tried[step] = level
         # What's left of a rate that was too high must be over before the next.
@@ -366,7 +389,8 @@ def run(out, work, papers, names, most, turns, minutes, loading):
             shutil.rmtree(folder, ignore_errors=True)
         print("load", name, json.dumps(result["loads"][name]), flush=True)
         keep()
-    names = [n for n in names if "failed" not in result["loads"][n]]
+    # One that took none in the time has nothing to be asked for.
+    names = [n for n in names if result["loads"][n].get("papers")]
     for t in range(turns):
         for i, name in enumerate(names[t % len(names):] + names[:t % len(names)] if names else []):
             left = (turns - t) * len(names) - i
@@ -421,7 +445,7 @@ def show(files):
                 # The first rate that wasn't held: were it the engine's processors that ran out, or those who ask?
                 over = [next((l for l in k["levels"] if not l["held"] and l["rate"] > k["held"]), None) for k in got]
                 if over := [l for l in over if l]:
-                    print(f"{'':23}  a step higher: p95 {statistics.median(l['p95'] for l in over):.0f} ms, {sum(l['failed'] for l in over)} failed, server {statistics.median(l['server_busy'] for l in over):.0%} busy, busiest client {max(l['clients_busy'] for l in over):.0%}")
+                    print(f"{'':23}  a step higher: p95 {statistics.median(l['p95'] for l in over):.0f} ms, {sum(l['failed'] for l in over)} failed, server {statistics.median(l['server_busy'] for l in over):.0%} of its processors, all together {statistics.median(l['processors_busy'] for l in over):.0%} busy, busiest client {max(l['clients_busy'] for l in over):.0%}")
             for a, b in (("sic", "elasticsearch"), ("sic", "meilisearch")):
                 if a in totals and b in totals and r["loads"][a]["papers"] == r["loads"][b]["papers"]:
                     print(f"{'':8}{a} and {b} count the same for {sum(x == y for x, y in zip(totals[a], totals[b]))} of {len(totals[a])} questions, {sum(totals[a]):,} and {sum(totals[b]):,} papers in all")
@@ -429,6 +453,7 @@ def show(files):
     if missing:
         print("\nNOT MEASURED: " + ", ".join(missing))
     print("\nRIGHT" + (", as far as it was measured" if missing else "") if not wrong else "\nWRONG: " + "; ".join(wrong))
+    sys.exit(bool(wrong))
 
 
 def main(do, *rest):

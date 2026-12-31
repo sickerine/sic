@@ -13,7 +13,7 @@ Eight jobs for sic (https://github.com/sickerine/sic), each a file with what it 
 **244 SU at most, 171 of them for the capacity, and 7.5 for the two small tries.** SU are reckoned as 0.75 for a core and hour with 2 GB.
 
 ## Before
-`SHARE` is lasting storage, `NODE` the node's own disk if neither `$SLURM_TMPDIR` nor `$TMPDIR` is, `OPENALEX` the folder with the 103 files of 10,300,310 papers, `PAPERS` the one with Semantic Scholar's papers-000.jsonl.gz to papers-127.jsonl.gz. All are exported and whole paths. In this folder, where there's internet:
+`SHARE` is lasting storage, `NODE` the node's own disk if neither `$SLURM_TMPDIR` nor `$TMPDIR` is, `OPENALEX` the folder with the 103 files of 10,300,310 papers, `PAPERS` the one with Semantic Scholar's papers-000.jsonl.gz to papers-127.jsonl.gz. `LIBRARIES` is only needed on nodes with a glibc older than 2.39, for Meilisearch: the folder with Ubuntu 24.04's libraries, `ld-linux-x86-64.so.2` among them, the same as for batch 1. The jobs make their own wrapper from it. All are exported and whole paths. In this folder, where there's internet:
 
     ./fetch.sh 31 && for i in 1 2 3 4; do sbatch uploads-$i.sh; done
     sbatch capacity-1.sh                           # then
@@ -28,13 +28,15 @@ The numbers are for nightly.31, which has to be out before `fetch.sh 31`. To pro
 | `PAPERS_SENT=1000 MINUTES=20 sbatch --time=00:25:00 uploads-4.sh` | ends with `RIGHT` |
 | `COUNT=100000 TURNS=1 MINUTES=20 sbatch --time=00:25:00 capacity-1.sh` | ends with `RIGHT` |
 
-Tried on a PC, `uploads-4.sh` as it is, with 3,000 papers, 6 processors, 2 GB and 8 seconds a run: ends with `RIGHT`. For each paper sic needed 0.7 to 2.3 million instructions, Elasticsearch 10 to 20, Meilisearch 9 to 15. Written: 100 at a time sic 49 to 53 KB, Elasticsearch 15, Meilisearch 171 to 210; 1,000 at a time sic 8 to 11, Elasticsearch 12, Meilisearch 25 to 29. So the full jobs should show sic ahead in instructions everywhere, and behind Elasticsearch in bytes with small uploads. Two rounds were up to 18% apart with so few papers. `NOT FINISHED IN THE TIME` for Meilisearch is likely with one paper at a time.
+Tried on a PC, `uploads-4.sh` as it is, with 3,000 papers, 6 processors, 2 GB and 8 seconds a run: ends with `RIGHT`. For each paper sic needed 0.7 to 2.3 million instructions, Elasticsearch 10 to 20, Meilisearch 9 to 15. Written: 100 at a time sic 49 to 53 KB, Elasticsearch 15, Meilisearch 171 to 210; 1,000 at a time sic 8 to 11, Elasticsearch 12, Meilisearch 25 to 29. So the full jobs should show sic ahead in instructions everywhere, and behind Elasticsearch in bytes with small uploads. Two rounds were up to 39% apart with so few papers (Elasticsearch's bytes); instructions up to 18%. With 100,000 papers, `default,10,8` alone: sic 1.2 million instructions and 31 KB, Elasticsearch 3.9 and 23, Meilisearch 11.6 and 109, all done within 103 s. `NOT FINISHED IN THE TIME` for Meilisearch is likely with one paper at a time.
 
-The capacity try on a PC is still to come; `capacity-*` and `seekstorm.sh` are not to be sent before it stands here.
+`capacity-1.sh` as it is, with 100,000 papers, one turn, 3 processors for the servers, 2 GB and nightly.30: ends with `RIGHT`, all nine rows there. Million instructions for an answer at the highest rate held (typos, exact, usual): sic 6, 1, 7; Elasticsearch 37, 17, 42; Meilisearch 31, 5, 33. sic and Meilisearch counted the same for all 100 questions in each kind, sic and Elasticsearch for 65 (typos) and 89 (exact), since they split words and forgive mistakes differently. The rates of that PC say nothing about the cluster.
+
+`capacity-*` waits for one more check on the PC, and `seekstorm.sh` for its first try as it is.
 
 ## What would make us stop early
 - **`NOT FINISHED IN THE TIME` and `NOT MEASURED` are results,** not faults: an engine was too slow for the case.
-- **Any `WRONG`, `FAILED` or "the programs aren't there":** nothing more of that kind is sent before somebody has read why.
+- **Any `WRONG`, `FAILED` or `NOT STARTED`:** nothing more of that kind is sent before somebody has read why.
 - **uploads:** a second round (in the full uploads-4, not in the small try) that's over 10% away from the first. Then the counts don't say enough, and the other three aren't repeated.
 - **capacity-2 isn't sent** if in capacity-1 the people were the limit ("THE CLIENTS WERE THE LIMIT") for more than one engine.
 - **capacity-3 isn't sent** if at 10.3M sic or Elasticsearch holds fewer than 10 searches a second in `typos` or `exact`: then one such machine serves 10 million papers and not 50.
@@ -49,4 +51,4 @@ The capacity try on a PC is still to come; `capacity-*` and `seekstorm.sh` are n
 - **Not comparable with the PC's numbers:** other processors, and up to 20% between two starts.
 
 ## What comes back
-`$SHARE/batch-2/results/JOB.txt`, at most 80 lines, and `JOB.json` beside it, under 400 KB each. They're copied every two minutes, so a job that's stopped leaves what it had.
+`$SHARE/batch-2/results/JOB-NUMBER.txt`, at most 80 lines, and the `.json` beside it, under 400 KB each. NUMBER is Slurm's, so no run overwrites another. They're copied every two minutes and at the end, also when a job is ended from outside: then its servers and its folder on the node are gone within 20 seconds. A job ends with 0 if it's `RIGHT`, with 1 if it's `WRONG`, and with 2 and `NOT STARTED` if a file or room on the disk is missing.

@@ -1,10 +1,13 @@
 #!/bin/bash
-#SBATCH --job-name=sic-capacity-1 --ntasks=1 --cpus-per-task=16 --mem=32G --time=01:45:00 --no-requeue
+#SBATCH --job-name=sic-capacity-1 --ntasks=1 --cpus-per-task=16 --mem=32G --time=01:45:00 --no-requeue --signal=B:TERM@120
 # capacity-1: 1 million papers, all three engines.
 # Decides: what the README may say about how much one machine serves. It also shows whether the next step has room and time for Meilisearch.
 # 16 cores (12 for the server, 4 for those who ask), 32 GB, 1.75 hours at most, 21 SU at most. The node's disk: 60 GB.
 # Needs `fetch.sh 31`, and PAPERS: the folder with Semantic Scholar's papers-000.jsonl.gz to papers-127.jsonl.gz, only read. No internet, no special rights.
-# Comes back: $SHARE/batch-2/results/capacity-1.txt and .json, together under 200 KB. The text ends with RIGHT or WRONG.
-JOB=capacity-1 NIGHTLY=${NIGHTLY:-31}; . "${BATCH:-${SLURM_SUBMIT_DIR:-.}}/lib/begin.sh"; export MEMORY_GB=${MEMORY_GB:-32}
-{ python3 "$BATCH/lib/capacity.py" run $JOB.json work "$PAPERS" sic,elasticsearch,meilisearch --papers ${COUNT:-1000000} --turns ${TURNS:-3} --minutes ${MINUTES:-98} --load-minutes 20
-  python3 "$BATCH/lib/capacity.py" show $JOB.json; } 2>&1 | tee $JOB.txt
+# Comes back: $SHARE/batch-2/results/capacity-1-NUMBER.txt and .json, together under 200 KB. The text ends with RIGHT or WRONG, and the job with 0 or 1.
+JOB=capacity-1 ROOM=${ROOM:-60} NIGHTLY=${NIGHTLY:-31}; . "${BATCH:-${SLURM_SUBMIT_DIR:-.}}/lib/begin.sh"; export MEMORY_GB=${MEMORY_GB:-32}
+work() {
+  python3 "$BATCH/lib/capacity.py" run $JOB.json work "$PAPERS" sic,elasticsearch,meilisearch --papers ${COUNT:-1000000} --turns ${TURNS:-3} --minutes ${MINUTES:-98} --load-minutes 20
+  python3 "$BATCH/lib/capacity.py" show $JOB.json
+}
+go

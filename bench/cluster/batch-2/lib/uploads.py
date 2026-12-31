@@ -181,6 +181,7 @@ def show(files):
     if late:
         print("NOT FINISHED IN THE TIME: " + "; ".join(late))
     print("RIGHT: every engine that finished found all papers it was sent" if not wrong else "WRONG: " + "; ".join(wrong))
+    sys.exit(bool(wrong))
 
 
 def papers(out, count, files):
