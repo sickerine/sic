@@ -22,6 +22,6 @@ Elasticsearch has one shard without replicas, merged into one segment, 2 GiB of 
 
 sic and Meilisearch use `GET /indexes/docs/documents/{id}`, `POST /indexes/docs/documents/fetch` with `ids`, `fields` and the full list length, and `POST /indexes/docs/search` with `semanticRatio` set to 1.
 
-For the rows with at least 95% found we tried settings on 400 other papers and kept the fastest that got there. Elasticsearch looked at 50 to 10,000 candidates in two indexes. In its default one it also compared 3 to 50 times as many papers as asked for by their whole vectors. The other keeps only whole vectors, with 32 links, 200 candidates at construction and no early termination. Meilisearch has no such setting, so it returns a longer list. An engine that gets there by default has the same numbers in both rows.
+For the rows tuned to 95% found we tried settings on 400 other papers and kept the fastest that got there. On the papers of the race it can come out a little above or below, so the share stands in every row. Elasticsearch looked at 50 to 10,000 candidates in two indexes. In its default one it also compared 3 to 50 times as many papers as asked for by their whole vectors. The other keeps only whole vectors, with 32 links, 200 candidates at construction and no early termination. Meilisearch has no such setting, so it returns a longer list. sic has no setting to look at less and find less, so it has the same numbers in both rows and finds more than 95%.
 
 [Script](pages.py) · [Results](pages.json) · [Vector comparison](vectors.md)

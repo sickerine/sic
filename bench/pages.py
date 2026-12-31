@@ -463,7 +463,7 @@ def measure(a, side, papers, kind, clients, queries):
         return [stats["refresh"]["total"], stats["request_cache"]["hit_count"], stats["query_cache"]["hit_count"]]
 
     before = cache() if a.es else None
-    left = []
+    left, began = [], datetime.datetime.now(datetime.timezone.utc).isoformat()
     with Crawl(a, side, papers, kind, clients, queries) as crawl:
         if a.cold:
             stretches = []
@@ -483,7 +483,7 @@ def measure(a, side, papers, kind, clients, queries):
     seconds = total("seconds")
     row = dict(engine=a.engine + ("-compressed" if a.compressed else ""), version=side.version, clients=clients, kind=kind, cold=a.cold, round=a.round,
                tuned=a.tuned, more=a.more, limit=a.limit, hnsw=a.hnsw, count=len(papers.keys), completed=n, distinct=len(checked), requests=asked,
-               draw=draw(queries), utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+               draw=draw(queries), began=began, utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                seconds=seconds, rate=n / seconds, median_ms=float(np.median(times)), p95_ms=float(times[math.ceil(n * .95) - 1]),
                cpu_ms=1000 * total("cpu") / n, memory=max(s["memory"] for s in stretches), bytes=size, faults=total("faults"),
                busiest=max(s["busy"] for s in stretches), left=max(left) if a.cold else None, cached=None if a.cold else cached(side),
@@ -607,8 +607,9 @@ def settings(a):
             sys.exit(print(a.engine, "gets there with its defaults"))
 
 
-def report(folders):
-    """Only combine measurements of the same draws, versions and resource limits."""
+def report(folders, held=None):
+    """Only combine measurements of the same draws, versions and resource limits, and none from when memory was held back."""
+    periods = [tuple(map(float, line.split())) for line in open(held)] if held else []
     collections, versions, dates = [], {}, []
     for folder in folders:
         plan = orjson.loads((folder / "plan.json").read_bytes())
@@ -617,6 +618,9 @@ def report(folders):
         limits, draws, groups = set(), {}, {}
         for row in rows:
             engine = row["engine"]
+            first, last = (datetime.datetime.fromisoformat(row[k]).timestamp() for k in ("began", "utc"))
+            if any(start < last and end > first - 60 for start, end in periods):  # with the minute that warms up
+                raise ValueError(f"{folder.name}, {engine} {row['kind']} {row['clients']}, round {row['round']}: memory was held back")
             if versions.setdefault(engine.split("-")[0], row["version"]) != row["version"] or plan["count"] != row["count"]:
                 raise ValueError("different builds or collections")
             limits.add((row["budget"], row["server_threads"], row["client_threads"]))
@@ -652,7 +656,9 @@ def report(folders):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = p.add_subparsers(dest="action", required=True)
-    commands.add_parser("report").add_argument("folders", type=Path, nargs="+")
+    cmd = commands.add_parser("report")
+    cmd.add_argument("folders", type=Path, nargs="+")
+    cmd.add_argument("--held", help="a file with the start and the end, in seconds since 1970, of each time that something held memory back")
     prep = commands.add_parser("prepare")
     prep.add_argument("work", type=Path)
     prep.add_argument("count", type=int)
@@ -681,7 +687,7 @@ def main():
     cmd.add_argument("--profile", action="store_true")
     a = p.parse_args()
     if a.action == "report":
-        return report(a.folders)
+        return report(a.folders, a.held)
     a.work = a.work.resolve()
     if a.action == "prepare":
         return prepare(a)
@@ -713,6 +719,7 @@ def main():
             (run if a.action == "run" else tune)(a, side, Papers(a.work))
     finally:
         side.stop()
+        machine.evict(side.data)  # or its files stay in memory beside the next engine's
 
 
 if __name__ == "__main__":
