@@ -307,6 +307,15 @@ occurrence is stored as a position and the others are gaps. Then come a mask of
 possible field numbers and one of field lengths in words, with bit zero
 for lengths above seven. A zero field mask means the range is unknown.
 
+A group of 128 position steps can reserve its highest codes for large
+steps. Widths 0 through 32 are plain. For a header of 64 or more, the width
+is 3 plus the high three bits. The low four bits give the number of reserved
+codes less one. The four lanes are followed by the excess over the lowest
+reserved code for each large step in order, one byte each or two little-endian
+bytes if bit 4 is set. A reserved code minus the lowest one is the index
+of that excess. Prefix gaps and short groups always have a plain width.
+The writer reserves codes only if the group gets smaller.
+
 On uploads and joins the writer collects the bounds while checking fields
 or packing the steps and marking repeated occurrences. Joins take ranges
 directly from lists that keep all rows. A block across two input lists
