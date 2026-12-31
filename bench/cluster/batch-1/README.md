@@ -73,6 +73,7 @@ If a try says anything else, please send its output and start nothing more of th
          next 1b-count.sh $Y $A sic-9 searches/typos3.json           # whether a typo costs nothing extra
          QUIET=yes next 1b-count.sh $O $B sic-9                      # whether format 10 stores the classes of common words
          QUIET=yes next 1b-count.sh $O $B sic-9 searches/common-words.json
+   - **Half-typed searches,** 1,648 texts as somebody types them: `./fetch.sh d4991125bf2747f96f28e4d239e44569d994d573 5555cc9c076d5dd453663533183100434eff481b`, then `sbatch 1b-count.sh d4991125bf2747f96f28e4d239e44569d994d573 5555cc9c076d5dd453663533183100434eff481b sic-9 searches/half-typed.json`: whether filling the page from titles first goes into nightly.32. At most 3.1 SU. If time runs out, the same command goes on where it stopped.
    - `QUIET=yes` is for a build that prepares something when it opens the store: counting starts once each server has nothing left to do, and the result says how long that took.
    - What a build refuses over HTTP stands in a line of its own, apart from replies that differ, and isn't counted.
 6. **3** once the lead names the commit, then **4**. **2** again for each nightly: `… HASH SEED large` and `… random` are the older kinds.
