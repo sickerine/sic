@@ -60,16 +60,16 @@ priv fn parts(e: Engine, uid: str) -> u64 needs { std.sys.Fs } fails { Error } {
 }
 
 /// All that somebody can find out about an index.
-priv fn all_told(e: Engine, uid: str) -> str needs { std.sys.Fs } fails { Error } {
+priv fn all_told(e: Engine, uid: str, settings: bool = true) -> str needs { std.sys.Fs } fails { Error } {
     if e.entry(uid) is .None { return "no index" }
     let words: Vec<str> = []
     {
-        let r = e.read(uid)?
+        let r = e.read(uid, .None, settings)?
         defer Reader.close(move r)
         for w in ["fox", "hen", "3", "7"] { words.push("${r.snapshot.df(w)}") }
         assert sic.index.alive_once(r.snapshot)
     }
-    "$words ${contents(e, uid)?} ${Shared.with_mutex(e.ledger.catalog) { mut c => c.settings_of(uid) }.encode()}"
+    "$words ${contents(e, uid, settings)?} ${Shared.with_mutex(e.ledger.catalog) { mut c => c.settings_of(uid) }.encode()}"
 }
 
 /// How each task ended.
@@ -1372,5 +1372,92 @@ test "a snapshot has all documents though a join before it wasn't safe yet, and 
         let new = Engine.open(Options { dir: "/new", snapshot: .Some("/second/kept/db.snapshot") })?
         defer Engine.close(move new)
         assert all_told(new, "a")? == now
+    }
+}
+
+/// The change of this number to one of two indexes, the same in each engine that has the same seed: documents that come, change in part or
+/// go, new settings, a swap, or an index that's emptied or goes.
+priv fn mixed(e: Engine, seed: u64, i: u64) -> Work needs { std.sys.Fs } fails { Error } {
+    let r = std.rand.seeded(seed * 1000 + i)
+    if i < 2 { return change(e, ["a", "b"][i], seed, 0, false)? }
+    let uid = if r.below(6) == 0 { "b" } else { "a" }
+    let some = ["price", "price more", "more"][r.below(3)].split(" ")
+    match r.below(48) {
+        0 | 1 => return .Configure { index: uid, settings: object_of([("filterableAttributes", texts(some))]), reset: false, new_index: true },
+        2 => return .Configure { index: uid, settings: object_of([("sortableAttributes", texts(some))]), reset: false, new_index: true },
+        3 => return .Configure { index: uid, settings: object_of([("searchableAttributes", texts([["name", "*", "more"][r.below(3)].clone()]))]), reset: false, new_index: true },
+        4 | 5 => return .Configure { index: uid, settings: object_of([("stopWords", texts([["fox", "3", "7"][r.below(3)].clone()]))]), reset: false, new_index: true },
+        6 | 7 => return .Swap { swaps: [Exchange { a: "a", b: "b" }] },
+        8 => if r.below(4) == 0 { return .Clear { index: uid } },
+        9 => if r.below(4) == 0 { return .DropIndex { index: uid } },
+        10 | 11 | 12 | 13 => return .Delete { index: uid, keys: ["${r.below(LOADED)}" for _ in 0..1 + r.below(30)] },
+        _ => {},
+    }
+    change(e, uid, seed, 100 + i, false)?
+}
+
+/// The keys of the documents that filters find, as far as the index can be filtered by these fields.
+priv fn filtered(e: Engine, uid: str, settings: bool = true) -> str needs { std.sys.Fs } fails { Error, sic.index.Error, std.json.Bad } {
+    if e.entry(uid) is .None { return "no index" }
+    let r = e.read(uid, .None, settings)?
+    defer Reader.close(move r)
+    let rules = (Shared.with_mutex(e.ledger.catalog) { mut c => c.settings_of(uid) }.get("filterableAttributes") ?? .Null).encode()
+    let out = ""
+    for (field, asked) in [("price", "\"price < 50000\""), ("price", "\"price < 50\""), ("more", "\"more = 'hen 3'\""), ("more", "\"more EXISTS\"")] {
+        if !rules.contains("\"$field\"") { continue }
+        let .Some(f) = sic.filter.Filter.read(asked, sic.filter.Features {})? else { continue }
+        let found = f.prepare(r.snapshot, sic.filter.Rules.read(rules)?)?
+        let (keys, room, bits) = (Vec.new<str>(), sic.filter.Room.new(), Vec.new<u64>())
+        for n in 0..r.snapshot.windows() {
+            let w = sic.index.Window.new(n)
+            let ids: Vec<u32> = []
+            if found.find(r.snapshot, w, mut room, mut bits) { sic.filter.push_documents(bits, w, mut ids) }
+            for d in ids { keys.push(r.snapshot.key(d) ?? "none") }
+        }
+        keys.sort()
+        out.push("$asked $keys ")
+    }
+    out
+}
+
+test "whatever is joined beside two indexes that change, swap and get new settings, a thread that keeps one open finds what's there without joins" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let r = std.rand.seeded(seed)
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        let reader = e.share()
+        defer Engine.close(move reader)
+        let plain = Engine.open(Options { dir: "/plain" })?
+        defer Engine.close(move plain)
+        e.give_hands()
+        let taken = 0u64
+        for i in 0..100u64 {
+            let _ = e.enqueue(mixed(e, seed, i)?, .None)?
+            let _ = plain.enqueue(mixed(plain, seed, i)?, .None)?
+            if r.below(3) == 0 { e.join_next() }
+            let out = e.is_joining()
+            e.end_join()
+            if out && !e.is_joining() { taken += 1 }
+            assert e.step()? && plain.step()?
+            if r.below(4) == 0 { e.join_next() }
+            // Between a batch and what's joined after it, and then again.
+            for again in [false, true] {
+                if again { e.thin_out() { _ => true }? }
+                if r.below(3) != 0 { continue }
+                // The one that was read last is still open the next time.
+                for uid in if r.below(2) == 0 { ["a", "b"] } else { ["b", "a"] } {
+                    assert all_told(reader, uid, false)? == all_told(plain, uid)?
+                    assert filtered(reader, uid, false)? == filtered(plain, uid)?
+                }
+            }
+        }
+        assert taken > 0
+        calm(e)
+        e.join_next()
+        calm(e)
+        for uid in ["a", "b"] {
+            assert all_told(reader, uid, false)? == all_told(plain, uid)?
+            assert filtered(reader, uid, false)? == filtered(plain, uid)?
+        }
     }
 }
