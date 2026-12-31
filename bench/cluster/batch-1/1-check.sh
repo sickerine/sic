@@ -11,7 +11,7 @@
 #   Before      ./fetch.sh NEW BASE. OPENALEX is the folder with 0000.ndjson.gz to 0102.ndjson.gz, only read
 #               SEARCHES, a file here or a whole path, needs --load: both builds are then also asked these, in the store that NEW loaded, for a change that only a new load shows.
 #               That's a second result below the first, some 10 minutes and 1 SU more
-#   Comes back  result.txt, at most 50 lines, printed too. result.json stays in $SHARE/sic-batch/results/check-NEW-BASE, with …-alike, …-download or …-both behind it, as BUILT says.
+#   Comes back  result.txt, at most 50 lines, printed too, with the papers that each segment of both stores holds at its end. result.json stays in $SHARE/sic-batch/results/check-NEW-BASE, with …-alike, …-download or …-both behind it, as BUILT says.
 #               Each store stays in $SHARE/sic-batch/stores under its format and the commit that wrote it, the five that were used last
 #   Ends with   0 GOOD, 1 NOT GOOD, 2 no answer
 new=${1:?NEW} base=${2:?BASE}; shift 2; batch=${BATCH:-${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")" && pwd)}}; . "$batch/node.sh" "check-${new:0:8}-${base:0:8}"
@@ -26,7 +26,8 @@ builds "$base" "$new"
 # What building took is gone, and what comes after needs its part.
 minutes=$((80 - SECONDS / 60)); [ -z "$own" ] || minutes=$((minutes - 15)); [ $minutes -le 70 ] || minutes=70
 run $((minutes + 7)) python3 "$tools/bench/candidate.py" "$here/work" "${programs[@]}" "$papers" --also "$batch/$also" "${stores[@]}" ${RECORDS:+--records "$RECORDS"} --cores "$cores" --minutes $minutes "$@" 2> "$here/log.txt" > "$here/out.txt"
-s=$?; [ -s "$here/work/result.txt" ] && cat "$here/work/result.txt" || { echo "NO ANSWER, ended with $s"; tail -20 "$here/log.txt" | cut -c1-200; s=2; }
+s=$?; [ ! -s "$here/work/result.txt" ] || for x in base new; do [ ! -d "$here/work/$x/store" ] || python3 "$batch/rows.py" "$here/work/$x/store" >> "$here/work/result.txt" 2>> "$here/log.txt"; done
+[ -s "$here/work/result.txt" ] && cat "$here/work/result.txt" || { echo "NO ANSWER, ended with $s"; tail -20 "$here/log.txt" | cut -c1-200; s=2; }
 if [ -n "$own" ] && [ $s != 2 ]; then
   echo; echo "$(basename "$own") in the store that ${new:0:8} loaded:"
   run 14 python3 "$tools/bench/survey.py" "$here/own" "${programs[@]}" "$here/work/new/store" "$own" --rounds 4 --cores "$cores" --minutes 10 >> "$here/log.txt" 2>&1; o=$?
