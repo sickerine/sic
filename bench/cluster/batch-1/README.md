@@ -5,6 +5,7 @@ Eight jobs for sic (https://github.com/sickerine/sic), each a file with its core
 | | job | decides | cores, GB | hours | SU at most, each | likely | when |
 |---|---|---|---:|---:|---:|---:|---|
 | 1 | `1-check.sh NEW BASE` | may this commit go into the next nightly | 8, 20 | 1.5 | 9.8 | 3, with two loads 6 | for each candidate |
+| | `PROFILE=both … NEW NEW --load` | how much of a nightly's gain comes from its profile alone | 8, 20 | 1.5 | 9.8 | 7 | once, for nightly.32 |
 | 1b | `1b-count.sh NEW BASE 10 [SEARCHES]` | does a change make these searches cheaper or dearer, with the same replies. Loads nothing | 4, 16 | 0.75 | 3.1 | 1 | for each count that waits |
 | | `… NEW BASE 93 [SEARCHES]` | the same among 93 million papers | 4, 32 | 1.25 | 8 | 4 | |
 | 2 | `2-random.sh HASH SEED` | does it answer anything differently from Meilisearch 1.60.2 | 8, 20 | 1.25 | 8.2 | 7 | once a nightly, a new SEED each time |
@@ -21,7 +22,12 @@ Eight jobs for sic (https://github.com/sickerine/sic), each a file with its core
 
     ./fetch.sh NEW BASE && sbatch 1-check.sh NEW BASE
 
-`fetch.sh` only downloads. The first job that needs a commit builds it, with Clang 16, `lld` and `perl`, and keeps the program in `$SHARE/sic-batch/nightly`. **It's built like the ones people download,** with `version.sh` and `--lto thin`, some 5 minutes each. The programs in `$SHARE/sic-batch/programs` were built more plainly and aren't used any more, and results from now on end with `-lto`, so nothing is mixed. NOT BUILT: please send what it says. A program that GitHub built can be put there as `nightly/HASH`, but then for both sides. Without Slurm the same files run with `bash`.
+`fetch.sh` only downloads. The first job that needs a commit builds it, with Clang 16, `lld` and `perl`, and keeps the program. **It's built like the ones people download,** with `version.sh` and `--lto thin`, some 5 minutes each, in `$SHARE/sic-batch/nightly`. The programs in `$SHARE/sic-batch/programs` were built more plainly and aren't used any more, and results from now on end with `-lto`, so nothing is mixed. NOT BUILT: please send what it says. A program that GitHub built can be put there as `nightly/HASH`, or as `profiled/HASH` if it says so itself with `--version`, but then for both sides. Without Slurm the same files run with `bash`.
+
+**From nightly.32 on, what people download is also built with a profile:** a program with counters loads and searches made-up documents first, and what it did often is then built to be fast. So the jobs do that too, for each commit whose `version.sh` can. Such a program is in `$SHARE/sic-batch/profiled`, and results end with `-profile` instead of `-lto`.
+- **It adds some 7 minutes to a commit, once: 0.7 SU** with 8 cores and 20 GB, 0.5 with 4 cores and 16 GB. That's reckoned from GitHub's builds, not measured here. It also needs `python3`, `pgrep`, `shasum`, and of Clang `llvm-profdata` and the runtime for counters. The job looks for them first, and says NOT STARTED if one is missing.
+- **Both sides of a comparison are made alike.** If only one commit can make a profile, as with nightly.32 against nightly.31, both are built without, and the first line says ALL BUILT WITHOUT A PROFILE. Such a result says what the changes do, not what people get.
+- **What the profile alone does:** `PROFILE=both sbatch 1-check.sh NEW NEW --load` compares one commit with itself, as the base without its profile and as the new one with it. Its first line says ONE COMMIT TWICE, its results end with `-both`. NOT GOOD isn't a failure there: it names the searches that the profile makes dearer.
 
 **Meilisearch's program needs glibc 2.39,** as in Ubuntu 24.04. Only `2-random.sh` uses it, and says NOT STARTED at once if it can't start. On an older system: put Ubuntu 24.04's libraries in a folder, name the program `meilisearch-1.60.2.program`, and put this in its place, executable. `fetch.sh` leaves it alone.
 
@@ -56,7 +62,7 @@ If a try says anything else, please send its output and start nothing more of th
 ## Can many machines load one index: `6-slices.sh`
 Loads papers in slices, one server each, and once more in one go, puts the slices together and compares the whole replies. Three steps, one after the other, each at most 9.5 SU. `OPENALEX` as above.
 
-    H=4bab3db5b25f99fe7791c8ff8a31b6334e25bbd0; ./fetch.sh $H && TRY=yes sbatch 6-slices.sh $H    # 200,000 papers in 2 slices, likely 2 SU with building
+    H=4bab3db5b25f99fe7791c8ff8a31b6334e25bbd0; ./fetch.sh $H && TRY=yes sbatch 6-slices.sh $H    # 200,000 papers in 2 slices, likely 3 SU with building
     sbatch 6-slices.sh $H            # 10.3 million in 6 slices, likely 5
     sbatch 6-slices.sh $H --all      # a million, every field searchable, vectors, places and shapes, likely 2
 

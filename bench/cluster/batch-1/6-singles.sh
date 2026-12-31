@@ -6,11 +6,11 @@
 #               Each program searches the kept store of its own format, as in the check. It loads nothing
 #   Needs       8 cores, 20 GB, 1 hour, 30 GB on the node's own disk. At most 6.6 SU, likely 2, and 1 more for each COMMIT that isn't built yet, of which 3 fit
 #   Before      ./fetch.sh NEW BASE COMMIT... The check has left its result, and the stores of both formats in $SHARE/sic-batch/stores
-#   Comes back  result.txt, at most 50 lines, printed too. singles.json stays in $SHARE/sic-batch/results/singles-NEW-BASE-lto
+#   Comes back  result.txt, at most 50 lines, printed too. singles.json stays in $SHARE/sic-batch/results/singles-NEW-BASE-lto, with profiles in …-profile
 #   Ends with   0 LEVEL: none is over 5% with NEW any more, 1 some are or a reply differs, 2 no answer
 new=${1:?NEW} base=${2:?BASE}; shift 2; batch=${BATCH:-${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")" && pwd)}}; . "$batch/node.sh" "singles-${new:0:8}-${base:0:8}"
-found=${RESULT:-$sic/results/check-${new:0:8}-${base:0:8}/result.json}; [ -s "$found" ] || { echo "NOT STARTED: no result of the check in $found. RESULT=PATH says where else it is"; exit 2; }
+check=$sic/results/check-${new:0:8}-${base:0:8}; found=${RESULT:-$(ls -t "$check"{,-lto,-profile}/result.json 2>/dev/null | head -1)}; [ -s "$found" ] || { echo "NOT STARTED: no result of the check in $check. RESULT=PATH says where else it is"; exit 2; }
 room "${ROOM:-30}"; links; results() { cp "$here"/work/{result.txt,singles.json} "$here/log.txt" "$to/" 2>/dev/null; }
-programs=(); for h in "$base" "$new" "$@"; do program "$h"; programs+=("$built/$h"); done
+builds "$base" "$new" "$@"
 run $((57 - SECONDS / 60)) python3 "$batch/singles.py" "$tools/bench" "$here/work" "$sic/stores" "$found" "${programs[@]}" > "$here/log.txt" 2>&1
 s=$?; [ -s "$here/work/result.txt" ] && cat "$here/work/result.txt" || { echo "NO ANSWER, ended with $s"; tail -20 "$here/log.txt" | cut -c1-200; s=2; }; exit $s

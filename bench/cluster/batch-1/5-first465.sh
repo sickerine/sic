@@ -15,23 +15,23 @@ new=${1:?NEW} base=${2:?BASE} store=${3:?STORE}; batch=${BATCH:-${SLURM_SUBMIT_D
 segments=$(ls "$store"/data/indexes/*/*.seg 2>/dev/null | wc -l); [ "$segments" -gt 0 ] || { echo "NOT STARTED: no store in $store"; exit 2; }
 . "$batch/node.sh" "first465-${new:0:8}-$segments"; asked=$batch/searches/first-200.json b=$tools/bench began=$SECONDS
 left() { local n=$((${MINUTES:-140} - (SECONDS - began) / 60)); echo $((n > $1 ? $1 : n > 1 ? n : 1)); }
-program "$base"; program "$new"; work=$here/work; mkdir -p "$work" "$here/small" "$here/cold-base" "$here/cold-new"; cp "$to"/{counts,time-4,time-all}.json "$work/" 2>/dev/null
+builds "$base" "$new"; work=$here/work; mkdir -p "$work" "$here/small" "$here/cold-base" "$here/cold-new"; cp "$to"/{counts,time-4,time-all}.json "$work/" 2>/dev/null
 result() { python3 "$batch/first465_result.py" "$work" "$batch/searches/first-200.tsv" > "$here/result.txt" 2>> "$here/log.txt"; }
 results() { result; cp "$here/result.txt" "$here/log.txt" "$work"/*.json "$work/replies.ndjson" "$work/dearer.tsv" "$to/" 2>/dev/null; }
 links; run 65 python3 "$b/bring.py" "$store" "$here/store" --minutes 55 --servers $((cores * 2 + 1)) > "$here/log.txt" 2>&1 || { tail -3 "$here/log.txt"; echo "NO ANSWER: not copied"; exit 2; }
 cp "$here/store/at-rest.json" "$work/store.json"
 # With so little memory sic can't join what still waits, so the segments stay as they are. The result says so if they don't.
 export MEILI_MAX_INDEXING_MEMORY=16MiB
-survey() { run "$(left "$1")" python3 "$b/survey.py" "$work" "$built/$base" "$built/$new" "$here/store" "$asked" --cores "$cores" --minutes "$(left $(($1 - 5)))" "${@:2}" >> "$here/log.txt" 2>&1; }
+survey() { run "$(left "$1")" python3 "$b/survey.py" "$work" "${programs[@]}" "$here/store" "$asked" --cores "$cores" --minutes "$(left $(($1 - 5)))" "${@:2}" >> "$here/log.txt" 2>&1; }
 survey 50 --first 40; s=$?
 python3 -c 'import json, sys; json.dump([body for _, body in json.load(open(sys.argv[1]))["searches"] if _ == "segments and cold"], open(sys.argv[2], "w"))' "$asked" "$here/ten.json"
 wide=$(python3 -c 'import json, sys; n = [i for i, (kind, _) in enumerate(json.load(open(sys.argv[1]))["searches"], 1) if kind == "cores"]; print(f"{n[0]}-{n[-1]}")' "$asked")
 for one in base new; do
-  h=$base; [ $one = base ] || h=$new; ln -sfn "$here/store" "$here/cold-$one/store"
-  run "$(left 25)" python3 "$b/few_searches.py" "$here/cold-$one" "$built/$h" "$here" "$here/ten.json" --rounds 3 --apart >> "$here/log.txt" 2>&1; cp "$here/cold-$one"/few-*.json "$work/cold-$one.json" 2>/dev/null
+  h=${programs[0]}; [ $one = base ] || h=${programs[1]}; ln -sfn "$here/store" "$here/cold-$one/store"
+  run "$(left 25)" python3 "$b/few_searches.py" "$here/cold-$one" "$h" "$here" "$here/ten.json" --rounds 3 --apart >> "$here/log.txt" 2>&1; cp "$here/cold-$one"/few-*.json "$work/cold-$one.json" 2>/dev/null
 done
-run "$(left 45)" python3 "$b/timed.py" "$work/time-4.json" "$built/$new" "$here/store" "$here/small" "$asked" --cores 4 --minutes "$(left 35)" >> "$here/log.txt" 2>&1
-run "$(left 10)" python3 "$b/timed.py" "$work/time-all.json" "$built/$new" "$here/store" "$here/small" "$asked" --cores "$cores" --only "$wide" >> "$here/log.txt" 2>&1
-run "$(left 15)" python3 "$batch/first465_replies.py" "$b" "$built/$new" "$here/store" "$here/small" "$asked" "$work/replies.ndjson" >> "$here/log.txt" 2>&1
+run "$(left 45)" python3 "$b/timed.py" "$work/time-4.json" "${programs[1]}" "$here/store" "$here/small" "$asked" --cores 4 --minutes "$(left 35)" >> "$here/log.txt" 2>&1
+run "$(left 10)" python3 "$b/timed.py" "$work/time-all.json" "${programs[1]}" "$here/store" "$here/small" "$asked" --cores "$cores" --only "$wide" >> "$here/log.txt" 2>&1
+run "$(left 15)" python3 "$batch/first465_replies.py" "$b" "${programs[1]}" "$here/store" "$here/small" "$asked" "$work/replies.ndjson" >> "$here/log.txt" 2>&1
 survey 50; s=$?
 result; cat "$here/result.txt"; [ $s = 1 ] && exit 1; grep -q '^MISSING\|^NO ANSWER' "$here/result.txt" && exit 2; exit $s
