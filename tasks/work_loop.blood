@@ -549,8 +549,7 @@ priv fn Engine.asks_for(e: Engine, bytes: u64, room: (u64) -> bool) -> bool need
 /// Notes that there's no room to merge any segments of an index, of which the next need so many bytes. That's tried again after `until`,
 /// but only told again once more or less is needed, or after there was room.
 priv fn Engine.put_off(e: Engine, dir: u32, bytes: u64, until: u64) needs { std.Log } {
-    let uid = ""
-    Shared.with_mutex(e.ledger.catalog) { mut c => for x in c.indexes.values() { if x.dir == dir { uid = x.uid.clone() } } }
+    let uid: str = Shared.with_mutex(e.ledger.catalog) { mut c => c.uid_of(dir) }
     let line = "Merging index \"$uid\" needs ${size_in_words(bytes + LEFT)} free on the disk that holds ${sic.text.quoted(e.options.dir)}.\nYou can still search this index. sic will try again within ${AGAIN / 1_000_000_000} seconds."
     let new: bool = Shared.with_mutex(e.busy) { mut b =>
         b.no_room.put(dir, until)
@@ -578,13 +577,9 @@ fn Engine.note_merge(e: Engine, store: sic.index.Store, dir: u32) needs { std.sy
     e.keep_commits(dir, store)
     e.ledger.note { c =>
         let changes: Vec<Change> = []
-        for item in c.indexes.values() {
-            if item.dir == dir {
-                let entry = item.clone()
-                entry.bytes = bytes
-                changes.push(.Index { entry })
-                break
-            }
+        if c.at(dir) is .Some(entry) {
+            entry.bytes = bytes
+            changes.push(.Index { entry })
         }
         changes
     }?
@@ -848,23 +843,49 @@ priv fn Engine.free_columns(e: Engine, bell: std.sync.WaitFlag) needs { std.sys.
 /// Stands for the log among the indexes that there was no room for.
 priv const THE_LOG: u32 = 0xffff_ffff
 
-/// Whether it's worth to write the log anew in a pause. The open indexes can do without what it has of them.
+/// Whether it's worth to write the log anew in a pause. The open indexes can do without what it has of them, and so can the
+/// others once they have many commits there.
 fn Engine.has_spare_log(e: Engine) -> bool needs { std.sys.Clock } {
     // Whoever writes it anew beside the batches can't be told that a task has come.
     if e.is_rewriting() || e.crowded() || e.lacks_room(.Some(THE_LOG)) { return false }
     let open = e.worth_settling()
+    let closed: u64 = e.closed_commits()
     let others: u64 = Shared.with_mutex(e.busy) { mut b => b.others }
-    Shared.with_mutex(e.ledger.queue) { mut q => q.log.end > (q.living() - q.commits.size(.Some(open)) + others) * 2 + TRIFLE }
+    Shared.with_mutex(e.ledger.queue) { mut q => q.log.end > (q.living().saturating_sub(q.commits.size(.Some(open)) + closed) + others) * 2 + TRIFLE }
 }
 
-/// Makes the open indexes safe without the log, and writes it anew. The others would have to be opened for it, so the new
-/// one has their commits too. A task that comes doesn't wait for that: the old log is still whole.
+/// How many bytes of commits the log has of indexes that aren't open, if that's so many that a pause makes them safe.
+priv fn Engine.closed_commits(e: Engine) -> u64 {
+    let open: Vec<u32> = Shared.with_mutex(e.shelf) { mut s => s.numbers() }
+    Shared.with_mutex(e.ledger.queue) { mut q =>
+        let bytes: u64 = q.commits.size().saturating_sub(q.commits.size(.Some(open)))
+        if bytes > q.commits.closed { bytes } else { 0 }
+    }
+}
+
+/// Makes the open indexes safe without the log, and the others if they have many commits there, and writes it anew. Those are
+/// opened one at a time and closed again, so that searches keep theirs open. A task that comes doesn't wait for any of it: the
+/// old log is still whole.
 fn Engine.shorten_log(e: Engine, bell: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Clock, std.Log } {
     for dir in e.worth_settling() {
         if bell.is_set() { return }
         if (try e.settle_index(dir)) is .Err(x) {
             std.Log.error("Making an index safe: ${x.message}")
             return e.leave_the_disk()
+        }
+    }
+    if e.closed_commits() > 0 {
+        let open: Vec<u32> = Shared.with_mutex(e.shelf) { mut s => s.numbers() }
+        let logged: Vec<u32> = Shared.with_mutex(e.ledger.queue) { mut q => [n for n in q.commits.logged.keys_view() if !open.contains(n)] }
+        // A start may find commits of an index that went, which the new log leaves out.
+        let closed: Vec<u32> = Shared.with_mutex(e.ledger.catalog) { mut c => [n for n in logged if c.uids.contains(n)] }
+        for dir in closed {
+            if bell.is_set() { return }
+            if (try e.settle_index(dir)) is .Err(x) {
+                std.Log.error("Making an index safe: ${x.message}")
+                return e.leave_the_disk()
+            }
+            Shared.with_mutex(e.shelf) { mut s => s.put_away(dir) }
         }
     }
     if bell.is_set() { return }
@@ -1335,6 +1356,7 @@ priv fn Engine.do_compact(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs
 
 /// Clears an index, changes its settings, or both.
 priv fn Engine.do_configure(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
+    if g.step == .Configure && e.configure_in_catalog(g, mut r)? { return }
     let (entry, settings, store) = e.opened(g, mut r)?
     defer sic.index.Store.close(move store)
     let before = if g.step == .ClearAndConfigure { settings.clone() } else { std.json.Value.Null }
@@ -1380,6 +1402,28 @@ priv fn Engine.do_configure(e: Engine, g: Group, mut r: Result) needs { std.sys.
         let _ = e.commit(next, b, entry, settings, mut r)?
     } else { let _ = e.commit(store, b, entry, settings, mut r)? }
     if g.step != .Clear { r.effects.changes.push(.Settings { uid: g.index.clone(), settings: settings.clone() }) }
+}
+
+/// Does settings tasks that leave what the index itself keeps as it is, such as the fields that are shown, in the catalog alone:
+/// the index isn't opened. False if they change it, if there's anything else to do, or if the index isn't there yet.
+priv fn Engine.configure_in_catalog(e: Engine, g: Group, mut r: Result) -> bool needs { std.sys.Clock } fails { Error } {
+    let (found, before) = Shared.with_mutex(e.ledger.catalog) { mut c => (c.indexes.get_cloned(g.index), c.settings_of(g.index)) }
+    let .Some(entry) = found else { return false }
+    let settings: std.json.Value = before.clone()
+    for job in g.jobs {
+        let .Do { work } = job else { return false }
+        let .Configure { settings: change, .. } = work else { return false }
+        settings = changed_settings(settings, change, e.features()) catch { x => fail Error.new(x.code, "Index `${g.index}`: ${x.message}") }
+    }
+    if value_of(settings, "embedders") != value_of(before, "embedders") { return false }
+    let .Ok(old) = try index_settings(before, "") else { return false }
+    let .Ok(new) = try index_settings(settings, "") else { return false }
+    if old != new { return false }
+    for i in 0..g.jobs.len() { r.done(g.uids[i], g.jobs[i].details()) }
+    entry.updated = now()
+    r.effects.changes.push(.Index { entry })
+    r.effects.changes.push(.Settings { uid: g.index.clone(), settings })
+    true
 }
 
 /// Notes how a batch that wrote documents did. Meilisearch hands its changes from many threads to one, which may make them wait. Here nothing waits for anything.
