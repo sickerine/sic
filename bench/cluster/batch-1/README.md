@@ -4,7 +4,7 @@ Eight jobs for sic (https://github.com/sickerine/sic), each a file with its core
 
 | | job | decides | cores, GB | hours | SU at most, each | likely | when |
 |---|---|---|---:|---:|---:|---:|---|
-| 1 | `1-check.sh NEW BASE` | may this commit go into the next nightly | 8, 20 | 1.5 | 9.8 | 3, with two loads 6 | for each candidate |
+| 1 | `1-check.sh NEW BASE` | may this commit go into the next nightly: 560 searches, and with a line of their own the half-typed ones in chosen fields of `searches/half-typed-fields.json` | 8, 20 | 1.5 | 9.8 | 3, with two loads 6 | for each candidate |
 | | `BUILT=both … NEW NEW --load` | how much of a nightly's gain comes from its profile alone | 8, 20 | 1.5 | 9.8 | 7 | once, for nightly.32 |
 | 1b | `1b-count.sh NEW BASE 10 [SEARCHES]` | does a change make these searches cheaper or dearer, with the same replies. Loads nothing | 4, 16 | 0.75 | 3.1 | 1 | for each count that waits |
 | | `… NEW BASE 93 [SEARCHES]` | the same among 93 million papers | 4, 32 | 1.25 | 8 | 4 | |
@@ -98,6 +98,8 @@ The sizes and times of the first step say nothing: so few papers are packed wors
 
 ## All 464.8 million papers, right after 2: from the separate 1,000
 `5-first465.sh` asks 200 searches of a copy on the node, so it needs the store's size and 10 GB more there, some 300 GB. The copy should take some 13 minutes, reckoned from the 395 MB/s of your downloads. After one minute the job knows, and ends if it would take over 55. It never starts sic on the store itself.
+
+**The servers have sic's usual memory for indexing, and still join nothing.** A folder `data/room` in the copy stands where sic asks the disk for room before each join, so it takes the disk for full. A file `joining` keeps it from learning a model anew each minute, in vain. Until 31 December the job held joins back with 16 MiB of memory for them instead. Searches share an eighth of that, so some half-typed ones took three to four times as long as with the usual 1 GiB. Results of `5-first465.sh` from before that say too much for those.
 
     H=93407ca11f19ccf2ff94b6ec8b6c067c847f41c1 B=7163247a03c0b48276957b0289929139dfa50d16; ./fetch.sh $H $B
     W=$SHARE/sic-oa/load-…                   # the load's folder. When the load has ended and nothing runs on it:

@@ -20,8 +20,13 @@ result() { python3 "$batch/first465_result.py" "$work" "$batch/searches/first-20
 results() { result; cp "$here/result.txt" "$here/log.txt" "$work"/*.json "$work/replies.ndjson" "$work/dearer.tsv" "$to/" 2>/dev/null; }
 links; run 65 python3 "$b/bring.py" "$store" "$here/store" --minutes 55 --servers $((cores * 2 + 1)) > "$here/log.txt" 2>&1 || { tail -3 "$here/log.txt"; echo "NO ANSWER: not copied"; exit 2; }
 cp "$here/store/at-rest.json" "$work/store.json"
-# With so little memory sic can't join what still waits, so the segments stay as they are. The result says so if they don't.
-export MEILI_MAX_INDEXING_MEMORY=16MiB
+# Before a join sic takes the room for it on the disk with the file data/room. A folder there can't be that file, so sic takes it for a full disk, begins no join and
+# tries again a minute later. It may learn a new model first, each time in vain, which would be counted. The file `joining` says that this broke off three times, so it doesn't.
+# Each server gets a copy of both. Less memory for joins would do too, but searches share an eighth of that, and some half-typed ones would take three to four times
+# as long as anybody's. The result says so if segments are joined all the same.
+apart() { mkdir -p "$here/store/data/room" && touch "$here/store/data/room/none" && for i in "$here"/store/data/indexes/*/; do echo '{"now":[],"broken":[0],"tries":3}' > "$i/joining" || return; done; }
+apart || { echo "NO ANSWER: the segments can't be kept apart"; exit 2; }
+unset MEILI_MAX_INDEXING_MEMORY
 survey() { run "$(left "$1")" python3 "$b/survey.py" "$work" "${programs[@]}" "$here/store" "$asked" --cores "$cores" --minutes "$(left $(($1 - 5)))" "${@:2}" >> "$here/log.txt" 2>&1; }
 survey 50 --first 40; s=$?
 python3 -c 'import json, sys; json.dump([body for _, body in json.load(open(sys.argv[1]))["searches"] if _ == "segments and cold"], open(sys.argv[2], "w"))' "$asked" "$here/ten.json"

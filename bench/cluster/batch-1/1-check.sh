@@ -3,7 +3,8 @@
 # [SEARCHES=FILE] 1-check.sh NEW BASE [--load]
 #   Decides     may this commit go into the next nightly. GOOD: it's merged. NOT GOOD: it goes back with the searches that got dearer
 #   Does        builds both, loads 10.3 million papers with BASE, unless a store of BASE or at least of its format is kept, and with NEW too if it writes another format, can't open that one, or with --load.
-#               Then 560 searches with counts and whole replies compared, and 81 cold ones with bytes and rounds of the disk
+#               Then 560 searches with counts and whole replies compared, the half-typed ones in chosen fields of searches/half-typed-fields.json with a line of their own,
+#               and 81 cold ones with bytes and rounds of the disk
 #   Needs       8 cores, 20 GB, 1.5 hours, 60 GB on the node's own disk. At most 9.8 SU, likely 3, with two loads 6. With BUILT=download each profile that isn't made yet is 0.7 more
 #   Built       both with --lto alone, so that only the change shows. BUILT=download, the last check before a release: each as people download it, with its own profile if it can make one.
 #               BUILT=both 1-check.sh NEW NEW --load: what NEW's profile alone does. node.sh says more
@@ -20,6 +21,7 @@ RECORDS=${RECORDS-10300310} papers=${OPENALEX:?} stores=(--stores "$sic/stores")
 # TRY=yes: two files of papers, nothing kept. With the same commit twice it has to say GOOD.
 [ -z "${TRY:-}" ] || { mkdir "$here/papers"; ln -s "$OPENALEX"/000[01].ndjson.gz "$here/papers/"; papers=$here/papers stores=() FILES=2 RECORDS=; }
 files=$(ls "$papers"/*.ndjson.gz | wc -l); [ "$files" = "${FILES:-103}" ] || { echo "NOT STARTED: $files files of papers"; exit 2; }
+also=$batch/searches/half-typed-fields.json; [ ! -s "$also" ] || set -- --also "$also" "$@"
 builds "$base" "$new"
 # What building took is gone, and what comes after needs its part.
 minutes=$((80 - SECONDS / 60)); [ -z "$own" ] || minutes=$((minutes - 15)); [ $minutes -le 70 ] || minutes=70
