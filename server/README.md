@@ -171,6 +171,7 @@ messages and the exit codes. `--help` lists what each option does. These are dif
 that an index is going to have. sic learns from the first documents how to pack all, and usually again once it has many more, for which it writes
 those it has a second time. If it knows how many come, it learns once, from at most 100,000, or 200,000 if 20 million or more come, as soon as it has four times as many, or 400,000.
 That's worth it from about 400,000 documents on. A wrong number only costs time or room: with one that's far too large, up to 400,000 documents stay as the first small sample taught to pack them.
+While small uploads keep coming, or with little memory, it can only learn from fewer. Then it may learn a few times, each time from at least four times as many as before.
 
 What does nothing is named at the start if it was given, except `--no-analytics`, and so is every variable that begins with
 `MEILI_` and isn't known. [options.blood](options.blood) has them all,
