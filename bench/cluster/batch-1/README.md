@@ -1,6 +1,6 @@
 # Batch 1: is a candidate as good as its base, and what do searches cost at 93 million papers
 
-Seven jobs for sic (https://github.com/sickerine/sic), each a file with its cores, memory, hours and SU at the top. They stop themselves, leave nothing on the node, use public data only and never start another job. Commits are whole hashes that are on GitHub.
+Eight jobs for sic (https://github.com/sickerine/sic), each a file with its cores, memory, hours and SU at the top. They stop themselves, leave nothing on the node, use public data only and never start another job. Commits are whole hashes that are on GitHub.
 
 | | job | decides | cores, GB | hours | SU at most, each | likely | when |
 |---|---|---|---:|---:|---:|---:|---|
@@ -12,6 +12,7 @@ Seven jobs for sic (https://github.com/sickerine/sic), each a file with its core
 | 4 | `4-survey93.sh NEW BASE` | which search is mended next, and what got dearer only at this size | 8, 48 | 1.75 | 18.4 | 11 | when searches changed |
 | 5 | `5-first465.sh NEW BASE STORE` | which searches among all 464.8 million papers miss 50 ms, and what joining the segments changes | 8, 48 | 2.5 | 26.2 | 13 | twice: before and after the segments are joined |
 | 6 | `6-singles.sh NEW BASE [COMMIT...]` | which searches that a check found over 5% dearer still are, and since which commit | 8, 20 | 1 | 6.6 | 2 | after a check that's NOT GOOD |
+| | `6-slices.sh HASH [--all]` | whether an index put together from slices answers like one load, and with it whether many machines can load one index | 8, 24 | 1.35 | 9.5 | 1 to 5 | once, in three steps |
 
 **There's no daily number.** Whatever is worth running goes out when it's ready, at most 100 SU an hour altogether. SU are reckoned as 0.75 for a core and hour with 2 GB and 0.14 for each further GB and hour. "Likely" is reckoned from earlier loads and searches there, not measured.
 
@@ -51,6 +52,24 @@ If a try says anything else, please send its output and start nothing more of th
    - What an exact total costs, one program against itself, so `N=258ee76bff151634feb472b985f27b27178cecb1` twice. **Please send `counts.json` of each**, and stop after the first until somebody has read it: `sbatch 1b-count.sh $N $N 10 searches/total-full.json`, at most 3.1 SU, then `… 10 searches/total-capped.json`, at most 3.1, and only then `sbatch --mem=32G --time=01:15:00 1b-count.sh $N $N 93 searches/total-full.json`, at most 8. If the only store of 93 million is in format 8, the last one is for `44de44c3d7e7993a79599e8c16ba972d0262702a` twice.
 5. **1b and 1** for all else, any number side by side. If the lead says that a format changed under its old number, delete its folder in `$SHARE/sic-batch/stores` first.
 6. **3** once the lead names the commit, then **4**. **2** again for each nightly: `… HASH SEED large` and `… random` are the older kinds.
+
+## Can many machines load one index: `6-slices.sh`
+Loads papers in slices, one server each, and once more in one go, puts the slices together and compares the whole replies. Three steps, one after the other, each at most 9.5 SU. `OPENALEX` as above.
+
+    H=4bab3db5b25f99fe7791c8ff8a31b6334e25bbd0; ./fetch.sh $H && TRY=yes sbatch 6-slices.sh $H    # 200,000 papers in 2 slices, likely 2 SU with building
+    sbatch 6-slices.sh $H            # 10.3 million in 6 slices, likely 5
+    sbatch 6-slices.sh $H --all      # a million, every field searchable, vectors, places and shapes, likely 2
+
+The job's first line says whether files can be linked at all on the node's own disk: `LINKS: …` or `NO LINKS …`. That's before it builds or loads anything.
+
+The next step goes out only if the one before ended with 0 and its `proof.txt` has all of these:
+- `sic 4bab3db5b, … papers, 2 slices, …` at the top with some 200,000 papers (10,300,310 and 6 slices in the second step), and a line for each slice.
+- `put together in … s: … papers` with the same number: no paper is missing or there twice.
+- `the slices' … segments were linked, not copied`. If it says copied, the proof still counts, but please say so and wait: then putting all of OpenAlex together takes a copy of the whole index.
+- `at-once: … searches, 0 answered otherwise` and `at-rest: … searches, 0 answered otherwise`.
+- The last line `RIGHT: the same replies as one load`.
+
+The sizes and times of the first step say nothing: so few papers are packed worse in slices. Each slice's server has ended before they're put together, since some shared disks have no file locks, and the job looks for that itself. The slices' folders have to be writable. Here both are on the node's own disk; whether files can be linked on shared storage is not shown by this.
 
 ## All 464.8 million papers, right after 2: from the separate 1,000
 `5-first465.sh` asks 200 searches of a copy on the node, so it needs the store's size and 10 GB more there, some 300 GB. The copy should take some 13 minutes, reckoned from the 395 MB/s of your downloads. After one minute the job knows, and ends if it would take over 55. It never starts sic on the store itself.
