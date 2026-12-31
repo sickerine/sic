@@ -33,7 +33,7 @@ fn has_classes(rows: u64) -> bool { rows >= LEAST_ROWS }
 fn is_common(df: u64, rows: u64) -> bool { df >= POSTING_BLOCK && df * COMMON_SHARE > rows }
 
 /// Whether a list with so many of the first rows is too rare to go on with, unless most of its rows come late.
-fn seems_rare(df: u64, rows: u64) -> bool { rows > 2 * COMMON_SHARE * df }
+fn seems_rare(df: u64, rows: u64) -> bool { rows > (if rows < LEAST_ROWS * 4 { 2 * COMMON_SHARE } else { COMMON_SHARE + COMMON_SHARE / 8 }) * df }
 
 /// The first place of a step.
 pub fn step_start(step: u64) -> u64 { if step < 2 { step } else { 1u64 << (step - 1) } }
@@ -58,6 +58,8 @@ struct ClassRows {
     // The bits of the current stretch, 1,024 numbers for each class.
     bits: Vec<u64> = []
     here: [u64; 8] = [0; 8]
+    // Of the current stretch only how many rows this class has is known, so it has to be the one that's left out.
+    unseen: Option<u64> = .None
     leading: u64 = 0
     table: std.bytes.Bytes = std.bytes.Bytes.new()
     data: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -80,6 +82,7 @@ fn ClassRows.begin(mut c: ClassRows, rows: u64) {
 }
 
 priv fn ClassRows.clear_stretch(mut c: ClassRows) {
+    c.unseen = .None
     for class in 0..CLASSES {
         if c.here[class] == 0 { continue }
         for i in class * 1024..class * 1024 + 1024 { c.bits[i] = 0 }
@@ -110,7 +113,7 @@ priv fn ClassRows.add_group(mut c: ClassRows, row: u64, bits: u64, class: u64) r
 priv fn ClassRows.flush(mut c: ClassRows) {
     let words = (std.num.min(65536, c.rows - (c.stretch << 16)) + 63) >> 6
     let most = 0u64
-    for class in 1..CLASSES { if c.here[class] > c.here[most] { most = class } }
+    if c.unseen is .Some(class) { most = class } else { for class in 1..CLASSES { if c.here[class] > c.here[most] { most = class } } }
     let (from, kinds) = (c.data.len(), 0u64)
     for class in 0..CLASSES {
         if class < SET_PLACES { c.leading += c.here[class] }
@@ -122,6 +125,22 @@ priv fn ClassRows.flush(mut c: ClassRows) {
     }
     c.table.push_u64_le((c.passed + from) | kinds << 48)
     c.clear_stretch()
+    c.stretch += 1
+}
+
+/// Takes a whole stretch of an input as it is. It's a stretch here too, and `all` rows of it have the word.
+priv fn ClassRows.add_stretch(mut c: ClassRows, from: Classes, x: ClassStretch, all: u64) {
+    let (left, start) = (all, c.data.len())
+    for class in 0..CLASSES {
+        if class == x.left_out { continue }
+        let n = x.count(from, class)
+        left = left.saturating_sub(n)
+        if class < SET_PLACES { c.leading += n }
+    }
+    if x.left_out < SET_PLACES { c.leading += left }
+    for class in 0..CLASSES { c.table.push_u16_le((x.ends[class + 1] - x.ends[0]).to_u16()) }
+    c.table.push_u64_le((c.passed + start) | x.kinds << 48)
+    c.data.push_bytes(from.bytes[x.ends[0]..x.ends[8]])
     c.stretch += 1
 }
 
@@ -265,6 +284,19 @@ fn ListPlace.mark(mut p: ListPlace, s: Segment, lo: u64, hi: u64, mut bits: [u64
     }
 }
 
+/// How many rows of a list come before this one.
+priv fn ListPlace.before(mut p: ListPlace, s: Segment, row: u64) -> u64 {
+    let c = p.cursor
+    if p.block >= c.list.blocks() { return c.list.df }
+    let block = c.list.jump(s.words(), p.block, row.to_u32())
+    p.cursor.list = c.list
+    if block >= c.list.blocks() { return c.list.df }
+    p.block = block
+    let rows: [u32; 128] = [0; 128]
+    let n = c.read_rows(s.words(), block, mut rows)
+    block * POSTING_BLOCK + rows[..n].partition_point({ r => r.to_u64() < row })
+}
+
 /// The attachment of a segment, without words if there's none or its end isn't that of one.
 struct Classes { bytes: [u8], entries: u64, count: u64, fields: u64 }
 
@@ -334,10 +366,50 @@ fn Classes.stretch(c: Classes, l: ClassedList, i: u64, rows: u64) -> Option<Clas
     if x.left_out == CLASSES { .None } else { .Some(x) }
 }
 
-/// Whether all stretches with these rows can be read.
-fn Classes.are_sound(c: Classes, l: ClassedList, rows: u64, lo: u64, hi: u64) -> bool {
-    for i in lo >> 16..(hi + 65535) >> 16 { if c.stretch(l, i, rows) is .None { return false } }
-    true
+/// Which class all stretches with these rows leave out, or `CLASSES` if it isn't the same one. None if one of them can't be read.
+fn Classes.left_out(c: Classes, l: ClassedList, rows: u64, lo: u64, hi: u64) -> Option<u64> {
+    let same: Option<u64> = .None
+    for i in lo >> 16..(hi + 65535) >> 16 {
+        let .Some(x) = c.stretch(l, i, rows) else { return .None }
+        same = .Some(if same is .Some(k) && k != x.left_out { CLASSES } else { x.left_out })
+    }
+    same
+}
+
+/// How many rows a class has that's stored, removed ones too.
+fn ClassStretch.count(x: ClassStretch, c: Classes, class: u64) -> u64 {
+    let (from, to, kind) = (x.ends[class], x.ends[class + 1], x.kinds >> (2 * class) & 3)
+    if from == to { return 0 }
+    if kind == 0 { return (to - from) / 2 }
+    if kind == 2 { return 1 + std.bytes.load_u16_le(c.bytes, from).to_u64() }
+    let n = 0u64
+    let at = from
+    while at < to { n += std.bytes.load_u64_le(c.bytes, at).popcount(); at += 8 }
+    n
+}
+
+// Adds the live rows of a class that's stored to those of a join.
+priv fn ClassStretch.move_rows(x: ClassStretch, c: Classes, s: Segment, class: u64, lo: u64, hi: u64, map: NewRows, mut out: ClassRows) {
+    let (from, to, kind) = (x.ends[class], x.ends[class + 1], x.kinds >> (2 * class) & 3)
+    if kind != 2 || from == to {
+        x.groups(c, s, class, lo, hi) { row, bits => out.add_mapped(map, s, row, bits, class) }
+        return
+    }
+    // Most rows are here.
+    let rows: [u32; 128] = [0; 128]
+    let g = Gaps.new(c.bytes, from, to)
+    let limit = std.num.min(hi, x.row + 65536)
+    while g.left > 0 {
+        let n = g.next(c.bytes, mut rows)
+        if n == 0 || x.row + rows[0].to_u64() >= limit { return }
+        if x.row + rows[n - 1].to_u64() < lo { continue }
+        for i in 0..n {
+            let row = x.row + rows[i].to_u64()
+            if row < lo { continue }
+            if row >= limit { return }
+            if map.starts.is_empty() { out.add(map.base + row, class) } else if s.alive(row.to_u32()) { out.add(map.number(s, row.to_u32()), class) }
+        }
+    }
 }
 
 /// The live rows of a class that's stored, see `plane_groups`.
@@ -373,7 +445,7 @@ priv fn sets_of(class: u64, fields: u64) -> (u64, u64) {
 priv fn Classes.share(c: Classes, l: ClassedList, x: Extent, base: u64, fields: u64, mut rest: Vec<u64>, mut within: [Vec<u64>], mut near: [Vec<u64>]) -> bool {
     let s: view Segment = x.segment
     let (lo, hi, rows) = (x.first.to_u64(), x.limit.to_u64(), s.docs.to_u64())
-    if !c.are_sound(l, rows, lo, hi) { return false }
+    if c.left_out(l, rows, lo, hi) is .None { return false }
     for i in lo >> 16..(hi + 65535) >> 16 {
         let .Some(stretch) = c.stretch(l, i, rows) else { return false }
         let (from, to) = (std.num.max(lo, i << 16), std.num.min(hi, (i + 1) << 16))
@@ -439,7 +511,7 @@ pub fn Postings.add_by_class(p: Postings, s: Snapshot, w: Window, fields: [u16],
 }
 
 /// An input's list of the word that a join is at.
-priv struct ClassPart { input: u64, from: ListPlace, known: Option<ClassedList>, copied: bool = false }
+priv struct ClassPart { input: u64, from: ListPlace, known: Option<ClassedList>, left_out: Option<u64> = .None }
 
 /// For each input of a join the first row that goes to each stretch of the new segment, or to a later one, and last of all how many it has.
 priv fn stretch_rows(runs: [Stretch], start: u64, segments: [Segment], count: u64) -> Vec<Vec<u32>> {
@@ -454,13 +526,18 @@ priv fn stretch_rows(runs: [Stretch], start: u64, segments: [Segment], count: u6
     from
 }
 
-// Takes over the classes of an input's rows from `lo` until before `hi`, which all go to one stretch.
-fn Classes.take_over(c: Classes, l: ClassedList, s: Segment, map: NewRows, mut from: ListPlace, lo: u64, hi: u64, mut out: ClassRows) {
+// Takes over the classes of an input's rows from `lo` until before `hi`, which all go to one stretch. Without a list none are added of the
+// class that's left out.
+fn Classes.take_over(c: Classes, l: ClassedList, s: Segment, map: NewRows, mut from: Option<ListPlace>, lo: u64, hi: u64, mut out: ClassRows) {
     for i in lo >> 16..(hi + 65535) >> 16 {
         let .Some(stretch) = c.stretch(l, i, s.docs.to_u64()) else { return }
         let (first, last) = (std.num.max(lo, i << 16), std.num.min(hi, (i + 1) << 16))
+        let .Some(list) = mut from else {
+            for class in 0..CLASSES { if class != stretch.left_out { stretch.move_rows(c, s, class, first, last, map, mut out) } }
+            continue
+        }
         let rest: [u64; 1024] = [0; 1024]
-        from.mark(s, first, last, mut rest)
+        list.mark(s, first, last, mut rest)
         for class in 0..CLASSES {
             if class == stretch.left_out { continue }
             stretch.groups(c, s, class, first, last) { row, bits =>
@@ -512,28 +589,53 @@ fn Output.classes(mut o: Output, s: Segment, order: [u16], words: [ClassedWord],
         made.begin(rows)
         for i in 0..count {
             if i % 16 == 15 && pending() { return false }
-            let whole = false
+            let (first, end) = (i << 16, std.num.min(rows, (i + 1) << 16))
+            let (whole, some, same) = (false, 0u64, Option<u64>.None)
             for k in 0..parts.len() {
                 let j = parts[k].input
                 let (lo, hi) = (from[j][i].to_u64(), from[j][i + 1].to_u64())
-                parts[k].copied = false
+                parts[k].left_out = .None
                 if lo == hi { continue }
-                if parts[k].known is .Some(l) { parts[k].copied = inputs[j].are_sound(l, segments[j].docs.to_u64(), lo, hi) }
-                if !parts[k].copied && numbers[j].mixed { whole = true }
+                some += 1
+                if parts[k].known is .Some(l) { parts[k].left_out = inputs[j].left_out(l, segments[j].docs.to_u64(), lo, hi) }
+                if parts[k].left_out is .None && numbers[j].mixed { whole = true }
+                let class = parts[k].left_out ?? CLASSES
+                same = .Some(if same is .Some(x) && x != class { CLASSES } else { class })
             }
-            if whole { all.classify(s, order, i << 16, std.num.min(rows, (i + 1) << 16), mut made); continue }
+            if whole { all.classify(s, order, first, end, mut made); continue }
+            // If all leave out the same class, nobody has to know its rows, only how many there are.
+            let alike = same is .Some(class) && class != CLASSES
             for k in 0..parts.len() {
                 let j = parts[k].input
                 let (lo, hi) = (from[j][i].to_u64(), from[j][i + 1].to_u64())
                 if lo == hi { continue }
-                if parts[k].copied {
-                    if parts[k].known is .Some(l) { inputs[j].take_over(l, segments[j], numbers[j], mut parts[k].from, lo, hi, mut made) }
+                let map: view NewRows = numbers[j]
+                if parts[k].left_out is .Some(_) && parts[k].known is .Some(l) {
+                    let docs = segments[j].docs.to_u64()
+                    if some == 1 && map.starts.is_empty() && map.base + lo == first && lo & 65535 == 0 && hi - lo == end - first && std.num.min(docs - lo, 65536) == hi - lo {
+                        while made.stretch < i { made.flush() }
+                        // The list goes from one stretch to the next, so what comes first is asked first.
+                        let before = all.before(s, first)
+                        if inputs[j].stretch(l, lo >> 16, docs) is .Some(x) { made.add_stretch(inputs[j], x, all.before(s, end) - before) }
+                        continue
+                    }
+                    let list: Option<ListPlace> = if alike { .None } else { .Some(parts[k].from) }
+                    inputs[j].take_over(l, segments[j], map, mut list, lo, hi, mut made)
+                    if list is .Some(p) { parts[k].from = p }
                     continue
                 }
                 // A removed row has the number of the next one.
                 let last = (hi - 1).to_u32()
-                let end = numbers[j].number(segments[j], last) + if numbers[j].starts.is_empty() || segments[j].alive(last) { 1 } else { 0 }
-                all.classify(s, order, numbers[j].number(segments[j], lo.to_u32()), end, mut made)
+                let to = map.number(segments[j], last) + if map.starts.is_empty() || segments[j].alive(last) { 1 } else { 0 }
+                all.classify(s, order, map.number(segments[j], lo.to_u32()), to, mut made)
+            }
+            if alike && made.stretch <= i && same is .Some(class) {
+                let before = all.before(s, first)
+                let n = all.before(s, end) - before
+                while made.stretch < i { made.flush() }
+                for x in 0..CLASSES { n = n.saturating_sub(made.here[x]) }
+                made.here[class] = n
+                made.unseen = .Some(class)
             }
             if made.data.len() >= AT_ONCE {
                 o.write(ready)?
