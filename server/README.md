@@ -100,7 +100,11 @@ The default limit is **100 MB (100,000,000 bytes) per request after unpacking**.
 
 A very large set can be loaded in slices, each by a server of its own, also on other computers. In the end one server starts from their folders. It doesn't read the documents again and needs no more room on the disk.
 
-First load a small sample with the settings you want, and [make a snapshot](https://www.meilisearch.com/docs/reference/api/snapshots). Take the sample from the whole set, so that it has every field and sic learns from all kinds of documents how to pack them. With a built-in embedder its vectors also decide how all others are found, so take 100,000 documents or more. sic refuses a sample that has none. Each server then starts from that snapshot, without the sample's documents:
+First load a small sample with the settings you want, and [make a snapshot](https://www.meilisearch.com/docs/reference/api/snapshots). Take the sample from the whole set, so that it has every field and sic learns from all kinds of documents how to pack them. With a built-in embedder its vectors also decide how all others are found, so take 100,000 documents or more. sic refuses a sample that has none.
+
+Start the sample's server with `--expected-documents` and the number of all documents that the slices will have together, and give it 400,000 or more. Once it has them it learns for that many how to pack them. Wait until it's idle before you make the snapshot. Then no slice has to learn again and pack all it has a second time.
+
+Each server then starts from that snapshot, without the sample's documents:
 
 ```sh
 ./sic --db-path slice0 --import-snapshot sample.snapshot --slice-from 0
@@ -163,7 +167,10 @@ messages and the exit codes. `--help` lists what each option does. These are dif
 | `--s3-…`, `--experimental-s3-…` | aren't there yet, and sic refuses to start with them |
 | `ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` | do nothing yet: sic asks other servers directly, such as those of embedders and webhooks |
 
-`--slice-from` and `--import-slices` are sic's own, see [above](#loading-with-several-servers).
+`--slice-from` and `--import-slices` are sic's own, see [above](#loading-with-several-servers). So is `--expected-documents`, the number of documents
+that an index is going to have. sic learns from the first documents how to pack all, and usually again once it has many more, for which it writes
+those it has a second time. If it knows how many come, it learns once, from at most 100,000, or 200,000 if 20 million or more come, as soon as it has four times as many, or 400,000.
+That's worth it from about 400,000 documents on. A wrong number only costs time or room: with one that's far too large, up to 400,000 documents stay as the first small sample taught to pack them.
 
 What does nothing is named at the start if it was given, except `--no-analytics`, and so is every variable that begins with
 `MEILI_` and isn't known. [options.blood](options.blood) has them all,
