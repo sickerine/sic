@@ -1,0 +1,101 @@
+namespace sic.tasks
+
+test "an index stays open from one reader to the next, and that takes no lock that threads share" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        send(e, "a", 1, "mars")?
+        while e.step()? {}
+        let first = e.read("a")?
+        let version = first.version
+        Reader.close(move first)
+        // The first question goes to the catalog.
+        assert !e.is_measured()
+        Shared.with_mutex(e.shelf) { mut _ =>
+            Shared.with_mutex(e.ledger.catalog) { mut _ =>
+                for _ in 0..3 {
+                    let r = e.read("a", .None, false)?
+                    assert r.snapshot.df("mars") == 1 && r.version == version && r.settings.is_null()
+                    Reader.close(move r)
+                    let r = e.read("a", .Some(version))?
+                    assert r.snapshot.df("mars") == 1 && r.version == version && r.settings.is_null()
+                    Reader.close(move r)
+                    assert !e.is_measured() && e.rules_version() is .None
+                }
+            }
+        }
+        // Whoever wants settings that aren't known gets them.
+        let r = e.read("a")?
+        assert !r.settings.is_null()
+        Reader.close(move r)
+    }
+}
+
+test "an index that a thread keeps open is marked only while somebody reads it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let path = "${dir.join("data")?}/reading"
+        let e = Engine.open(Options { dir: dir.join("data")?, threads: 2 })?
+        defer Engine.close(move e)
+        send(e, "a", 1, "mars")?
+        while e.step()? {}
+        for settings in [true, false, false] {
+            let r = e.read("a", .None, settings)?
+            let (during, bare) = (try read_marks(path), r.settings.is_null())
+            Reader.close(move r)
+            assert bare == !settings && during?.0.len() == 1 && read_marks(path)?.0.is_empty()
+        }
+    }
+}
+
+test "a reader sees what the last task did, whatever its thread kept open" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let rng = std.rand.seeded(seed)
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        let one = e.share()
+        defer Engine.close(move one)
+        let other = e.share()
+        defer Engine.close(move other)
+        let names = ["a", "b", "c"]
+        for i in 0..24 {
+            let uid = names[rng.below(3)]
+            match rng.below(8) {
+                0 => { let _ = e.enqueue(.DropIndex { index: uid.clone() }, .None)? }
+                1 => { let _ = e.enqueue(.Swap { swaps: [Exchange { a: "a", b: "b" }] }, .None)? }
+                2 | 3 => {
+                    let settings = object_of([("prefixSearch", text(if rng.below(2) == 0 { "disabled" } else { "indexingTime" }))])
+                    let _ = e.enqueue(.Configure { index: uid.clone(), settings, reset: false, new_index: true }, .None)?
+                }
+                4 => { e.set_features(Features { metrics: rng.below(2) == 0, ..e.features() })? }
+                _ => { send(e, uid, rng.below(6), ["mars", "venus", "saturn"][rng.below(3)])? }
+            }
+            while e.step()? {}
+            if rng.below(3) == 0 { e.let_go_kept() }
+            for name in names {
+                // This one has nothing open yet.
+                let new = e.share()
+                let fresh = try new.read(name)
+                // Only one that wants no settings, or knows them, gets the index its thread kept open.
+                let known: Option<u64> = if fresh is .Ok(x) && rng.below(2) == 0 { .Some(x.version) } else { .None }
+                let wanted = known is .Some(_) || rng.below(4) == 0
+                let old = if rng.below(2) == 0 { try one.read(name, known, wanted) } else { try other.read(name, known, wanted) }
+                match (move fresh, move old) {
+                    (.Ok(x), .Ok(y)) => {
+                        assert x.version == y.version && x.snapshot.generation() == y.snapshot.generation() && x.snapshot.len() == y.snapshot.len()
+                        for word in ["mars", "venus", "saturn"] { assert x.snapshot.df(word) == y.snapshot.df(word) }
+                        assert x.settings.encode() == y.settings.encode() || y.settings.is_null()
+                        Reader.close(move x)
+                        Reader.close(move y)
+                    }
+                    (.Err(x), .Err(y)) => assert x.code == y.code
+                    (.Ok(x), .Err(_)) => { Reader.close(move x); assert false }
+                    (.Err(_), .Ok(y)) => { Reader.close(move y); assert false }
+                }
+                assert new.features() == one.features() && new.rules_version() == one.rules_version()
+                Engine.close(move new)
+            }
+        }
+    }
+}
