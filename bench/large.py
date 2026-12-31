@@ -183,15 +183,28 @@ def loaded(server, about, work, plan, files, cores, expected):
     print((work / "load.txt").read_text(), flush=True)
 
 
-def side(server, store, folder, core, settings, questions):
-    """One server on a copy of the store. For each question it gets, it sends the instructions and cycles, the
-    pages from the disk, the milliseconds and the reply."""
+def rested(used, needed, limit):
+    """Waits until this has hardly grown for so many tenths of a second, at most `limit` seconds. Whether it came to that."""
+    until, last, quiet = clock() + limit, used(), 0
+    while quiet < needed:
+        if clock() > until:
+            return False
+        time.sleep(0.1)
+        now = used()
+        last, quiet = now, quiet + 1 if now[0] - last[0] < 1_000_000 and now[1] == last[1] else 0
+    return True
+
+
+def side(server, store, folder, core, settings, questions, patience=None):
+    """One server on a copy of the store. First it tells how long it took until it had nothing left to do. For each question it gets, it sends the instructions
+    and cycles, the pages from the disk, the milliseconds and the reply. With `patience`, so many seconds, the server also has to stop reading from the disk, and for longer."""
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     process = None
     try:
         os.sched_setaffinity(0, {core})
         copy(store, folder + "/data")
         counters = [(opened(event, True), opened(event, False)) for event in (1, 0)]
+        started = clock()
         process, client, _ = start(server, folder, "--log-level", "ERROR", "--experimental-ask")
 
         def counted():
@@ -199,6 +212,10 @@ def side(server, store, folder, core, settings, questions):
 
         def faults():
             return sum(int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[9]) for pid in processes(process))
+
+        def used():
+            read = [Path(f"/proc/{pid}/io").read_text() for pid in processes(process)] if patience else []
+            return counted()[0], sum(int(re.search(r"^read_bytes: (\d+)", one, re.M)[1]) for one in read)
 
         def answer(body, kind=""):
             try:
@@ -210,14 +227,10 @@ def side(server, store, folder, core, settings, questions):
         if settings:
             client.wait(client.ask("PATCH", "/indexes/docs/settings", json.dumps(settings))["taskUid"])
         # The first scored Boolean search makes what a store in an older format doesn't have yet.
-        for body in ({"q": "a"}, {"boolean": "zebra OR violin", "showRankingScore": True}):
+        for body in ({"q": "a"}, {"boolean": "zebra OR violin", "showRankingScore": True}, *(({"q": "the"}, {"q": "of the"}, {"q": "study"}) if patience else ())):
             answer(body)
-        last, quiet = counted()[0], 0
-        while quiet < 10:
-            time.sleep(0.1)
-            now = counted()[0]
-            last, quiet = now, quiet + 1 if now - last < 1_000_000 else 0
-        questions.send("ready")
+        quiet = rested(used, 20 if patience else 10, patience or float("inf"))
+        questions.send({"took": round(clock() - started, 1), "quiet": quiet})
         while asked := questions.recv():
             kind, body = asked
             before, began = (counted(), faults()), clock()
@@ -254,55 +267,72 @@ def difference(a, b):
     return "only _formatted" if plain[0] == plain[1] else "other fields"
 
 
+class Pair:
+    """A server of each build, on stores that are the same or not. `waited` tells of each how long it took until it had nothing left to do, and whether it came to that."""
+
+    def __init__(self, servers, stores, work, settings, patience=None):
+        self.sides, places = [], sorted(os.sched_getaffinity(0))
+        try:
+            for i, server in enumerate(servers):
+                here, there = NEW.Pipe()
+                p = NEW.Process(target=side, args=(server, stores[i], str(work / f"side-{i}"), places[i % len(places)], settings, there, patience))
+                p.start()
+                there.close()
+                self.sides.append((p, here))
+            self.waited = [self.get(i) for i in range(len(self.sides))]
+        except BaseException:
+            self.end()
+            raise
+
+    def get(self, i):
+        try:
+            got = self.sides[i][1].recv()
+        except EOFError:
+            got = "a side ended without a word"
+        if isinstance(got, str):
+            raise RuntimeError(got)
+        return got
+
+    def ask(self, asked, turn, without=None):
+        """One round: what both take for each question, and where they answer differently.
+        Every other round goes backwards: what a server reads once, when a search first needs it, is then paid by another question, and the lowest count is without it."""
+        found = {**{name: [None] * len(asked) for name in ("counts", "cycles", "faults", "ms", "refused")}, "different": []}
+        for n in range(len(asked))[::-1 if turn % 2 else 1]:
+            (kind, body), got = asked[n], [None, None]
+            for i in (0, 1) if (n + turn) % 2 == 0 else (1, 0):
+                self.sides[i][1].send((kind, {k: v for k, v in body.items() if i == 0 or k != without}))
+                got[i] = self.get(i)
+            found["counts"][n] = [g[0][0] for g in got]
+            found["cycles"][n] = [g[0][1] for g in got]
+            found["faults"][n] = [g[1] for g in got]
+            found["ms"][n] = [round(g[2], 3) for g in got]
+            found["refused"][n] = [g[3].get("refused", "")[:300] for g in got]
+            if what := difference(got[0][3], got[1][3]):
+                found["different"].append({"question": n, "what": what, "replies": [g[3] for g in got]})
+        return found
+
+    def end(self):
+        for p, pipe in self.sides:
+            pipe.close()
+        for p, _ in self.sides:
+            p.join(30)
+            p.terminate()
+            p.join()
+
+
 def compared(servers, stores, work, asked, settings, turn, without=None, fill=True):
-    """One round: what both take for each question, and where they answer differently. `fill` reads the stores into memory first, which has to have room.
-    Every other round goes backwards: what a server reads once, when a search first needs it, is then paid by another question, and the lowest count is without it."""
+    """One round with new servers. `fill` reads the stores into memory first, which has to have room."""
     for store in dict.fromkeys(stores if fill else ()):
         for path in glob.glob(store + "/**", recursive=True):
             if os.path.isfile(path):
                 with open(path, "rb", buffering=0) as f:
                     while f.read(8 << 20):
                         pass
-    sides, places = [], sorted(os.sched_getaffinity(0))
-    found = {**{name: [None] * len(asked) for name in ("counts", "cycles", "faults", "ms")}, "different": []}
-
-    def get(pipe):
-        try:
-            got = pipe.recv()
-        except EOFError:
-            got = "a side ended without a word"
-        if isinstance(got, str) and got != "ready":
-            raise RuntimeError(got)
-        return got
-
+    pair = Pair(servers, stores, work, settings)
     try:
-        for i, server in enumerate(servers):
-            here, there = NEW.Pipe()
-            p = NEW.Process(target=side, args=(server, stores[i], str(work / f"side-{i}"), places[i % len(places)], settings, there))
-            p.start()
-            there.close()
-            sides.append((p, here))
-        for _, pipe in sides:
-            get(pipe)
-        for n in range(len(asked))[::-1 if turn % 2 else 1]:
-            (kind, body), got = asked[n], [None, None]
-            for i in (0, 1) if (n + turn) % 2 == 0 else (1, 0):
-                sides[i][1].send((kind, {k: v for k, v in body.items() if i == 0 or k != without}))
-                got[i] = get(sides[i][1])
-            found["counts"][n] = [g[0][0] for g in got]
-            found["cycles"][n] = [g[0][1] for g in got]
-            found["faults"][n] = [g[1] for g in got]
-            found["ms"][n] = [round(g[2], 3) for g in got]
-            if what := difference(got[0][3], got[1][3]):
-                found["different"].append({"question": n, "what": what, "replies": [g[3] for g in got]})
-        return found
+        return pair.ask(asked, turn, without)
     finally:
-        for p, pipe in sides:
-            pipe.close()
-        for p, _ in sides:
-            p.join(30)
-            p.terminate()
-            p.join()
+        pair.end()
 
 
 def joined(parts):
