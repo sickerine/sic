@@ -558,6 +558,9 @@ ends within a few hundredths of one when the flag is set. If the process ends me
 again, but after three times in a row none does ([joining.blood](joining.blood)): learning may be what it's killed for. Segments
 are joined all the same.
 The immutable model file belongs to the generation and all its segments.
+Before writing one, the index checks its decoding tables and takes a checksum of the entire file,
+header included. The first reader compares the bytes with that checksum from the manifest or log.
+Thus the checks of the tables survive a restart without the reader walking them again.
 
 A segment has a checksum of each 16 KB of it. The manifest and log keep the checksum of the segment's
 end, including those checksums, so opening the wrong file fails even when its number and size match.
