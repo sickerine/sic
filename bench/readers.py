@@ -15,6 +15,7 @@ from transformers import AutoModel, AutoModelForSequenceClassification, AutoToke
 import retrieval as r
 import judged
 from score import each
+from check_prefixes import baseline_scores
 
 sources = json.load(open('bench/readers.json'))
 torch.set_num_threads(4)
@@ -163,23 +164,13 @@ def run(name, part, total):
     modes = ['six'] if name == 'us' else ['six', 'mixed']
     assert len(queries) == len(prefixes['six']) == len(gold)
     ids = np.array_split(np.arange(len(queries)), total)[part]
-    saved = {k: prefixes[k] for k in modes + ['es'] + (['other'] if name != 'us' else [])}
+    saved = {k: prefixes[k] for k in modes}
     rows = {}
     pairs = {}
     scores = {}
     for mode in modes:
         base = saved[mode]
-        es = saved['es' if mode == 'six' else 'other']
-        baseline = each(base, gold)[:, 0]
-        rival = each(es, gold)[:, 0]
-        if mode == 'six':
-            assert np.allclose(np.column_stack((baseline, rival)), prefixes['expected'], atol=1e-8, rtol=0)
-        else:
-            table = json.load(open('bench/retrieval.json'))['rows']
-            for engine, way, a in [('sic', 'built-in mixed', baseline), ('elasticsearch', 'mixed', rival)]:
-                found = next(x for x in table if x['engine'] == engine and x['way'] == way)
-                assert abs(a.mean() - found['sets'][name][0]) < 1e-7
-        print(name, mode, 'baseline', baseline.mean(), 'ES', rival.mean())
+        baseline, rival = baseline_scores(name, mode, prefixes, gold)
         for i in ids:
             ds = [int(d) for d in base[i] if d >= 0]
             assert len(set(ds)) == len(ds) and skip[i] not in ds and all(d < len(docs) for d in ds)

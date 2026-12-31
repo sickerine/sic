@@ -3,7 +3,9 @@ import json
 from pathlib import Path
 import numpy as np
 
-sizes = {s: n for s, (d, n) in json.load(open('bench/retrieval.json'))['sets'].items()}
+reference = json.load(open('bench/retrieval.json'))
+published = next(r for r in reference['rows'] if r['engine'] == 'elasticsearch' and r['way'] == 'mixed')
+sizes = {s: n for s, (d, n) in reference['sets'].items()}
 sizes['us'] = 5000
 modes = ('six', 'mixed')
 readers = ('tiny', 'L6', 'ettin', 'english')
@@ -70,6 +72,16 @@ for mode in modes:
     by = {s: v for (s, m), v in values.items() if m == mode}
     eight = [v for s, v in by.items() if s != 'us']
     print('\n##', 'Rule 6' if mode == 'six' else 'Words and meaning', '\n')
+    if mode == 'mixed':
+        print('Paired ES results use the saved unrotated lists (86e588056, 52.17). The later published ES run uses rotated vectors (52.86). Its individual rankings were not retained.\n')
+        print('| Set | Published ES | Held-out change vs published ES, unpaired |')
+        print('|---|---:|---:|')
+        for s, v in by.items():
+            ref = published['sets'][s][0]
+            print('|', s, '|', f'{ref:.2f}', '|', f'{v["fold"].mean() - ref:+.2f}', '|')
+        ref = published['mean'][0]
+        change = np.mean([v['fold'].mean() for v in eight]) - ref
+        print(f'| Mean of eight | {ref:.2f} | {change:+.2f} |\n')
     print('| Set | ES | Input | Tiny | L6 | Ettin | English | Held out | vs ES, 95% | vs input, 95% |')
     print('|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|')
     main = ['es', 'base', 'tiny50', 'L650', 'ettin50', 'english50', 'fold']
