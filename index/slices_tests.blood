@@ -1,0 +1,213 @@
+namespace sic.index
+
+/// A disk on which a file has one name only.
+priv layer OneName: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(_from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EXDEV, "$to") }
+    ..
+}
+
+/// Makes slices of three documents each, all from one empty index.
+priv fn some_slices(n: u64) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let out: Vec<str> = []
+    for k in 0..n {
+        for begun in [false, true] {
+            if begun { begin_slice("s$k", k * 10)? }
+            let store = Store.open("s$k")?
+            defer Store.close(move store)
+            let b = Batch.new()
+            for i in 0..3 { b.put(if begun { "{\"id\":${k * 3 + i},\"text\":\"red $k\"}" } else { "{\"id\":\"sample\",\"text\":\"\"}" }) }
+            let _ = store.write(b, 4 << 20)?
+        }
+        out.push("s$k")
+    }
+    out
+}
+
+priv fn all_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let store = Store.open(dir)?
+    defer Store.close(move store)
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    let out: Vec<str> = []
+    for w in 0..s.windows() { for d in s.documents(Window.new(w)) { out.push(s.document(d)? ?? "") } }
+    out
+}
+
+priv fn all_of(parts: [str]) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    for p in parts { for x in all_in(p)? { out.push(x.clone()) } }
+    out
+}
+
+test "slices are copied where files can't have two names, and never emptied by joining them into the same folder again" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let parts: Vec<str> = some_slices(3)?
+        let before = all_of(parts)?
+        assert join_slices("linked", parts)? == 0
+        provide { OneName } { assert join_slices("copied", parts)? == 0 }
+        assert all_in("linked")?.len() == 9 && all_in("linked")? == all_in("copied")?
+        assert (try join_slices("linked", parts)).is_err()
+        assert all_of(parts)? == before && before.len() == 9
+    }
+}
+
+test "slices that each have another new field are refused, and one that has more of them isn't" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let parts: Vec<str> = some_slices(3)?
+        for (k, more) in [(0u64, "\"a\":1"), (1, "\"a\":1,\"b\":2"), (2, "\"b\":2")] {
+            let store = Store.open(parts[k])?
+            defer Store.close(move store)
+            let b = Batch.new()
+            b.put("{\"id\":${k * 3},$more}")
+            let _ = store.write(b, 4 << 20)?
+        }
+        let said: str = match try join_slices("clash", parts) { .Ok(_) => "", .Err(e) => e.message.clone() }
+        assert said.contains("new fields, `a` and `b`")
+        assert join_slices("fits", parts[..2])? == 0
+        assert all_in("fits")? == all_of(parts[..2])?
+        let store = Store.open("fits")?
+        defer Store.close(move store)
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.distribution().contains(("a", 2)) && s.distribution().contains(("b", 1))
+    }
+}
+
+/// An index with documents enough for a model, and that model.
+priv fn some_learned(mut r: std.rand.Rng, dir: str) -> Asset needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    {
+        let store = Store.open(dir)?
+        defer Store.close(move store)
+        let b = Batch.new()
+        for i in 0..1800 { b.put(small_document(mut r, i)) }
+        let _ = store.write(b, 256 << 20)?
+        while store.merge(256 << 20)? {}
+    }
+    let m = Manifest.read(dir)?
+    let id = m.latest_model()
+    for a in m.assets { if a.id == id { return a.clone() } }
+    fail Error { code: "internal", message: "no model was learned" }
+}
+
+test "new documents of joined slices get the model that all slices have" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let shared = some_learned(mut r, "like")?
+        let other = some_learned(mut r, "other")?
+        let parts: Vec<str> = ["s0", "s1"]
+        for k in 0..2 {
+            begin_from("like", parts[k], k * 1000)?
+        }
+        // The second one has got one of its own since.
+        let own = Asset { id: 1 << 40, name: .None, bytes: other.bytes, hash: other.hash }
+        let _ = std.sys.Fs.copy_file(asset_path("other", other.id), asset_path("s1", own.id))?
+        let m = Manifest.read("s1")?
+        m.assets.push(own.clone())
+        m.next = own.id + 1
+        assert m.save("s1", true)? is .None
+        assert join_slices("all", parts)? == 0
+        let all = Manifest.read("all")?
+        assert all.latest_model() == shared.id && all.assets.len() == 2 && all.next > own.id
+    }
+}
+
+/// Every file of these folders, with what's in it.
+priv fn files_in(dirs: [str]) -> Vec<(str, u64)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(str, u64)> = []
+    for dir in dirs { for x in std.sys.Fs.list(dir)? { out.push(("$dir/${x.name}", std.hash.wyhash(std.sys.Fs.read("$dir/${x.name}")?, 0))) } }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+priv fn begin_from(like: str, dir: str, row: u64) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        for x in std.sys.Fs.list(like)? { let _ = std.sys.Fs.copy_file("$like/${x.name}", "$dir/${x.name}")? }
+    } catch { e => fail io(e) }
+    begin_slice(dir, row)?
+}
+
+test "slices of another index are refused, by its settings, its key, its model or its format" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        // Two indexes that learned from other documents have models with the same number.
+        let one = some_learned(mut r, "one")?
+        let two = some_learned(mut r, "two")?
+        assert one.id == two.id && one.hash != two.hash
+        begin_from("one", "a", 0)?
+        let changes: [str; 5] = ["model", "settings", "key", "format", "none"]
+        for k in 0..5 {
+            let change = changes[k]
+            let dir: str = "b$k"
+            begin_from(if change == "model" { "two" } else { "one" }, dir, 5000)?
+            let m = Manifest.read(dir)?
+            if change == "settings" { m.settings.stop_words = ["the"] }
+            if change == "key" { m.primary = .Some("other") }
+            if change == "format" { m.format = FORMAT - 1 }
+            assert m.save(dir, true)? is .None
+            let both: Vec<str> = ["a", dir.clone()]
+            let was = files_in(both)?
+            let said = match try join_slices("all$k", both) { .Ok(_) => "", .Err(e) => "${e.code} ${e.message}" }
+            let right = match change { "model" => said.contains("have a file"), "settings" => said.contains("different settings"), "key" => said.contains("primary keys"), "format" => said.contains("version"), _ => said == "" }
+            if !right { std.test.fail_msg("another $change: $said") }
+            assert files_in(both)? == was
+        }
+    }
+}
+
+/// The nearest document to each axis from `from` on, and how near.
+priv fn nearest_of(dir: str, from: u64, n: u64) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { Error, sic.vector.Error } {
+    let store = Store.open(dir)?
+    defer Store.close(move store)
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    let out: Vec<str> = []
+    for axis in from..from + n {
+        let query = Vec.filled<f32>(384, 0.0f32)
+        query[axis] = 1.0f32
+        let near = sic.vector.Search.new(query, 1)
+        s.search_lists("e", mut near, s.len(), []) { _ => true }?
+        for h in near.results(.None) { out.push("$axis ${s.key(h.doc)} ${h.score}") }
+    }
+    out
+}
+
+test "slices share the table of the sample for the vectors of a built-in embedder, and without one they're refused" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // One sample has nothing, one a document whose text couldn't be read, one a vector, and one gets its embedder only in the slices.
+        for (like, sample, late) in [("bare", "", false), ("empty", generated_row(0, 0, true), false), ("full", generated_row(0, 0), false), ("late", "", true)] {
+            {
+                let store = Store.open(like)?
+                defer Store.close(move store)
+                let b = Batch.new()
+                b.primary = .Some("id")
+                if !late { b.settings = .Some(built_in()) }
+                if sample != "" { b.put(sample) }
+                let _ = store.write(b, 4 << 20)?
+            }
+            if like == "bare" || like == "empty" {
+                let said: str = match try begin_from(like, "$like-0", 0) { .Ok(_) => "", .Err(e) => e.message.clone() }
+                assert said.contains("no vector of the built-in embedder `e`")
+                continue
+            }
+            let (parts, want): (Vec<str>, Vec<str>) = ([], [])
+            for k in 0..2 {
+                let dir: str = "$like-$k"
+                begin_from(like, dir, k * 1000)?
+                {
+                    let store = Store.open(dir)?
+                    defer Store.close(move store)
+                    let b = Batch.new()
+                    if late { b.settings = .Some(built_in()) }
+                    for i in 0..100 { b.put(generated_row(k * 100 + i, k * 100 + i)) }
+                    let _ = store.write(b, 4 << 20)?
+                }
+                for x in nearest_of(dir, k * 100, 100)? { want.push(x.clone()) }
+                parts.push(dir)
+            }
+            let said: str = match try join_slices("$like-all", parts) { .Ok(_) => "", .Err(e) => e.message.clone() }
+            if late { assert said.contains("different tables to find the vectors of `e`"); continue }
+            assert said == "" && nearest_of("$like-all", 0, 200)? == want && want.len() == 200
+        }
+    }
+}

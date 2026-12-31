@@ -23,6 +23,7 @@ Each folder is a package of the workspace, and each may use only those above it.
 
 | Package | What it does |
 |---|---|
+| `threads` | How many threads work at once: a load leaves the searches beside it their processors. |
 | `dictionaries` | The words of languages that don't put spaces between them. |
 | `text` | Splits text into words the way charabia does: normalizing, scripts and languages, separators, dictionaries, stop words. Also finds words again in the original text, for highlighting and cropping. |
 | `packed` | Four interleaved lanes of integers in 128-value blocks, for the lists of `index`. |

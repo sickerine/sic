@@ -1,0 +1,589 @@
+namespace sic.index
+
+// How near each other two very common words come in each row, in either order and in one field. A NEAR between them then knows its
+// rows without reading where the words are, and which rows can be its best. For each stretch of 65,536 rows a pair has the rows by
+// their least distance, and for every block of up to 64 rows and each distance the most that a row's matches come to beside its length.
+
+/// Rows by how near two words come to each other.
+pub const CLOSE: str = "\u{0}close"
+/// Segments with fewer rows don't store it, and neither do those with fewer words of text, which are 64 for each of so many rows. Reading
+/// the places of all their rows takes only a few milliseconds.
+pub const CLOSE_MINIMUM: u64 = 1 << 15
+pub const CLOSE_TEXT: u64 = 64 * CLOSE_MINIMUM
+
+/// The distances at which lists end. NEAR/2 allows two words between, which is a distance of 3. The list for that has the rows of those
+/// before it too, so that it takes only one.
+const REACHES: [u32; 8] = [1, 2, 3, 4, 5, 6, 11, 16]
+const CLOSE_KINDS: u64 = 8
+const FARTHEST: u32 = 16
+/// The list that has all rows up to its distance.
+priv const UP_TO_THREE: u64 = 2
+/// By distance, the list it belongs to.
+priv const KIND_OF: [u8; 17] = [0, 0, 1, 2, 3, 4, 5, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7]
+/// How many of the commonest words get lists with each other. Those with the most places count as such, since a NEAR without lists reads them.
+const CLOSE_WORDS: u64 = 4
+priv const NEAR_ROWS: u32 = 64
+priv const CLOSE_FOOTER: u64 = 24
+/// Per stretch: where it begins, how many blocks it has, and for each pair where its lists begin and how many rows each has.
+priv const STRETCH_HEADER: u64 = 12
+priv const PAIR_COUNTS: u64 = 4 + 4 * CLOSE_KINDS
+
+/// The lists of a segment for all its pairs.
+struct CloseLists { bytes: [u8], pairs: u64, stretches: u64, table: u64, average: f32 }
+
+fn CloseLists.open(bytes: [u8]) -> Option<CloseLists> from { bytes } {
+    if bytes.len < CLOSE_FOOTER || load32(bytes, bytes.len - 4) != 1 { return .None }
+    let at = bytes.len - CLOSE_FOOTER
+    let (table, pairs, stretches) = (std.bytes.load_u64_le(bytes, at), load32(bytes, at + 12), load32(bytes, at + 16))
+    if pairs > at / 16 || table > at - 16 * pairs || (at - 16 * pairs - table) != stretches * (STRETCH_HEADER + PAIR_COUNTS * pairs) { return .None }
+    .Some(CloseLists { bytes, pairs, stretches, table, average: std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 8)) })
+}
+
+/// Which pair these two words are, by the places of their lists.
+fn CloseLists.find(l: CloseLists, one: u64, two: u64) -> Option<u64> {
+    let start = l.bytes.len - CLOSE_FOOTER - 16 * l.pairs
+    for i in 0..l.pairs {
+        let (a, b) = (std.bytes.load_u64_le(l.bytes, start + 16 * i), std.bytes.load_u64_le(l.bytes, start + 16 * i + 8))
+        if (a == one && b == two) || (a == two && b == one) { return .Some(i) }
+    }
+    .None
+}
+
+/// One stretch of the lists of one pair.
+struct CloseStretch {
+    /// Where the first rows of the blocks are, and how many blocks there are.
+    starts: u64
+    blocks: u64
+    /// Where the lists begin and end, and how many rows each has.
+    at: u64
+    end: u64
+    counts: [u64; 8]
+}
+
+/// None if what it says can't be right.
+fn CloseLists.stretch(l: CloseLists, pair: u64, stretch: u64) -> Option<CloseStretch> {
+    if stretch >= l.stretches || pair >= l.pairs { return .None }
+    let head = l.table + stretch * (STRETCH_HEADER + PAIR_COUNTS * l.pairs)
+    let (start, blocks, own) = (std.bytes.load_u64_le(l.bytes, head), load32(l.bytes, head + 8), head + STRETCH_HEADER + PAIR_COUNTS * pair)
+    if start > l.table || blocks > 65536 { return .None }
+    let near = CloseStretch { starts: start, blocks, at: start + load32(l.bytes, own), end: 0, counts: [0; 8] }
+    near.end = near.at
+    for kind in 0..CLOSE_KINDS {
+        near.counts[kind] = load32(l.bytes, own + 4 + 4 * kind)
+        near.end += rows_size(near.counts[kind])
+    }
+    if near.end + CLOSE_KINDS * blocks > l.table || start + 2 * blocks > l.table { return .None }
+    .Some(near)
+}
+
+fn rows_size(n: u64) -> u64 { std.num.min(8192, 2 * n) }
+
+/// Where one of the lists begins.
+priv fn CloseStretch.list(n: CloseStretch, kind: u64) -> u64 {
+    let at = n.at
+    for k in 0..kind { at += rows_size(n.counts[k]) }
+    at
+}
+
+/// The first row of a block within the stretch, or its end behind the last one.
+@inline
+priv fn CloseStretch.first(n: CloseStretch, bytes: [u8], block: u64) -> u64 { if block >= n.blocks { 65536 } else { std.bytes.load_u16_le(bytes, n.starts + 2 * block).to_u64() } }
+
+/// The first list that reaches as far as this, or none if the last one doesn't.
+priv fn kind_for(reach: u32) -> Option<u64> { REACHES.find_index({ r => r >= reach }) }
+
+/// The first list to look at for rows up to this distance. Then come those behind it up to the one that reaches as far.
+@inline
+priv fn first_kind(reach: u32) -> u64 { if reach >= REACHES[UP_TO_THREE] { UP_TO_THREE } else { 0 } }
+
+@inline
+fn set_listed(data: [u8], at: u64, n: u64, mut bits: [u64]) requires bits.len() == 1024 {
+    if n >= 4096 {
+        let words = data[at..at + 8192]
+        for i in 0..1024 { bits[i] |= std.bytes.load_u64_le(words, 8 * i) }
+        return
+    }
+    for i in 0..n {
+        let row = std.bytes.load_u16_le(data, at + 2 * i).to_u64()
+        bits[row >> 6] |= 1u64 << (row & 63)
+    }
+}
+
+/// Two words that a segment has lists for.
+@derive(Copy)
+pub struct Close { pair: u64 }
+
+/// The lists of two words for matches up to `reach` apart, if the segment has them. Without, it says nothing about the words.
+pub fn Segment.close(s: Segment, one: Rows, two: Rows, reach: u32) -> Option<Close> {
+    if s.docs.to_u64() < CLOSE_MINIMUM || reach > FARTHEST { return .None }
+    let l = CloseLists.open(s.attachment(CLOSE) ?? return .None) ?? return .None
+    .Some(Close { pair: l.find(one.place(), two.place()) ?? return .None })
+}
+
+/// Adds to `near` the rows of the stretch from `from` on that have the words at most `reach` apart, and to `open` those of which only
+/// their places can tell. On false use the places of all.
+pub fn Close.read(c: Close, s: Segment, from: u32, reach: u32, mut near: [u64], mut open: [u64]) -> bool requires from % 65536 == 0 && near.len() == 1024 && open.len() == 1024 {
+    let l = CloseLists.open(s.attachment(CLOSE) ?? return false) ?? return false
+    let n = l.stretch(c.pair, (from >> 16).to_u64()) ?? return false
+    let last = kind_for(reach) ?? return false
+    for kind in first_kind(reach)..last + 1 {
+        if REACHES[kind] <= reach { set_listed(l.bytes, n.list(kind), n.counts[kind], mut near) } else { set_listed(l.bytes, n.list(kind), n.counts[kind], mut open) }
+    }
+    true
+}
+
+/// The lists that have the rows of a stretch in reach, for asking about a few of them.
+@derive(Copy)
+pub struct CloseRows { starts: [u64; 8], counts: [u64; 8], first: u64, last: u64 }
+
+pub fn Close.listed(c: Close, s: Segment, from: u32, reach: u32) -> Option<CloseRows> {
+    let l = CloseLists.open(s.attachment(CLOSE) ?? return .None) ?? return .None
+    let n = l.stretch(c.pair, (from >> 16).to_u64()) ?? return .None
+    let starts: [u64; 8] = [0; 8]
+    for kind in 0..CLOSE_KINDS { starts[kind] = n.list(kind) }
+    .Some(CloseRows { starts, counts: n.counts, first: first_kind(reach), last: kind_for(reach) ?? return .None })
+}
+
+/// Whether the words can be in reach in a row of the stretch. `lists` is the segment's attachment.
+pub fn CloseRows.has(l: CloseRows, lists: [u8], row: u64) -> bool {
+    for kind in l.first..l.last + 1 {
+        let (at, n) = (l.starts[kind], l.counts[kind])
+        if n >= 4096 { if lists[at + (row >> 3)] & (1u8 << (row & 7).to_u8()) != 0 { return true }; continue }
+        let (lo, hi) = (0u64, n)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if std.bytes.load_u16_le(lists, at + 2 * mid).to_u64() < row { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < n && std.bytes.load_u16_le(lists, at + 2 * lo).to_u64() == row { return true }
+    }
+    false
+}
+
+/// Where a stretch's blocks begin, and for each a code for the most that a row's matches in reach come to, see [[close_top]]. What asks for one takes the segment's attachment.
+@derive(Copy)
+pub struct Tops { starts: u64, codes: u64, pub blocks: u64 }
+
+/// The codes of all blocks. `lists` is the segment's attachment.
+@inline
+pub fn Tops.codes(t: Tops, lists: [u8]) -> [u8] from { lists } { lists[t.codes..t.codes + t.blocks] }
+
+/// The first row of a block within the stretch, or the stretch's end behind the last block.
+@inline
+pub fn Tops.first(t: Tops, lists: [u8], block: u64) -> u64 { if block >= t.blocks { 65536 } else { std.bytes.load_u16_le(lists, t.starts + 2 * block).to_u64() } }
+
+@inline
+pub fn Tops.code(t: Tops, lists: [u8], block: u64) -> u8 { lists[t.codes + block] }
+
+pub fn Close.tops(c: Close, s: Segment, from: u32, reach: u32) -> Option<Tops> {
+    let bytes = s.attachment(CLOSE) ?? return .None
+    let l = CloseLists.open(bytes) ?? return .None
+    let n = l.stretch(c.pair, (from >> 16).to_u64()) ?? return .None
+    .Some(Tops { starts: n.starts, codes: n.end + (kind_for(reach) ?? return .None) * n.blocks, blocks: n.blocks })
+}
+
+/// The average length that a segment's codes were made with. With a larger one, matches count for up to as many times more.
+pub fn Segment.close_average(s: Segment) -> f32 {
+    let l = CloseLists.open(s.attachment(CLOSE) ?? return 0.0f32) ?? return 0.0f32
+    l.average
+}
+
+/// Asks for the lists of a stretch.
+pub fn Close.want(c: Close, s: Segment, from: u32, mut wanted: Wanted) {
+    let .Some((start, _)) = s.attachment_range(CLOSE) else { return }
+    let l = CloseLists.open(s.attachment(CLOSE) ?? return) ?? return
+    let n = l.stretch(c.pair, (from >> 16).to_u64()) ?? return
+    let base = start - s.words_start()
+    wanted.add(base + n.starts, base + n.starts + 2 * n.blocks)
+    wanted.add(base + n.at, base + n.end + CLOSE_KINDS * n.blocks)
+}
+
+// A code stands for matches divided by what makes half the score at the row's length. There are eight for each doubling.
+priv const CODE_OF_ONE: f64 = 96.0
+
+/// Never too low.
+fn top_code(ratio: f64) -> u8 {
+    if ratio <= 0.0 { return 0 }
+    let x = (ratio.log2() * 8.0).ceil() + CODE_OF_ONE
+    if x < 1.0 { 1 } else if x > 255.0 { 255 } else { x.to_u64().to_u8() }
+}
+
+/// The most that a code stands for.
+pub fn close_top(code: u8) -> f64 {
+    if code == 0 { 0.0 } else if code == 255 { std.f64.INFINITY } else { ((code.to_f64() - CODE_OF_ONE) / 8.0).exp2() * 1.000001 }
+}
+
+// ---- writing ----
+
+/// The words found in the most rows, with how they're spelled.
+struct Common { words: Vec<Rows> = [], names: Vec<Vec<u8>> = [] }
+
+/// The rows of the words that a segment's writer found to be the most frequent.
+fn Segment.frequent(s: Segment, often: [Often]) -> Common {
+    let c = Common {}
+    for x in often { if s.rows(x.word) is .Some(r) { c.words.push(r); c.names.push(x.word.clone()) } }
+    c
+}
+
+/// How often a segment's text has the word.
+priv fn Rows.uses(r: Rows, s: Segment) -> u64 {
+    let (rows, more, all) = ([0u32; 128], [0u32; 128], r.len())
+    for block in 0..(r.len() + 127) / 128 {
+        let n = r.read(s, block, mut rows, mut more)
+        for i in 0..n { all += more[i].to_u64() }
+    }
+    all
+}
+
+/// Those that get lists: of the words in an eighth of the rows the ones with the most places. An initial of many authors is in more rows than
+/// some words between which people look for nearness, but has fewer places.
+fn Common.for_close(c: Common, s: Segment) -> Common {
+    let n = c.words.find_index({ r => r.len() * 8 < s.docs.to_u64() }) ?? c.words.len()
+    let order: Vec<(u64, u64)> = [(if n > CLOSE_WORDS { c.words[i].uses(s) } else { 0 }, i) for i in 0..n]
+    order.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+    order.truncate(CLOSE_WORDS)
+    Common { words: [c.words[x.1] for x in order], names: [c.names[x.1].clone() for x in order] }
+}
+
+/// Whether it's worth it to store lists of near words. In a segment with little text all places are read fast enough.
+fn Segment.wants_close(s: Segment) -> bool { s.docs.to_u64() >= CLOSE_MINIMUM && s.ranking().tokens >= CLOSE_TEXT }
+
+/// A segment that a join takes rows from, if they stay together and it has the lists of all pairs.
+priv struct JoinedPart { segment: u64, first: u64, end: u64, pairs: Vec<u64> }
+
+/// The lists of a segment while they're made, one stretch after another.
+priv struct Making {
+    words: Vec<Rows>
+    sets: Vec<Union> = []
+    places: Vec<Places> = []
+    /// By two words, the number of their pair.
+    number: [u64; 16] = [0; 16]
+    pairs: u64
+    average: f32
+    /// What makes half the score, by length.
+    half: [f32; 256]
+    /// By pair and list, a bit for each row of the stretch.
+    bits: Vec<u64>
+    /// The first row of each block, and its codes by pair and list.
+    starts: Vec<u32> = []
+    ends: Vec<u32> = []
+    codes: Vec<u8> = []
+    best: Vec<f32>
+    table: std.bytes.Bytes = std.bytes.Bytes.new()
+    size: u64 = 0
+}
+
+priv fn Making.new(words: [Rows], s: Segment, average: f32) -> Making {
+    let pairs = words.len * (words.len - 1) / 2
+    let m = Making { words: words.to_vec(), pairs, average, half: length_factors(average), bits: Vec.filled<u64>(1024 * CLOSE_KINDS * pairs, 0), best: Vec.filled<f32>(CLOSE_KINDS * pairs, 0.0f32) }
+    for r in words {
+        let u = Union.new()
+        u.add(r)
+        u.ready(s)
+        m.sets.push(u)
+        m.places.push(Places.new())
+    }
+    let n = 0u64
+    for i in 0..words.len {
+        for j in i + 1..words.len {
+            m.number[CLOSE_WORDS * i + j] = n
+            m.number[CLOSE_WORDS * j + i] = n
+            n += 1
+        }
+    }
+    m
+}
+
+/// Begins a block, unless its rows fit into the one before.
+priv fn Making.block(mut m: Making, from: u32, end: u32, codes: [u8]) requires from < end {
+    let n = m.starts.len()
+    if n > 0 && m.ends[n - 1] == from && end - m.starts[n - 1] <= NEAR_ROWS {
+        m.ends[n - 1] = end
+        let at = m.codes.len() - codes.len
+        for i in 0..codes.len { m.codes[at + i] = std.num.max(m.codes[at + i], codes[i]) }
+        return
+    }
+    m.starts.push(from)
+    m.ends.push(end)
+    for c in codes { m.codes.push(c) }
+}
+
+/// Finds out from the places of the words how near they are in the rows `first..end` of the stretch from `from` on.
+priv fn Making.read(mut m: Making, s: Segment, norms: [u8], from: u32, first: u32, end: u32) {
+    let (among, some, once, twice) = (Vec.filled<u64>(1024, 0), Vec.filled<u64>(1024, 0), Vec.filled<u64>(1024, 0), Vec.filled<u64>(1024, 0))
+    fill_range(mut among, first, end)
+    for set in mut m.sets {
+        std.slice.fill(mut some, 0)
+        set.mark(s, from, among, mut some)
+        for i in 0..1024 { twice[i] |= once[i] & some[i]; once[i] |= some[i] }
+    }
+    for i in 0..1024 { twice[i] &= among[i] }
+    let rows: Vec<u32> = []
+    for i in 0..1024 {
+        let word = twice[i]
+        while word != 0 { rows.push(from + (64 * i + word.trailing_zeros()).to_u32()); word &= word - 1 }
+    }
+    for i in 0..m.sets.len() { m.sets[i].open_places(s, from, rows, mut m.places[i]) }
+    let (k, at) = (0u64, first)
+    let codes: Vec<u8> = []
+    while at < end {
+        let stop = std.num.min(end, at + NEAR_ROWS)
+        std.slice.fill(mut m.best, 0.0f32)
+        while k < rows.len() && rows[k] - from < stop { m.row(s, rows[k], from, norms[rows[k].to_u64()]); k += 1 }
+        codes.clear()
+        // A row says only at which distances it has more than nearer ones.
+        for i in 0..m.best.len() {
+            if i % CLOSE_KINDS != 0 { m.best[i] = std.num.max(m.best[i], m.best[i - 1]) }
+            codes.push(top_code(m.best[i].to_f64()))
+        }
+        m.block(at, stop, codes)
+        at = stop
+    }
+}
+
+priv fn fill_range(mut bits: [u64], first: u32, end: u32) requires bits.len() == 1024 && first <= end && end <= 65536 {
+    for i in 0..1024 {
+        let (lo, hi) = (std.num.max(first.to_u64(), 64 * i), std.num.min(end.to_u64(), 64 * i + 64))
+        if lo < hi { bits[i] |= (std.u64.MAX >> (64 - (hi - lo))) << (lo & 63) }
+    }
+}
+
+/// Goes through the places of all words in a row together. Those up to the last distance back stay in `at` and `which`.
+priv fn Making.row(mut m: Making, s: Segment, row: u32, from: u32, norm: u8) {
+    let n = m.words.len()
+    let next: [u64; 4] = [0; 4]
+    let (at, which): ([u32; 128], [u8; 128]) = ([0; 128], [0; 128])
+    let (first, last, field_end, touched) = (0u64, 0u64, 0u32, 0u64)
+    let counts: [u32; 48] = [0; 48]
+    for i in 0..n { m.places[i].look(s, row) }
+    while true {
+        let (here, word) = (std.u32.MAX, 0u64)
+        for i in 0..n { if next[i] < m.places[i].here.len() && m.places[i].here[next[i]] < here { here = m.places[i].here[next[i]]; word = i } }
+        if here == std.u32.MAX { break }
+        next[word] += 1
+        // Fields lie end to end, and nothing is near across a border.
+        if here >= field_end { field_end = s.field_bounds(row, here).1; first = last }
+        while first < last && at[first & 127] + FARTHEST < here { first += 1 }
+        for j in first..last {
+            let (distance, other) = (here - at[j & 127], which[j & 127].to_u64())
+            if distance == 0 || other == word { continue }
+            let pair = m.number[CLOSE_WORDS * word + other]
+            counts[CLOSE_KINDS * pair + KIND_OF[distance.to_u64()].to_u64()] += 1
+            touched |= 1u64 << pair
+        }
+        // Four words at each of seventeen places are the most there can be.
+        at[last & 127] = here
+        which[last & 127] = word.to_u8()
+        last += 1
+    }
+    let (word, bit, half) = ((row - from).to_u64() >> 6, 1u64 << (row & 63).to_u64(), m.half[norm.to_u64()])
+    while touched != 0 {
+        let pair = touched.trailing_zeros()
+        touched &= touched - 1
+        let sum = 0u32
+        for kind in 0..CLOSE_KINDS {
+            let n = counts[CLOSE_KINDS * pair + kind]
+            if n == 0 { continue }
+            if sum == 0 { m.bits[1024 * (CLOSE_KINDS * pair + kind) + word] |= bit }
+            sum += n
+            let ratio = sum.to_f32() / half
+            if ratio > m.best[CLOSE_KINDS * pair + kind] { m.best[CLOSE_KINDS * pair + kind] = ratio }
+        }
+    }
+}
+
+/// The first row of a segment whose number in a join is at least `number`.
+priv fn NewRows.first(r: NewRows, s: Segment, number: u64) -> u64 {
+    let (lo, hi) = (0u64, s.docs.to_u64())
+    if r.starts.is_empty() { return std.num.min(number.saturating_sub(r.base), hi) }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if r.number(s, mid.to_u32()) < number { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Takes what a joined segment knows of its rows that get into the stretch from `from` on. False if it's not to be trusted.
+priv fn Making.take(mut m: Making, s: Segment, numbers: NewRows, part: JoinedPart, from: u64) -> bool {
+    let l = CloseLists.open(s.attachment(CLOSE) ?? return false) ?? return false
+    let (first, end) = (numbers.first(s, from), numbers.first(s, from + 65536))
+    let stretch = first >> 16
+    let codes = Vec.filled<u8>(CLOSE_KINDS * m.pairs, 0)
+    while stretch << 16 < end {
+        let start = stretch << 16
+        // What's taken of this stretch, by its own rows.
+        let (lo, hi) = (std.num.max(first, start) - start, std.num.min(end - start, 65536))
+        let lists: Vec<CloseStretch> = []
+        for p in part.pairs { lists.push(l.stretch(p, stretch) ?? return false) }
+        for p in 0..m.pairs {
+            let at = lists[p].at
+            for kind in 0..CLOSE_KINDS {
+                let n = lists[p].counts[kind]
+                let to = 1024 * (CLOSE_KINDS * p + kind)
+                if n > 0 { move_rows(s, numbers, l.bytes, at, n, start, lo, hi, from, mut m.bits[to..to + 1024]) }
+                at += rows_size(n)
+            }
+        }
+        for b in 0..lists[0].blocks {
+            let (a, z) = (std.num.max(lists[0].first(l.bytes, b), lo), std.num.min(lists[0].first(l.bytes, b + 1), std.num.min(hi, s.docs.to_u64() - start)))
+            if a >= z { continue }
+            let last = (start + z - 1).to_u32()
+            let to = numbers.number(s, last) + (if s.alive(last) { 1 } else { 0 })
+            let begin = numbers.number(s, (start + a).to_u32())
+            // All its rows were removed.
+            if begin >= to { continue }
+            for p in 0..m.pairs { for kind in 0..CLOSE_KINDS { codes[CLOSE_KINDS * p + kind] = l.bytes[lists[p].end + kind * lists[p].blocks + b] } }
+            m.block((begin - from).to_u32(), (to - from).to_u32(), codes)
+        }
+        stretch += 1
+    }
+    true
+}
+
+/// Sets the bits of the rows `lo..hi` of a list at their new places.
+priv fn move_rows(s: Segment, numbers: NewRows, data: [u8], at: u64, n: u64, start: u64, lo: u64, hi: u64, from: u64, mut bits: [u64]) requires bits.len() == 1024 {
+    let intact = numbers.starts.is_empty()
+    // A stretch higher, since the rows before `lo` would come before the first one.
+    let shift = if intact { 65536 + start + numbers.base - from } else { 0 }
+    if n < 4096 {
+        for i in 0..n {
+            let row = std.bytes.load_u16_le(data, at + 2 * i).to_u64()
+            if row < lo || row >= hi { continue }
+            let to = if intact { row + shift - 65536 } else {
+                let own = (start + row).to_u32()
+                if !s.alive(own) { continue }
+                numbers.number(s, own) - from
+            }
+            bits[to >> 6] |= 1u64 << (to & 63)
+        }
+        return
+    }
+    for i in lo >> 6..(hi + 63) >> 6 {
+        let word = std.bytes.load_u64_le(data, at + 8 * i)
+        if i == lo >> 6 { word &= std.u64.MAX << (lo & 63) }
+        if hi < 64 * i + 64 { word &= (1u64 << (hi & 63)) - 1 }
+        if word == 0 { continue }
+        if intact {
+            let to = 64 * i + shift
+            let (j, k) = (to >> 6, to & 63)
+            if j >= 1024 && j < 2048 { bits[j - 1024] |= word << k }
+            if k > 0 && j >= 1023 && j < 2047 { bits[j - 1023] |= word >> (64 - k) }
+            continue
+        }
+        if s.has_deletions() { word &= ~s.removed().word((start >> 6) + i) }
+        while word != 0 {
+            let to = numbers.number(s, (start + 64 * i + word.trailing_zeros()).to_u32()) - from
+            bits[to >> 6] |= 1u64 << (to & 63)
+            word &= word - 1
+        }
+    }
+}
+
+/// Ends a stretch and adds its bytes.
+priv fn Making.finish(mut m: Making, mut out: std.bytes.Bytes) {
+    let (start, blocks, width) = (out.len(), m.starts.len(), CLOSE_KINDS * m.pairs)
+    m.table.push_u64_le(m.size)
+    m.table.push_u32_le(blocks.to_u32())
+    for row in m.starts { out.push_u16_le(row.to_u16()) }
+    for p in 0..m.pairs {
+        let whole = 1024 * (CLOSE_KINDS * p + UP_TO_THREE)
+        for before in 1..UP_TO_THREE + 1 { for i in 0..1024 { m.bits[whole + i] |= m.bits[whole + i - 1024 * before] } }
+        m.table.push_u32_le((out.len() - start).to_u32())
+        for kind in 0..CLOSE_KINDS {
+            let bits: [u64] = m.bits[1024 * (CLOSE_KINDS * p + kind)..1024 * (CLOSE_KINDS * p + kind + 1)]
+            let n = 0u64
+            for word in bits { n += word.popcount() }
+            m.table.push_u32_le(n.to_u32())
+            if n >= 4096 { for word in bits { out.push_u64_le(word) }; continue }
+            if n == 0 { continue }
+            for i in 0..1024 {
+                let word = bits[i]
+                while word != 0 { out.push_u16_le((64 * i + word.trailing_zeros()).to_u16()); word &= word - 1 }
+            }
+        }
+        for kind in 0..CLOSE_KINDS { for b in 0..blocks { out.push_byte(m.codes[width * b + CLOSE_KINDS * p + kind]) } }
+    }
+    m.size += out.len() - start
+    std.slice.fill(mut m.bits, 0)
+    m.starts.clear()
+    m.ends.clear()
+    m.codes.clear()
+}
+
+/// Makes the lists of a segment and gives them to `emit` a stretch at a time. What a join's `segments` know already is taken from them.
+/// Nothing is made without two words that are in an eighth of the rows. False if it was told to stop.
+fn write_close(s: Segment, common: Common, segments: [Segment], numbers: [NewRows], pending: || -> bool, emit: (std.bytes.Bytes) -> bool) -> bool fails { Error } {
+    let chosen = common.for_close(s)
+    let words = chosen.words.len()
+    if words < 2 { return true }
+    let ranking = s.ranking()
+    let average = (ranking.tokens.to_f64() / std.num.max(ranking.filled, 1).to_f64()).to_f32()
+    let parts: Vec<JoinedPart> = []
+    for i in 0..segments.len {
+        if numbers[i].mixed || segments[i].docs == 0 { continue }
+        let some = known_pairs(segments[i], chosen.names) ?? continue
+        let last = segments[i].docs - 1
+        let end = numbers[i].number(segments[i], last) + (if segments[i].alive(last) { 1 } else { 0 })
+        parts.push(JoinedPart { segment: i, first: numbers[i].number(segments[i], 0), end, pairs: move some })
+    }
+    // With a smaller average than its own a segment's codes are never too low.
+    for i in 0..parts.len() {
+        let own = segments[parts[i].segment].close_average()
+        average = if i == 0 { own } else { std.num.min(average, own) }
+    }
+    let m = Making.new(chosen.words, s, average)
+    let out = std.bytes.Bytes.new()
+    let docs = s.docs.to_u64()
+    for stretch in 0..(docs + 65535) >> 16 {
+        if pending() { return false }
+        let from = stretch << 16
+        let (at, end) = (from, std.num.min(from + 65536, docs))
+        for part in parts {
+            if part.end <= at || part.first >= end || part.first >= part.end { continue }
+            if part.first > at { m.read(s, ranking.norms, from.to_u32(), (at - from).to_u32(), (part.first - from).to_u32()) }
+            if !m.take(segments[part.segment], numbers[part.segment], part, from) { fail damaged("near words") }
+            at = std.num.min(part.end, end)
+        }
+        if at < end { m.read(s, ranking.norms, from.to_u32(), (at - from).to_u32(), (end - from).to_u32()) }
+        out.clear()
+        m.finish(mut out)
+        if !emit(out) { return false }
+    }
+    out.clear()
+    let table = m.size
+    out.push_bytes(m.table)
+    for i in 0..words { for j in i + 1..words { out.push_u64_le(m.words[i].place()); out.push_u64_le(m.words[j].place()) } }
+    out.push_u64_le(table)
+    out.push_u32_le(m.average.to_bits())
+    out.push_u32_le(m.pairs.to_u32())
+    out.push_u32_le(((docs + 65535) >> 16).to_u32())
+    out.push_u32_le(1)
+    emit(out)
+}
+
+/// Which pairs of a segment's lists the pairs of these words are, if it has them all.
+priv fn known_pairs(s: Segment, names: [Vec<u8>]) -> Option<Vec<u64>> {
+    let l = CloseLists.open(s.attachment(CLOSE) ?? return .None) ?? return .None
+    let places: Vec<u64> = []
+    for name in names { places.push((s.rows(name) ?? return .None).place()) }
+    let pairs: Vec<u64> = []
+    for i in 0..places.len() { for j in i + 1..places.len() { pairs.push(l.find(places[i], places[j]) ?? return .None) } }
+    .Some(move pairs)
+}
+
+/// The lists of a segment that's still in memory.
+fn close_lists(s: Segment, common: Common) -> std.bytes.Bytes fails { Error } {
+    let all = std.bytes.Bytes.new()
+    let _ = write_close(s, common, [], [], { => false }) { some => all.push_bytes(some); true }?
+    all
+}
+
+/// Writes the lists of a join right behind what its file has already. Returns false if it was told to stop.
+fn Output.close(mut o: Output, s: Segment, common: Common, segments: [Segment], numbers: [NewRows], pending: || -> bool) -> bool needs { std.sys.Fs } fails { Error } {
+    let failed: Option<Error> = .None
+    let whole = write_close(s, common, segments, numbers, pending) { some =>
+        if (try o.write(some)) is .Err(e) { failed = .Some(e) }
+        failed.is_none()
+    }?
+    if failed is .Some(e) { fail e.clone() }
+    whole
+}
