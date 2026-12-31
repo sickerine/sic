@@ -3,8 +3,9 @@
 
     everyday.py MEILISEARCH SIC PAPERS [PART ...] [--seed N] [--out FOLDER]
 
-PAPERS has an OpenAlex work per line, as bench/openalex.py writes them. Two Meilisearch get the same requests. An answer only
-counts as different if both Meilisearch give the same one, twice, and sic another. Without PART it does all of them:
+PAPERS has an OpenAlex work per line, as `bench/openalex.py --first 20000 FOLDER` writes them. Shop, csv, hurry, tasks and
+meaning don't read it, so it may be `-` for them. Two Meilisearch get the same requests. An answer only counts as different if
+both Meilisearch give the same one, twice, and sic another. Without PART it does all of them:
 
     languages   papers in all languages in one index with default settings
     shop        products with filters, facets, sorting, pages and what InstantSearch sends, and again after prices and stock changed
@@ -38,10 +39,28 @@ def clean(value):
 
 def digit(one, two):
     """Meilisearch reads some numbers with a mistake in the last digit, see not-tested.md."""
+    if isinstance(one, str) and isinstance(two, str):
+        one, two = (re.sub(r"</?\w+[^>]*>|__/?ais-highlight__", "", x) for x in (one, two))
     if isinstance(one, str) and isinstance(two, str) and re.fullmatch(r"-?\d+\.\d{10,}", one) and re.fullmatch(r"-?\d+\.\d{10,}", two):
         # As marked and cut fields have them.
         one, two = float(one), float(two)
     return isinstance(one, float) and isinstance(two, float) and abs(one - two) <= 1e-15 * max(abs(one), abs(two))
+
+
+def level(real, ours, near):
+    """Our hits in Meilisearch's order, as far as only the last bits of a score decide about it. They also decide who is left out at the
+    beginning and the end of a page."""
+    if not all(isinstance(h, dict) and "_rankingScore" in h for h in [*real, *ours]) or any(a["_rankingScore"] < b["_rankingScore"] for a, b in zip(ours, ours[1:])):
+        return ours
+    close, left, found = lambda a, b: abs(a["_rankingScore"] - b["_rankingScore"]) <= near, list(ours), []
+    for hit in real:
+        edge = close(hit, real[0]) or close(hit, real[-1])
+        same = next((h for h in left if h["id"] == hit["id"]), None) or edge and next((h for h in left if close(h, hit) and all(h["id"] != x["id"] for x in real)), None)
+        if not same or not close(same, hit):
+            return ours
+        left.remove(same)
+        found.append(same if same["id"] == hit["id"] else hit)
+    return found + left
 
 
 class Server:
@@ -105,7 +124,8 @@ class Part:
         self.count["asked"] += 1
         self.note(real)
         alone = re.fullmatch(r"/indexes/(\w+)/search", path) if method == "POST" and not self.near else None
-        self.judge(real, ours, lambda: (get(b), get(a)), renewed=lambda: [get(s) for s in self.renewed(alone[1], a)] if alone else [], about={"method": method, "path": path, "body": body, **{k: str(v) for k, v in more.items()}})
+        wide = lambda: clean(a.send(method, path, {**{k: v for k, v in body.items() if k not in ("page", "hitsPerPage")}, "offset": 0, "limit": 1000}, **more)[2]) if self.near and method == "POST" else None
+        self.judge(real, ours, lambda: (get(b), get(a)), wide=wide, renewed=lambda: [get(s) for s in self.renewed(alone[1], a)] if alone else [], about={"method": method, "path": path, "body": body, **{k: str(v) for k, v in more.items()}})
         return real[2]
 
     def note(self, real):
@@ -138,9 +158,26 @@ class Part:
             self.new = (state, servers)
         return self.new[1]
 
-    def judge(self, real, ours, again, about, renewed=lambda: []):
-        if isinstance(real, list):
-            ours = [*ours[:2], untie(real[2], ours[2])] if len(real) == 3 else ours
+    def fit(self, real, ours):
+        """Our answer, with Meilisearch's choice wherever equals can be chosen from."""
+        if not isinstance(real, list) or len(real) != 3:
+            return ours
+        body = untie(real[2], ours[2])
+        if self.near and "hits" in real[2] and "hits" in body:
+            body = {**body, "hits": level(real[2]["hits"], body["hits"], self.near)}
+        return [*ours[:2], body]
+
+    def missed(self, real, ours, wide):
+        """Whether Meilisearch only lacks hits that it finds itself when it's asked for a thousand. Its search for the nearest goes through a
+        graph and can miss some, see not-tested.md."""
+        if real[0] != 200 or ours[0] != 200 or not wide or {at.split("[")[1].split(".")[-1] for at, *_ in differences(real, ours, 1e-12)} != {"hits"}:
+            return False
+        hits, all_ = ours[2]["hits"], [h["id"] for h in wide["hits"]]
+        first = all_.index(hits[0]["id"]) if hits and hits[0]["id"] in all_ else None
+        return first is not None and not differences(wide["hits"][first : first + len(hits)], level(wide["hits"][first : first + len(hits)], hits, self.near), self.near)
+
+    def judge(self, real, said, again, about, renewed=lambda: [], wide=lambda: None):
+        ours = self.fit(real, said)
         differ = differences(real, ours, 1e-12)
         if not differ:
             self.count["same"] += 1
@@ -154,15 +191,17 @@ class Part:
         others, new = again(), []
         if any(differences(real, other, 1e-12) for other in others):
             kind = "Meilisearch wavers"
-        elif (new := renewed()) and not differences(new[0], ours, 1e-12):
+        elif (new := renewed()) and not differences(new[0], self.fit(new[0], said), 1e-12):
             # It keeps some of what words once began with, see not-tested.md.
             kind = "Meilisearch right only in a new index"
+        elif self.missed(real, ours, wide()):
+            kind = "Meilisearch misses one of the nearest"
         else:
             kind = "DIFFERENT"
         differ = [d for d in differ if not digit(d[1], d[2])]
         self.count[kind] += 1
         self.found.append({"part": self.name, "kind": kind, "asked": about, "differ": [[at, str(x)[:300], str(y)[:300]] for at, x, y in differ[:12]], "places": len(differ), "real": str(real)[:6000], "sic": str(ours)[:6000],
-                           **({"a new sic says the same": not differences(ours, new[1], 1e-12), "a new Meilisearch and a new sic": [[at, str(x)[:200], str(y)[:200]] for at, x, y in differences(new[0], new[1], 1e-12)[:6]]} if new else {})})
+                           **({"a new sic says the same": not differences(new[1], self.fit(new[1], said), 1e-12), "a new Meilisearch and a new sic": [[at, str(x)[:200], str(y)[:200]] for at, x, y in differences(new[0], self.fit(new[0], new[1]), 1e-12)[:6]]} if new else {})})
 
     def write(self, method, path, body=None, wait=True, sure=False, **more):
         """Sends a write to all, and compares the task it becomes. Without wait only its number counts. If it's sure, Meilisearch has to do it."""
@@ -817,7 +856,7 @@ def meaning(options):
                 body["vector"] = vector(f"{body['q']} please")
             p.ask("POST", "/indexes/shop/search", {**body, "showRankingScore": True, **r.choice([{}, {}, {"retrieveVectors": True, "limit": 3}])})
             if r.random() < .2:
-                p.ask("POST", "/indexes/shop/similar", {"id": r.randrange(700), "embedder": r.choice(["service", "own"]), "limit": 8, **r.choice([{}, {"filter": "price < 100"}, {"showRankingScore": True}])})
+                p.ask("POST", "/indexes/shop/similar", {"id": r.randrange(700), "embedder": r.choice(["service", "own"]), "limit": 8, "showRankingScore": True, **r.choice([{}, {"filter": "price < 100"}])})
     look(500)
     p.write("PUT", "/indexes/shop/documents", [{"id": i, "price": 5} for i in range(0, 200, 3)])
     p.write("PUT", "/indexes/shop/documents", [{"id": i, "title": f"{BRANDS[i % 9]} umbrella"} for i in range(0, 100, 7)])
@@ -842,7 +881,7 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--out", type=Path, help="gets PART.json with every answer that differs")
     options = parser.parse_args()
-    bad = 0
+    asked = bad = 0
     for name in options.parts or PARTS:
         began = time.monotonic()
         p = PARTS[name](options)
@@ -854,7 +893,9 @@ def main():
         if options.out:
             options.out.mkdir(exist_ok=True)
             (options.out / f"{name}.json").write_text(json.dumps(p.found, indent=1, ensure_ascii=False))
-        bad += p.count["DIFFERENT"]
+        asked += p.count["asked"]
+        bad += p.count["DIFFERENT"] + p.count[f"BREAKDOWNS of {options.sic.name}"]
+    print(f"{asked} questions on {len(options.parts or PARTS)} everyday uses, {bad} differ")
     sys.exit(bad > 0)
 
 
