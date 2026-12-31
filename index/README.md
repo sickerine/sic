@@ -176,6 +176,7 @@ s.typo_postings(word: str, prefix: bool, max: u8, numbers: bool = true) -> Posti
 s.postings(word: str) -> Postings
 s.union(words: [str]) -> Postings
 s.prefix_postings(word: str, numbers: bool = true, how: Extensions = .Stored) -> Postings
+s.initial_extensions(word: str, field: u16) -> Option<Postings>
 s.opening_minimum() -> u64
 s.prefix_use(word: str, earlier: u64, common: () -> bool) -> Extensions
 s.positions(word: str, doc: u32) -> Vec<Position>
@@ -225,6 +226,11 @@ to rule out the indexed prefix. `prefix_postings` includes the exact word and av
 spellings. With `tagged`, the literal gets 0 and every extension gets 1. `adjacent` counts
 live documents containing the two words in order one position apart. In attribute mode
 it only requires both words to occur in one field. Counting stops at `limit`.
+
+For a word of at least two letters, `initial_extensions` returns the proper extensions
+of its first letter if every segment has their bitmap for the given field. These
+include the word itself and all its completions. Use the bitmap to rule out rows
+before looking for the word in that field.
 
 A short beginning can have so many words that looking into each of their lists takes most of a search. In a segment where those are
 more than 3 MB they're laid out by document once for all searches that run at the moment ([commons.blood](commons.blood),
