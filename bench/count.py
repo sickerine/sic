@@ -22,6 +22,9 @@ MARK = 2
 MARKS = {"load": 1}
 # Once there was no task for so many seconds the server writes its log anew, which would count for the searches of that moment.
 QUIET = 5
+# Loaded one file after the other, each joined before the next. How many files go into one batch depends on time, and as this set has
+# many small ones, loads of the same build were up to a third apart.
+IN_TURN = {"changes"}
 YEARS = {"openalex": "publication_year", "changes": "year"}
 # How many documents go into the index `whole`. Papers have about 50 fields.
 WHOLE = {"openalex": 4000, "changes": 10_000}
@@ -82,7 +85,7 @@ def others(name, files, asked, chance):
     }
 
 
-def run(server, plan, files, asked, whole, late):
+def run(server, plan, files, asked, whole, late, in_turn):
     """Instructions and cycles of each part, and the bytes on disk and in memory."""
     counters = [(opened(e, True), opened(e, False)) for e in EVENTS]
     found = {}
@@ -120,6 +123,9 @@ def run(server, plan, files, asked, whole, late):
             with open(file, "rb") as body:
                 task = client.ask("POST", "/indexes/docs/documents" + ("/delete-batch" if file.endswith(".delete.json") else ""), body,
                                   "application/json" if file.endswith(".json") else "application/x-ndjson")
+            if in_turn:
+                client.wait(task["taskUid"])
+                settled()
         client.wait(task["taskUid"])
         time.sleep(QUIET)
         note("load", before, settled())
@@ -180,7 +186,7 @@ def compared(servers, name, data, processors):
     sides = ([], [])
     for i in range(ROUNDS):
         for side in (0, 1) if i % 2 == 0 else (1, 0):
-            sides[side].append(run(servers[side], plan, files, asked, whole, late))
+            sides[side].append(run(servers[side], plan, files, asked, whole, late, name in IN_TURN))
     rows, worse, spread = {}, [], (0, "")
     for kind, values in sides[0][0].items():
         was, now = ([min(r[kind][i] for r in side) for i in range(len(values))] for side in sides)

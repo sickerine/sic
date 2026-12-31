@@ -60,6 +60,22 @@ class KnownDifferences(unittest.TestCase):
             self.assertEqual(bool(known([edit, fetch], missing)), dropped)
             self.assertIsNone(known([edit, fetch], [("body.total", 0, 1)]))
 
+    def test_documents_deleted_by_an_area(self):
+        def put(field, shape):
+            return {"method": "PUT", "path": "/indexes/a/documents", "body": [{"id": 1, field: shape}]}
+
+        def delete(text):
+            return {"method": "POST", "path": "/indexes/a/documents/delete", "body": {"filter": [[text]]}}
+
+        shape, place = put("_geojson", {"type": "Point", "coordinates": [2, 3.75]}), put("_geo", {"lat": 3.75, "lng": 2})
+        area, other = delete("_geoBoundingBox([4., .5], [.5, 5])"), delete("id = 1")
+        ask = {"method": "POST", "path": "/indexes/a/search", "body": {}}
+        missing = [("body.hits[0]", "<missing>", {"id": 1}), ("body.estimatedTotalHits", 0, 1)]
+        self.assertIsNotNone(known([shape, area, ask], missing))
+        for steps in ([shape, other, ask], [place, area, ask], [area, ask], [shape, ask]):
+            self.assertIsNone(known(steps, missing))
+        self.assertIsNone(known([shape, area, ask], [("status", 200, 500)]))
+
     def test_scores_are_compared_even_after_enabling_attribute_proximity(self):
         change = {"method": "PATCH", "path": "/indexes/a/settings", "body": {"proximityPrecision": "byAttribute"}}
         for q in ("red", "red reed red"):

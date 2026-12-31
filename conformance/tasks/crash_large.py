@@ -172,7 +172,7 @@ class Run:
             cpu = sum(cpu_time(pid) for pid in self.pids())
             if last is None or now != last[0] or cpu - last[1] > 0.02:
                 m = self.manifest()
-                state = (m["trained_for"], len(m["pieces"]))
+                state = (newest_model(m), len(m["pieces"]))
                 if not steps or steps[-1][1] != state:
                     steps.append((time.monotonic(), state))
                 last, since = (now, cpu), time.monotonic()
@@ -212,6 +212,11 @@ def cpu_time(pid):
 def halves(folder):
     """The files that are half written."""
     return sorted(p.name.split(".blood-tmp-")[0].lstrip(".") for p in (folder / "data/indexes").glob("*/.*") if ".blood-tmp-" in p.name)
+
+
+def newest_model(manifest):
+    """The number of the model that was learned last."""
+    return max((a["id"] for a in manifest["assets"] if a["name"] is None and a.get("owner") is None), default=0)
 
 
 def unfinished(folder):
@@ -330,9 +335,9 @@ def main():
             time.sleep(r.random() * 1.5)
         else:
             # A folder that was just copied can take less time than the first one.
-            model = run.manifest()["trained_for"]
+            model = newest_model(run.manifest())
             until = time.monotonic() + (r.random() * learned if kind == "learning" else run.server.PATIENCE)
-            while learned and run.manifest()["trained_for"] == model and time.monotonic() < until:
+            while learned and newest_model(run.manifest()) == model and time.monotonic() < until:
                 time.sleep(0.002)
             if kind == "joining":
                 time.sleep(r.random() * (joined - learned) / 2)
@@ -348,7 +353,7 @@ def main():
         run.count()
         run.left_over()
         after = run.manifest()
-        note = f", killed at {before['trained_for']} learned and {len(before['pieces'])} segments {cut}, in the end {after['trained_for']} and {len(after['pieces'])}"
+        note = f", killed with model {newest_model(before)} and {len(before['pieces'])} segments {cut}, in the end {newest_model(after)} and {len(after['pieces'])}"
         if changed and len(run.finished) != len(finished) + 1:
             run.wrong.append("the change isn't done")
         bad += report(n, kind, run, took, note)

@@ -96,7 +96,8 @@ priv fn Plan.listed_pairs(p: Plan, disk: sic.index.Snapshot, f: Form) -> Vec<(u6
 /// field and at the start of any. `best` are the rules that tell so.
 fn Search.phrase_hits<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q: Query, disk: sic.index.Snapshot,
     p: Plan, k: u64, best: Option<(u64, u64)>, trial: bool) -> Top {
-    let form: view Form = job.plan.terms[0].forms[0]
+    let t: view Term = job.plan.terms[0]
+    let form: view Form = t.forms[0]
     let top = Top {}
     let steps = 0u64
     let base = Candidate { doc: 0 }
@@ -108,6 +109,9 @@ fn Search.phrase_hits<S: ?Discard + Source>(job: Search, s: S, settings: Setting
     }
     let literal = job.initial.literal(job.plan)
     if sort != MOST_RULES || literal.words.is_empty() || !settings.position { exact = MOST_RULES }
+    // Whether the first word alone decides what a row costs but for exactness, and if it `opens` the literal, that too for rows that don't start with it.
+    let plain = t.forms.len() == 1 && t.places_only.is_empty() && form.words[0] != GAP && !settings.fields.is_empty()
+    let opens = literal.words.is_empty() || !settings.position || literal.words[0] == form.words[0] && literal.positions[0] == 0
     let order = [i for i in 0..p.cursors.len()]
     order.sort_by { i, j => p.cursors[i].df().cmp(p.cursors[j].df()) }
     let first = 64 * std.num.max(k, 16)
@@ -149,6 +153,7 @@ fn Search.phrase_hits<S: ?Discard + Source>(job: Search, s: S, settings: Setting
             if full && top.count >= settings.maximum { return top }
         }
         let (narrowed, sized) = (false, false)
+        let crowded = plain && form.crowds(p, disk, w)
         while bits.any({ x => x != 0 }) {
             // Every match counts up to the cap. After that only rows that can still get on the page matter.
             let whole = false
@@ -168,8 +173,32 @@ fn Search.phrase_hits<S: ?Discard + Source>(job: Search, s: S, settings: Setting
             if stretch < 65536 { rest = part(mut bits, stretch) }
             for mask in bits { seen += mask.popcount() }
             if whole { literal.only_whole(p, disk, w, mut fields, sized, mut bits) }
-            spots.read(p, disk, w, bits)
-            spots.follow(form.words, w, mut bits)
+            let openings: Vec<Opening> = []
+            if crowded {
+                // What a row costs is known from its first word, so once all are counted few have to be looked at.
+                let late = k != 0 && top.count >= settings.maximum && sort == MOST_RULES && top.best.len() == k
+                if late {
+                    openings = t.openings(p.cursors[form.words[0]], disk, settings, q, w, bits)
+                    for x in openings {
+                        if before(s, job.order, sort, x.candidate(base, job.order, x.starts || !opens), top.best[k - 1]) { continue }
+                        let row = (x.id - w.start).to_u64()
+                        bits[row >> 6] &= ~(1u64 << (row & 63))
+                    }
+                }
+                form.keep_near(p, disk, w, mut bits)
+                if !late && k != 0 { openings = t.openings(p.cursors[form.words[0]], disk, settings, q, w, bits) }
+                // Only a row that starts with the words can be exact, and then it takes all of their places.
+                let some = Vec.filled<u64>(bits.len(), 0)
+                for x in openings {
+                    let row = (x.id - w.start).to_u64()
+                    if x.starts || !opens { some[row >> 6] |= bits[row >> 6] & (1u64 << (row & 63)) }
+                }
+                spots.read(p, disk, w, some)
+            } else {
+                spots.read(p, disk, w, bits)
+                spots.follow(form.words, w, mut bits)
+            }
+            let next = 0u64
             for j in 0..bits.len() {
                 let mask = bits[j]
                 while mask != 0 {
@@ -182,6 +211,20 @@ fn Search.phrase_hits<S: ?Discard + Source>(job: Search, s: S, settings: Setting
                     let id = w.start + (64 * j + bit).to_u32()
                     // Most rows only count: they come after a full page of the best, or don't begin the best field when only these get on it.
                     let full = k == 0 || sort == MOST_RULES && top.best.len() == k && top.best[k - 1].costs == base.costs
+                    if crowded {
+                        top.count += 1
+                        if full { continue }
+                        while openings[next].id != id { next += 1 }
+                        let x: view Opening = openings[next]
+                        if (trial || top.begins(k, best)) && !(x.inside && x.starts) { continue }
+                        let c = x.candidate(base, job.order, false)
+                        if x.starts || !opens {
+                            spots.fill(disk, id, mut d)
+                            for i in 0..job.order.len() { if job.order[i] == "exactness" { c.costs[i] = exact_cost(s, d, literal, settings, q).to_u32() } }
+                        }
+                        top.offer(s, job.order, sort, k, c)
+                        continue
+                    }
                     if !full && (trial || top.begins(k, best)) { full = !spots.begin(form.words[0], disk, id, settings.fields[0]) }
                     if full && pair {
                         if spots.together(disk, id) { top.count += 1 }
@@ -216,6 +259,79 @@ fn Search.phrase_hits<S: ?Discard + Source>(job: Search, s: S, settings: Setting
 fn Top.begins(top: Top, k: u64, best: Option<(u64, u64)>) -> bool {
     let .Some((field, position)) = best else { return false }
     top.best.len() == k && top.best[k - 1].costs[field] == 0 && top.best[k - 1].costs[position] == 0
+}
+
+/// The words of a phrase, each once, and those pairs in a slice of three that have to be near each other.
+priv fn Form.near_pairs(f: Form) -> (Vec<u64>, Vec<sic.index.Nearby>) {
+    let (words, pairs): (Vec<u64>, Vec<sic.index.Nearby>) = ([], [])
+    let at: Vec<u64> = []
+    for i in f.words {
+        let n = 0u64
+        while n < words.len() && words[n] != i { n += 1 }
+        if i != GAP && n == words.len() { words.push(i) }
+        at.push(n)
+    }
+    for i in 0..f.words.len() {
+        for j in i + 1..std.num.min(i + 3, f.words.len()) {
+            if f.words[i] != GAP && f.words[j] != GAP { pairs.push(sic.index.Nearby { left: at[i], right: at[j], reach: (j - i).to_u32() }) }
+        }
+    }
+    (move words, move pairs)
+}
+
+/// Whether rows have some of its words so often that it's quicker to go through one after the other, each up to the first match.
+fn Form.crowds(f: Form, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window) -> bool { disk.crowded(p.cursors, f.near_pairs().0, w) }
+
+/// Leaves the rows where each pair of words in a slice of three is at its distance or nearer, whichever occurrences that takes.
+fn Form.keep_near(f: Form, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut bits: Vec<u64>) {
+    let (words, pairs) = f.near_pairs()
+    if words.is_empty() { return }
+    disk.keep_near(p.cursors, words, pairs, w, mut bits)
+}
+
+// What a row costs for the places of a phrase's first word alone.
+priv struct Opening {
+    id: u32
+    weight: u64 = GAP
+    place: u64 = GAP
+    /// Whether it's in the best field, and at the start of any.
+    inside: bool = false
+    starts: bool = false
+}
+
+/// The rows with this word, in order.
+priv fn Term.openings(t: Term, word: sic.index.Postings, disk: sic.index.Snapshot, settings: Settings, q: Query, w: sic.index.Window, bits: [u64]) -> Vec<Opening> {
+    let out: Vec<Opening> = []
+    let sorted = true
+    word.openings(disk, w, bits, std.num.min(t.start, 65535).to_u16()) { id, field, at =>
+        if out.is_empty() || out[out.len() - 1].id != id {
+            if !out.is_empty() && out[out.len() - 1].id > id { sorted = false }
+            out.push(Opening { id })
+        }
+        let i = out.len() - 1
+        out[i].place = std.num.min(out[i].place, position_cost(t, at.to_u64()))
+        if at == 0 { out[i].starts = true }
+        if field == settings.fields[0] { out[i].inside = true }
+        if allowed(q, field) {
+            for k in 0..settings.fields.len() {
+                if settings.fields[k] == field { out[i].weight = std.num.min(out[i].weight, settings.weight(k) * t.size); break }
+            }
+        }
+    }
+    if !sorted { out.sort_unstable_by { a, b => a.id.cmp(b.id) } }
+    out
+}
+
+/// What it costs by all rules, at the least for exactness if it `starts` a field.
+priv fn Opening.candidate(x: Opening, base: Candidate, order: [str], starts: bool) -> Candidate {
+    let c = base
+    c.doc = x.id
+    for i in 0..order.len {
+        if order[i] == "exactness" { c.costs[i] = if starts { 0 } else { 2 } }
+        if order[i] == "attributeRank" { c.costs[i] = x.weight.to_u32() }
+        if order[i] == "wordPosition" { c.costs[i] = x.place.to_u32() }
+    }
+    c
 }
 
 // Where the words of a phrase are in some rows.

@@ -11,6 +11,8 @@ linear struct Pool {
     recent: Recent = Recent {}
     idle: Vec<Generation>
     old: Vec<Generation> = []
+    check_after: u64 = 0
+    events: Option<u64> = .None
     checked: Vec<Checked>
     // The manifest on disk is an older one, or there's none yet, and segments that were never synced.
     behind: bool = false
@@ -33,6 +35,12 @@ linear struct Pool {
     separate: bool = false
     // Files of a large commit are safe, but only the log names them. Those that the manifest on disk names have to stay.
     large: bool = false
+    // A join beside the writer has replaced files that the manifest on disk names. They only take room.
+    replaced: bool = false
+    // The number of a file that a join beside the writer makes, which no manifest names yet.
+    aside: Option<u64> = .None
+    // The segments that it takes. They get no new columns meanwhile, for the join would be in vain.
+    joined: Vec<u64> = []
     // The generation of this state as the owner's log or a manifest that's safe has it, if one does. The next record builds on it.
     told: Option<u64> = .None
     spare: Vec<Spare> = []
@@ -61,13 +69,14 @@ pub linear struct Store {
     priv stops: Shared<std.sync.Atomic<u64>>
     // What new columns take in memory, of this index and all others that share it.
     priv holding: Shared<Mutex<Holding>>
+    priv commons: Shared<Mutex<Commons>>
     // Whether small commits are left to the owner's log.
     logged: bool = false
     hints: Option<std.sync.Sink<Upcoming>> = .None
     /// From how many documents on joins learn. Tests set it lower.
     large_join: u64 = LARGE_JOIN
     // Group short prefixes only above this many live rows. Tests set it lower.
-    group_after: u64 = 1048576
+    pub group_after: u64 = 1048576
 }
 
 /// A stable view of a whole generation, including its settings and deletions.
@@ -78,6 +87,8 @@ pub linear struct Snapshot {
     opened: Shared<Mutex<Openings>>
     // Held by whoever lays them out.
     opening: Shared<Mutex<bool>> = Shared.new_mutex(false)
+    // What all searches lay out together.
+    commons: Shared<Mutex<Commons>>
     hints: Option<std.sync.Sink<Upcoming>> = .None
     // 1 once the current search had to wait for pages that weren't in memory, 3 if so many were missing that `Ahead.empty` holds,
     // 4 more once the edits and cuts of its words were asked for, and 8 more while the positions of all words are asked for at once.
@@ -88,7 +99,12 @@ pub linear struct Snapshot {
     pub lengths: u32 = LENGTHS
     /// Of two halves of a word that more rows have, the common rows aren't looked for ahead of the search. Tests set it lower.
     many: u64 = 32768
-    group_after: u64
+    pub group_after: u64
+    // The lists of a beginning that take more bytes are laid out for all searches together. Tests set it lower.
+    pub alone: u64 = MOST_OPENED
+    // Looking into a list costs something in every window, and laying it out for every row. So longer ones are only laid out if they have
+    // at most so many rows for each window. Tests set it higher.
+    rows_a_window: u64 = 1
     /// From how many windows on it can pay to look at the values of a sort before the words. Tests take fewer.
     pub values_from: u64 = 8
 }
@@ -144,13 +160,13 @@ pub fn Store.open(dir: str) -> Store needs { std.sys.Fs } fails { Error } {
     pool.install(move state)
     Store {
         dir: dir.clone(), pool: Shared.new_mutex(move pool)
-        writer: Shared.new_mutex(Carried {}), stops: Shared.new_atomic<u64>(0), holding: Holding.new()
+        writer: Shared.new_mutex(Carried {}), stops: Shared.new_atomic<u64>(0), holding: Holding.new(), commons: Commons.new(Holding.new(COMMONS))
     }
 }
 
 /// Gives another worker a handle on the same index.
 pub fn Store.share(s: Store) -> Store {
-    Store { dir: s.dir.clone(), pool: s.pool.share(), writer: s.writer.share(), stops: s.stops.share(), holding: s.holding.share(), logged: s.logged, hints: share_sink(s.hints), large_join: s.large_join, group_after: s.group_after }
+    Store { dir: s.dir.clone(), pool: s.pool.share(), writer: s.writer.share(), stops: s.stops.share(), holding: s.holding.share(), commons: s.commons.share(), logged: s.logged, hints: share_sink(s.hints), large_join: s.large_join, group_after: s.group_after }
 }
 
 /// Gives the sole writer of a logged index a separate pool for a change of settings.
@@ -160,20 +176,23 @@ pub fn Store.separate(s: Store) -> Store {
         Pool {
             info: p.info.clone(), full: p.share_rows(), checked: share_checked(p.checked), idle: [], separate: true
             behind: p.behind, saved: p.saved, named: p.named, unsynced: p.unsynced.clone(), lost: p.lost, failed: p.failed
-            unjoined: p.unjoined.clone(), large: p.large, told: p.told, records: p.records.clone()
+            unjoined: p.unjoined.clone(), large: p.large, replaced: p.replaced, aside: p.aside, joined: p.joined.clone(), told: p.told, records: p.records.clone()
         }
     }
-    Store { dir: s.dir.clone(), pool: Shared.new_mutex(move pool), writer: s.writer.share(), stops: s.stops.share(), holding: s.holding.share(), logged: s.logged, hints: share_sink(s.hints), large_join: s.large_join, group_after: s.group_after }
+    // Its segments may get numbers that others get here if it's given up.
+    let commons = Shared.with_mutex(s.commons) { mut all => Commons.new(all.room.share()) }
+    Store { dir: s.dir.clone(), pool: Shared.new_mutex(move pool), writer: s.writer.share(), stops: s.stops.share(), holding: s.holding.share(), commons: move commons, logged: s.logged, hints: share_sink(s.hints), large_join: s.large_join, group_after: s.group_after }
 }
 
 /// Releases this handle. Readers can finish on their own snapshots.
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
-    let Store { pool, writer, stops, holding, hints, .. } = move s
+    let Store { pool, writer, stops, holding, commons, hints, .. } = move s
     drop_sink(move hints)
     release(move pool)
     Shared.release_mutex(move writer)
     Shared.release_atomic(move stops)
     Shared.release_mutex(move holding)
+    Commons.release(move commons)
 }
 
 /// Requests cancellation of a write in progress. A later write starts at the new counter.
@@ -227,16 +246,22 @@ priv fn Store.mapped(s: Store) -> Generation needs { std.sys.Fs } fails { Error 
 /// Holds the current view until Snapshot.close, without stopping writes.
 pub fn Store.snapshot(s: Store) -> Snapshot needs { std.sys.Fs } fails { Error } {
     let state = s.acquire(true)?
-    Snapshot { pool: s.pool.share(), state, opened: Shared.new_mutex(Openings {}), hints: share_sink(s.hints), group_after: s.group_after }
+    Snapshot { pool: s.pool.share(), state, opened: Shared.new_mutex(Openings {}), commons: s.commons.share(), hints: share_sink(s.hints), group_after: s.group_after }
 }
 
 /// Returns current mappings to the pool or closes retired ones.
 pub fn Snapshot.close(move s: Snapshot) needs { std.sys.Fs } {
-    let Snapshot { pool, state, opened, opening, hints, missing, .. } = move s
+    if s.ahead().cold { s.release_idle() }
+    Snapshot.put_back(move s)
+}
+
+fn Snapshot.put_back(move s: Snapshot) needs { std.sys.Fs } {
+    let Snapshot { pool, state, opened, opening, commons, hints, missing, .. } = move s
     Shared.release_mutex(move opening)
     Shared.release_atomic(move missing)
     drop_sink(move hints)
-    close_all(pool, move opened)
+    close_all(pool, commons, state.info.pieces, move opened)
+    Commons.release(move commons)
     keep(pool, move state)
     release(move pool)
 }
@@ -539,4 +564,47 @@ pub fn Snapshot.state_of(s: Snapshot, i: u64) -> (u64, u32, u64) { (s.state.info
 pub fn Snapshot.column_id(s: Snapshot, i: u64, field: u16) -> u64 {
     let x = s.segment(i)
     if x.is_renewed() && x.new_column(field).is_some() { s.state.renewed_by(i) } else { s.state.info.pieces[i].id }
+}
+
+// A group can be throttled at its high limit or pushed up against its maximum.
+// Count only events at this level on the path to the root, not those of siblings.
+priv fn pressure() -> u64 needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read("/proc/self/cgroup") else { return 0 }
+    let total = 0u64
+    for line in (std.text.from_utf8(bytes) ?? "").lines() {
+        if !line.starts_with("0::/") { continue }
+        let path = line[3..].clone()
+        while path != "" {
+            if path == "/" { path = "" }
+            if (try std.sys.Fs.read("/sys/fs/cgroup$path/memory.events.local")) is .Ok(events) {
+                for event in (std.text.from_utf8(events) ?? "").lines() {
+                    if event.starts_with("high ") || event.starts_with("max ") {
+                        let fields = event.split(" ")
+                        if fields.len() == 2 { total += std.num.parse_u64(fields[1]) ?? 0 }
+                    }
+                }
+            }
+            path = std.path.parent(path) ?? ""
+        }
+    }
+    total
+}
+
+// The search still holds its own hot mappings. After new pressure, let go of
+// unused copies, no more than once in five seconds even under a steady load.
+priv fn Snapshot.release_idle(s: Snapshot) needs { std.sys.Fs } {
+    let now = std.perf.now_ns()
+    let check = Shared.with_mutex(s.pool) { mut p =>
+        if p.check_after > now || (p.idle.len_linear() == 0 && p.old.len_linear() == 0) { false }
+        else { p.check_after = now + 5_000_000_000; true }
+    }
+    if !check { return }
+    let events = pressure()
+    let removed: Option<(Vec<Generation>, Vec<Generation>)> = Shared.with_mutex(s.pool) { mut p =>
+        let before = std.mem.replace(mut p.events, .Some(events))
+        if events > (before ?? events) && p.info.generation == s.state.info.generation {
+            .Some((std.mem.replace(mut p.idle, []), std.mem.replace(mut p.old, [])))
+        } else { .None }
+    }
+    if move removed is .Some((idle, old)) { drain(move idle); drain(move old) }
 }
