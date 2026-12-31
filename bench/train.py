@@ -100,9 +100,16 @@ def counted(name, data):
     count.WHOLE.setdefault(name, 3000), count.YEARS.setdefault(name, "year")
     if name == "windows":
         shape = bench.SETS["changes"]
-        bench.SETS[name] = {**shape, "files": "windows/*.ndjson", "settings": {**shape["settings"], "searchableAttributes": ["text", "body"], "searchCutoffMs": 60000}}
+        bench.SETS[name] = {**shape, "files": "windows/*.ndjson", "settings": {**shape["settings"], "searchableAttributes": ["text", "body"],
+                                                          "sortableAttributes": ["n", "year"], "searchCutoffMs": 60000}}
     plan, files, asked = count.prepared(name, data)
     asked["boolean"] = [b for b in asked["boolean"] if not OPERATOR.search(re.sub(r" OR |\) NOT ", " ", b["boolean"]))]
+    if name == "windows":
+        # Besides a few scattered matches, cover a sort with many ties at the page boundary.
+        asked["few"] = [{**q, "filter": f"n >= {n}", "showRankingScore": True} for q, n in zip(asked["typing"], (4999, 4995, 4980, 4950))]
+        asked["tied"] = [{**q, "sort": ["year:asc"], "showRankingScore": True} for q in asked["common"][:4]]
+        asked["distinct_narrow"] = [{"q": "", "filter": f, "distinct": field, "sort": [order], "showRankingScore": True}
+                                    for field in ("year", "n") for f in ("n < 15", "year < 1994") for order in ("year:asc", "n:desc")]
     searches = [("/indexes/docs/ask" if kind.startswith("ask") else SEARCH, b) for kind, bodies in asked.items() for b in bodies]
     if name == "windows":
         return {"indexes": {"docs": plan["settings"]}, "loads": [("POST", DOCS, f, LINES) for f in files], "asked": searches}
