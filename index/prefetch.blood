@@ -304,6 +304,8 @@ fn Snapshot.read_ahead(s: Snapshot, words: [ReadWord], page: u64, maximum: u64, 
     let phrases = s.len() >= PAIR_MINIMUM && words.any({ term => term.follows })
     let modes = Vec.filled<Extensions>(words.len(), .Stored)
     let small = st.small_parts(page != 0, positions)
+    // Segments and words with more lists than are asked for as a whole.
+    let more: Vec<(u64, u64)> = []
     for stage in [Stage.Heads, Stage.Spellings, Stage.Lists] {
         if stage is .Lists {
             for j in 0..words.len {
@@ -369,7 +371,7 @@ fn Snapshot.read_ahead(s: Snapshot, words: [ReadWord], page: u64, maximum: u64, 
                     }
                 } else if starts is .None || i == 0 {
                     if first && a.empty && !term.prefix && seg.removed_rows == 0 { term.first_rows(i, d, r.words, mut reads) }
-                    else { term.lists(i, d, r.words, starts is .Some(_), positions, covered, mut reads) }
+                    else if term.lists(i, d, r.words, starts is .Some(_), positions, covered, s.lists_at_once, mut reads) { more.push((i, j)) }
                 }
             }
         }
@@ -383,7 +385,17 @@ fn Snapshot.read_ahead(s: Snapshot, words: [ReadWord], page: u64, maximum: u64, 
             if !a.cold && a.watch.doubt { st.request_unsure(mut reads, mut a) }
         }
         if a.cold && !a.empty { st.request_unsure(mut reads, mut a) }
+        // All that's asked for at once may be in memory when the other lists aren't.
+        if !a.cold && !more.is_empty() { st.look(s.some_long(words, more), mut a) }
         st.step(mut reads, mut a, 4096)
+    }
+    // Finding these goes through the headers of all words that begin so, which for a few letters takes as long as the search itself.
+    if a.cold {
+        // As many pages as a step may ask for. Ranking asks for the others when it opens the lists, and a search for keywords waits for each.
+        let room = READ_AHEAD >> 12
+        for (i, j) in more { words[j].long_lists(i, s.segment(i).dictionary(), st.files[i].sections.words, s.lists_at_once, mut room, mut reads) }
+        if !a.empty { st.request_unsure(mut reads, mut a) }
+        st.request(mut reads, mut a, 4096)
     }
     if a.empty && positions && page != 0 && words.len() == 1 && !words[0].word.is_empty() {
         s.one_word(words[0], page, maximum, mut a)
@@ -399,28 +411,70 @@ priv fn ReadWord.extends(t: ReadWord) -> bool {
 // some of them one after another.
 priv const FEW_POSITIONS: u64 = 512 << 10
 
-priv fn ReadWord.lists(t: ReadWord, piece: u64, d: Dictionary, base: u64, starts: bool, positions: bool, covered: bool, mut reads: Vec<Read>) {
+const LISTS_AT_ONCE: u64 = 8 << 20
+
+// Up to `most` bytes of the word's lists. True if a beginning has more, which are left to `long_lists`.
+fn ReadWord.lists(t: ReadWord, piece: u64, d: Dictionary, base: u64, starts: bool, positions: bool, covered: bool, most: u64, mut reads: Vec<Read>) -> bool {
     let (first, last, whole) = d.words.range(t.word)
-    if first == last || ((!t.prefix || covered) && !whole) { return }
-    let .Some(h) = d.header(d.words.lists(first)) else { return }
+    if first == last || ((!t.prefix || covered) && !whole) { return false }
+    let .Some(h) = d.header(d.words.lists(first)) else { return false }
     let list = h.list
     // With starts, the first list blocks normally suffice to count hits.
     if starts {
         reads.push(Read { piece, start: base + list.with_range(), end: base + std.num.min(h.docs, list.docs + 65536) })
-        return
+        return false
     }
-    let (docs, places) = if !covered && t.extends() { d.lists_of(last) } else { (h.docs, h.places) }
-    let cap = 8u64 << 20
-    reads.push(Read { piece, start: base + list.with_range(), end: base + std.num.min(docs, list.docs + cap) })
-    // Each long list of a beginning is gone through from its first skip on, also where they're too large to be read whole.
-    if !covered && t.extends() && docs > list.docs + cap {
-        d.prefix_headers(t.word) { h, _ =>
-            let l = h.list
-            if l.df > POSTING_BLOCK && l.docs >= list.docs + cap { reads.push(Read { piece, start: base + l.with_range(), end: base + l.docs + 1 }) }
-            true
+    let all = !covered && t.extends()
+    let (docs, places) = if all { d.lists_of(last) } else { (h.docs, h.places) }
+    reads.push(Read { piece, start: base + list.with_range(), end: base + std.num.min(docs, list.docs + most) })
+    if positions && places <= list.places + FEW_POSITIONS { reads.push(Read { piece, start: base + list.places, end: base + places }) }
+    all && docs > list.docs + most
+}
+
+// What a search reads first of a list with skips.
+priv fn List.opening(l: List, piece: u64, base: u64) -> Read { Read { piece, start: base + l.with_range(), end: base + l.docs + 1 } }
+
+// How many places `some_long` goes to. Of 48 or more a look leaves some out.
+priv const LONG_LOOKS: u64 = 47
+
+// Where some long lists of these beginnings start. Most words have short ones, so from each place on it goes through a few words.
+fn Snapshot.some_long(s: Snapshot, words: [ReadWord], more: [(u64, u64)]) -> Vec<Read> {
+    let reads: Vec<Read> = []
+    let n = std.num.min(more.len, LONG_LOOKS)
+    for e in 0..n {
+        let (i, j) = more[e * more.len / n]
+        let d = s.segment(i).dictionary()
+        let (first, end, _) = d.words.range(words[j].word)
+        for k in e * LONG_LOOKS / n..(e + 1) * LONG_LOOKS / n {
+            // In steps of 29 of 47 the places lie far from each other, however few of them a beginning has.
+            let at = first + (end - first) * (k * 29 % LONG_LOOKS) / LONG_LOOKS
+            let listing = d.words.listing(at)
+            for _ in at..std.num.min(end, at + 64) {
+                let .Some(h) = d.header(listing.next(d.words)) else { break }
+                if h.list.df > POSTING_BLOCK { reads.push(h.list.opening(i, s.state.files[i].sections.words)); break }
+            }
         }
     }
-    if positions && places <= list.places + FEW_POSITIONS { reads.push(Read { piece, start: base + list.places, end: base + places }) }
+    reads
+}
+
+// Where each long list of a beginning starts after the first `most` bytes, on up to `room` pages. It's gone through from its first skip on.
+fn ReadWord.long_lists(t: ReadWord, piece: u64, d: Dictionary, base: u64, most: u64, mut room: u64, mut reads: Vec<Read>) {
+    let .Some(h) = d.header(d.words.lists(d.words.range(t.word).0)) else { return }
+    let from = h.list.docs + most
+    let last = std.u64.MAX
+    d.prefix_headers(t.word) { h, _ =>
+        if h.list.df > POSTING_BLOCK && h.list.docs >= from {
+            let page = base + h.list.docs >> 12
+            if page != last {
+                if room == 0 { return false }
+                room -= 1
+                last = page
+            }
+            reads.push(h.list.opening(piece, base))
+        }
+        true
+    }
 }
 
 /// A word that so many rows have is long enough that it pays to find out which of its blocks a search needs.

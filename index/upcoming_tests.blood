@@ -454,13 +454,14 @@ test "a search that found pages missing takes many for missing only if it finds 
     }
 }
 
-/// A system on which the disk reads `more` bytes between two looks at how many it has read, and that counts the requests.
+/// A system on which the disk reads `more` bytes between two looks at how many it has read, and that counts the requests. No page is waited for.
 priv layer ReadingAhead(more: u64, all: Shared<Mutex<(u64, u64)>>): std.sys.Fs needs { std.sys.Fs } {
     fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
         if path == "/proc/thread-self/io" {
             let n = Shared.with_mutex(all) { mut x => x.0 += more; x.0 }
             return std.bytes.of_str("rchar: 5\nread_bytes: $n\n")
         }
+        if path == "/proc/thread-self/stat" { return std.bytes.of_str("7 (sic) S 1 2 3 4 5 6 70 8 9 10 11 12\n") }
         std.sys.Fs.read(path)?
     }
     fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeFileFd> {
@@ -497,6 +498,162 @@ test "after a page that took long a search asks for the next ones at once, and w
             s.read_ahead(words, 10, 1000, true, mut sure)
             assert sure.cold && sure.empty && Shared.with_mutex(all) { mut x => x.0 } == before
         }
+    }
+}
+
+test "of a beginning each long list is asked for from where it starts, and nothing of the short ones after so many bytes" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        // How many documents have each of these words. The lists of the first few are long enough to have a range in front of them.
+        let often: Vec<u64> = [if k < 5 { RANGE_ROWS + r.below(900) } else { 2 + r.below(398) } for k in 0..30]
+        let b = Batch.new()
+        for id in 0..5000 {
+            let some: Vec<str> = ["wo$k" for k in 0..30 if (id * 7 + k * 13) % 5000 < often[k]]
+            b.put("{\"id\":$id,\"title\":\"vote ${std.text.join(some, " ")} wrong\"}")
+        }
+        let _ = store.write(b, 64 << 20)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.segments() == 1
+        let d = s.segment(0).dictionary()
+        let lists: Vec<Header> = []
+        for k in 0..30 { lists.push(d.listed("wo$k") ?? fail damaged("wo$k")) }
+        lists.sort_unstable_by { x, y => x.docs.cmp(y.docs) }
+        // They reach up to where the list of the next word starts.
+        let (first, end) = (lists[0].list.docs, (d.listed("wrong") ?? fail damaged("wrong")).list.with_range())
+        let words = [ReadWord { word: "wo", prefix: true, edits: 0 }]
+        for most in [0u64, lists[r.below(30)].list.docs - first, r.below(end - first), end - first - 1, end - first, 1 << 20] {
+            let reads: Vec<Read> = []
+            let more = words[0].lists(0, d, 0, false, false, false, most, mut reads)
+            assert more == (first + most < end)
+            let room = 1000u64
+            if more { words[0].long_lists(0, d, 0, most, mut room, mut reads) }
+            for x in lists {
+                let l = x.list
+                let asked = reads.any({ y => y.start <= l.with_range() && l.docs < y.end })
+                assert asked == (l.df > POSTING_BLOCK || l.docs < first + most)
+            }
+            assert reads.all({ y => y.start >= lists[0].list.with_range() && y.end <= end })
+        }
+        // With less room it's all of those on the first pages.
+        let room = r.below(3)
+        let pages: Vec<u64> = [x.list.docs >> 12 for x in lists if x.list.df > POSTING_BLOCK]
+        pages.dedup()
+        pages.truncate(room)
+        let few: Vec<Read> = []
+        words[0].long_lists(0, d, 0, 0, mut room, mut few)
+        let on = 0u64
+        for x in lists { if x.list.df > POSTING_BLOCK && pages.contains(x.list.docs >> 12) { on += 1 } }
+        assert few.len() == on
+        // Of so few words the look beforehand finds every long list, and no other.
+        let base = s.state.files[0].sections.words
+        let looks = s.some_long(words, [(0, 0)])
+        assert looks.all({ y => lists.any({ x => x.list.df > POSTING_BLOCK && y.start == base + x.list.with_range() }) })
+        assert lists.all({ x => x.list.df <= POSTING_BLOCK || looks.any({ y => y.start == base + x.list.with_range() }) })
+    }
+}
+
+test "only a search that knows of something missing asks for the long lists of a beginning, in every segment" {
+    if !std.os.linux() { return }
+    let words = [ReadWord { word: "zz", prefix: true, edits: 0 }, ReadWord { word: "wo", prefix: true, edits: 0 }]
+    // Whether it knew before, what the disk reads for each step, and how many requests come on top.
+    for (knows, more, requests) in [(false, 0u64, 0u64), (false, 1, 3), (true, 0, 3)] {
+        let all: Shared<Mutex<(u64, u64)>> = Shared.new_mutex((0u64, 0u64))
+        defer Shared.release_mutex(move all)
+        provide { std.sys.MemFs, std.tasks.PoolTasks, ReadingAhead(more, all) } {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            for part in 0..3 {
+                let b = Batch.new()
+                for id in 0..200 { b.put("{\"id\":\"$part-$id\",\"title\":\"wo word work\"}") }
+                let _ = store.write(b, 8 << 20)?
+            }
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.segments() == 3
+            let asked: Vec<u64> = []
+            for most in [1u64 << 20, 1] {
+                s.lists_at_once = most
+                let before = Shared.with_mutex(all) { mut x => x.1 }
+                let a = if knows { Ahead { cold: true, empty: true } } else { Ahead.after_one() }
+                s.read_ahead(words, 0, 0, false, mut a)
+                asked.push(Shared.with_mutex(all) { mut x => x.1 } - before)
+            }
+            assert asked[1] == asked[0] + requests
+            let looks = s.some_long(words, [(0, 1), (1, 1), (2, 1)])
+            for i in 0..3 { assert looks.any({ y => y.piece == i }) }
+        }
+    }
+}
+
+test "the look at long lists goes to all parts of a beginning, however many segments and words have more" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let b = Batch.new()
+        for id in 0..200 { b.put("{\"id\":$id,\"title\":\"wo0 wo1 wo2 wo3 wo4 wo5 wo6 wo7 wo8 wo9\"}") }
+        let _ = store.write(b, 8 << 20)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        let words = [ReadWord { word: "wo", prefix: true, edits: 0 }]
+        for n in 1..200u64 {
+            let starts: Vec<u64> = [y.start for y in s.some_long(words, Vec.filled<(u64, u64)>(n, (0, 0)))]
+            starts.sort_unstable()
+            starts.dedup()
+            assert starts.len() == 10
+        }
+    }
+}
+
+test "a search finds out that lists are missing which it doesn't ask for at once, if everything else is in memory" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let db = dir.join("db")?
+        let store = Store.open(db)?
+        defer Store.close(move store)
+        let b = Batch.new()
+        for id in 0..60_000 {
+            let some: Vec<str> = ["word${(id + 37 * k) % 300}" for k in 0..8]
+            b.put("{\"id\":$id,\"title\":\"${std.text.join(some, " ")}\"}")
+        }
+        let _ = store.write(b, 1 << 30)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.segments() == 1
+        s.lists_at_once = 64 << 10
+        let words = [ReadWord { word: "wor", prefix: true, edits: 0 }]
+        // The first time the program itself may not be in memory yet.
+        for k in 0..2 {
+            let a = Ahead.after_one()
+            s.read_ahead(words, 0, 0, false, mut a)
+            assert k == 0 || !a.cold
+        }
+        let d = s.segment(0).dictionary()
+        let (first, last, _) = d.words.range("wor")
+        let base = s.state.files[0].sections.words
+        // Whole pages of the lists after those that are asked for at once.
+        let start = ((base + d.lists_of(first).0 + s.lists_at_once >> 12) + 1) << 12
+        let end = (base + d.lists_of(last).0 >> 12) << 12
+        assert end > start + s.lists_at_once
+        let fd = std.sys.Fs.open(segment_path(db, s.state.info.pieces[0].id), .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.sync(fd, .Stable)?
+        let before = waited()
+        for k in 0..2 {
+            let _ = try s.state.files[0].file.advise(.DontNeed)
+            let _ = try std.sys.advise_file(fd.borrow(), start, end - start, .DontNeed)
+            if k == 1 { continue }
+            // A file system that is in memory itself keeps them. Looking brings its neighbours back too, so they have to go again.
+            let _ = std.u8.black_box(s.state.files[0].file.view_of()[start])
+            if waited() == before { std.test.skip("the folder for temporary files is in memory"); return }
+        }
+        let a = Ahead.after_one()
+        s.read_ahead(words, 0, 0, false, mut a)
+        assert a.cold
     }
 }
 
@@ -826,5 +983,53 @@ test "one request across windows names just the records read for a prefix" (seed
         assert hints.len() == 1
         let sparse: Upcoming = hints.recv()?
         assert sparse.rows is .Records && sparse.docs == later
+    }
+}
+
+/// A system on which only what's asked for after the first `known` requests is missing, one MB of it. No page is waited for.
+priv layer LaterMissing(all: Shared<Mutex<(u64, u64)>>): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path == "/proc/thread-self/io" {
+            let n = Shared.with_mutex(all) { mut x => if x.0 > x.1 { 1u64 << 20 } else { 0u64 } }
+            return std.bytes.of_str("rchar: 5\nread_bytes: $n\n")
+        }
+        if path == "/proc/thread-self/stat" { return std.bytes.of_str("7 (sic) S 1 2 3 4 5 6 70 8 9 10 11 12\n") }
+        std.sys.Fs.read(path)?
+    }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeFileFd> {
+        Shared.with_mutex(all) { mut x => x.0 += 1 }
+        std.sys.Fs.native_fd(fd)
+    }
+    ..
+}
+
+test "half missing: a search that knows of a few missing pages learns that the long lists are missing" {
+    if !std.os.linux() { return }
+    let words = [ReadWord { word: "wo", prefix: true, edits: 0 }]
+    // How many requests there were, and after how many the missing pages come.
+    let all: Shared<Mutex<(u64, u64)>> = Shared.new_mutex((0u64, std.u64.MAX))
+    defer Shared.release_mutex(move all)
+    provide { std.sys.MemFs, std.tasks.PoolTasks, LaterMissing(all) } {
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let b = Batch.new()
+        for id in 0..200 { b.put("{\"id\":\"$id\",\"title\":\"wo word work\"}") }
+        let _ = store.write(b, 8 << 20)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        let counts: Vec<u64> = []
+        for most in [1u64 << 20, 1, 1] {
+            s.lists_at_once = most
+            // In the third turn all is in memory but what the first didn't ask for.
+            let first = if counts.len() == 2 { counts[0] } else { std.u64.MAX }
+            Shared.with_mutex(all) { mut x => x.0 = 0; x.1 = first }
+            let a = Ahead { cold: true, empty: false }
+            s.read_ahead(words, 0, 0, false, mut a)
+            let n = Shared.with_mutex(all) { mut x => x.0 }
+            if counts.len() == 2 && !a.empty { std.test.fail_msg("still not known to be empty, requests $counts") }
+            if counts.len() < 2 { assert !a.empty }
+            counts.push(n)
+        }
+        assert counts[1] > counts[0]
     }
 }
