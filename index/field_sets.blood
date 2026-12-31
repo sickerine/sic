@@ -1,0 +1,226 @@
+namespace sic.index
+
+// The rows of the words that many documents have, by the best field of the word, and for those that have it in the first field by how
+// early it comes first in any field. Without them that's only known once its places are read. Every row of a word is in one class.
+// Computed once per mapping while trying them without changing the file.
+struct FieldSets {
+    // Where each list starts, in order.
+    lists: Vec<u64> = []
+    // For each list where the rows of each class start, and how many there are.
+    sets: Vec<[(u32, u32); 8]> = []
+    // How many rows have each list's word in the segment's first field.
+    leading: Vec<u32> = []
+    // A set is a bit for each row, or the rows themselves if there are few.
+    bits: Vec<u64> = []
+    rows: Vec<u32> = []
+    words: u64 = 0
+    docs: u64 = 0
+    // The searchable fields, the best one first.
+    order: Vec<u16> = []
+}
+
+/// The first places that are told apart: 0, 1, 2 and 3, 4 to 7, and all later ones.
+pub const SET_PLACES: u64 = 5
+// One for each step of the rows with the word in the first field, then one each for the second and the third field and for all others.
+priv const CLASSES: u64 = 8
+
+/// The first place of a step.
+pub fn step_start(step: u64) -> u64 { if step < 2 { step } else { 1u64 << (step - 1) } }
+
+@inline
+priv fn step_of(place: u64) -> u64 { if place < 2 { place } else if place < 4 { 2 } else if place < 8 { 3 } else { 4 } }
+
+// Its number in the order of the fields, if that's one of the first three.
+@inline
+priv fn FieldSets.rank(x: FieldSets, field: u16) -> u64 {
+    for i in 0..std.num.min(3, x.order.len()) { if x.order[i] == field { return i } }
+    3
+}
+/// A word gets its sets if more than one of so many rows have it.
+const SET_SHARE: u64 = 128
+// With fewer rows than one of so many a set is a list.
+priv const SPARSE: u64 = 32
+
+fn Segment.field_sets(s: Segment, order: [u16]) -> FieldSets {
+    let x = FieldSets { words: (s.docs.to_u64() + 63) >> 6, docs: s.docs.to_u64(), order: order.to_vec() }
+    let found: Vec<(u64, [(u32, u32); 8])> = []
+    let rows: [u32; 128] = [0; 128]
+    let b = s.words()
+    let within: [Vec<u32>; 8] = [[], [], [], [], [], [], [], []]
+    s.each_word([]) { _, r =>
+        if r.len() * SET_SHARE <= x.docs { return }
+        for i in 0..CLASSES { within[i].clear() }
+        let c = r.list.cursor(0)
+        let steps = Steps {}
+        for j in 0..r.list.blocks() {
+            let n = c.read_rows(b, j, mut rows)
+            for i in 0..n {
+                c.row = rows[i]
+                c.select(b, i)
+                let (best, first) = (3u64, 8u64)
+                steps.read(c, s, .Nothing) { field, place, _ =>
+                    best = std.num.min(best, x.rank(field))
+                    first = std.num.min(first, place.to_u64())
+                }
+                within[if best == 0 { step_of(first) } else { SET_PLACES - 1 + best }].push(c.row)
+            }
+        }
+        let sets: [(u32, u32); 8] = [(0, 0); 8]
+        for f in 0..CLASSES {
+            let count = within[f].len()
+            if count == 0 { continue }
+            if count * SPARSE >= x.docs {
+                let at = x.bits.len()
+                sets[f] = (at.to_u32(), count.to_u32())
+                for _ in 0..x.words { x.bits.push(0) }
+                for row in within[f] { x.bits[at + (row.to_u64() >> 6)] |= 1u64 << (row.to_u64() & 63) }
+            } else {
+                sets[f] = (x.rows.len().to_u32(), count.to_u32())
+                for row in within[f] { x.rows.push(row) }
+            }
+        }
+        found.push((r.place(), sets))
+    }
+    found.sort_unstable_by { a, b => a.0.cmp(b.0) }
+    for (place, sets) in found {
+        x.lists.push(place)
+        x.sets.push(sets)
+        let first = 0u32
+        for step in 0..SET_PLACES { first += sets[step].1 }
+        x.leading.push(first)
+    }
+    x
+}
+
+priv fn FieldSets.find(x: FieldSets, place: u64) -> Option<u64> {
+    let (lo, hi) = (0u64, x.lists.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if x.lists[mid] < place { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < x.lists.len() && x.lists[lo] == place { .Some(lo) } else { .None }
+}
+
+/// How many rows have the word in the first field, and how many in any, by the lists with sets alone.
+pub fn Postings.leading_rows(p: Postings, s: Snapshot) -> (u64, u64) {
+    let (first, all) = (0u64, 0u64)
+    for c in p.lists {
+        let sets: view FieldSets = s.state.files[c.piece].sets
+        if sets.find(c.list.docs) is .Some(i) {
+            first += sets.leading[i].to_u64()
+            all += c.list.df
+        }
+    }
+    (first, all)
+}
+
+// Sets the bits of the rows in a stored set, without the removed ones. The bits are the documents from `base` on.
+priv fn Extent.spread(x: Extent, rows: [u64], base: u64, mut result: [u64]) {
+    let s: view Segment = x.segment
+    if x.dense && x.all {
+        let start = s.first.to_u64()
+        if start >= base {
+            let i = 0u64
+            while i < rows.len && start - base + 64 * i < 64 * result.len { mask_chunk(mut result, start - base + 64 * i, rows[i]); i += 1 }
+            return
+        }
+        let (from, shift) = ((base - start) >> 6, (base - start) & 63)
+        if from >= rows.len { return }
+        let n = std.num.min(result.len, rows.len - from)
+        if shift == 0 { for i in 0..n { result[i] |= rows[from + i] }; return }
+        for i in 0..n {
+            let next = if from + i + 1 < rows.len { rows[from + i + 1] } else { 0 }
+            result[i] |= rows[from + i] >> shift | next << (64 - shift)
+        }
+        return
+    }
+    let row = x.first.to_u64() & ~63
+    x.segment.removed().with { dead =>
+        while row < x.limit.to_u64() {
+            let bits = x.rows(row, rows[row >> 6])
+            if row >> 6 < dead.len() { bits &= ~dead[row >> 6] }
+            let from = std.num.max(row, x.first.to_u64())
+            if bits == 0 { row += 64; continue }
+            if s.together(from.to_u32(), std.num.min(row + 63, s.docs.to_u64() - 1).to_u32()) {
+                mask_chunk(mut result, s.global(from.to_u32()).to_u64() - base, bits >> (from - row))
+            } else {
+                while bits != 0 {
+                    let at = s.global((row + bits.trailing_zeros()).to_u32()).to_u64() - base
+                    result[at >> 6] |= 1u64 << (at & 63)
+                    bits &= bits - 1
+                }
+            }
+            row += 64
+        }
+    }
+}
+
+// Adds the rows of a class to those with its field and to those with its step.
+priv fn FieldSets.add(x: FieldSets, i: u64, class: u64, at: Extent, base: u64, mut within: [u64], mut near: [u64]) {
+    let (from, count) = x.sets[i][class]
+    let (start, n) = (from.to_u64(), count.to_u64())
+    if n == 0 { return }
+    if n * SPARSE >= x.docs {
+        at.spread(x.bits[start..start + x.words], base, mut within)
+        at.spread(x.bits[start..start + x.words], base, mut near)
+        return
+    }
+    let rows = x.rows[start..start + n]
+    let (lo, hi) = (rows.partition_point({ r => r < at.first }), rows.partition_point({ r => r < at.limit }))
+    if at.dense && at.all {
+        let first = at.segment.first.to_u64()
+        for row in rows[lo..hi] {
+            let bit = first + row.to_u64() - base
+            within[bit >> 6] |= 1u64 << (bit & 63)
+            near[bit >> 6] |= 1u64 << (bit & 63)
+        }
+        return
+    }
+    at.segment.removed().with { dead =>
+        for row in rows[lo..hi] {
+            if !at.all && !dead.is_empty() && dead[row.to_u64() >> 6] >> (row.to_u64() & 63) & 1 != 0 { continue }
+            let bit = at.segment.number(row, at.dense).to_u64() - base
+            within[bit >> 6] |= 1u64 << (bit & 63)
+            near[bit >> 6] |= 1u64 << (bit & 63)
+        }
+    }
+}
+
+/// Adds the documents of the window that have the word in each of these fields at best, and last of all in others, and those that have it
+/// first at each step of places. Where that isn't known without reading places, a document counts as one with a match at the start of the
+/// first field. A document can be in several sets, of which the first counts.
+pub fn Postings.add_by_class(p: Postings, s: Snapshot, w: Window, fields: [u16], mut within: [Vec<u64>], mut near: [Vec<u64>])
+    requires within.len == fields.len + 1 && fields.len != 0 && near.len == SET_PLACES {
+    let base = w.start.to_u64()
+    let end = std.num.min(END_DOC, w.end)
+    if end <= base { return }
+    let rows: [u32; 128] = [0; 128]
+    let unsure = Vec.filled<u64>(within[0].len(), 0)
+    let _ = p.lists_in(s, w.start, end, { => false }) { c, x =>
+        let sets: view FieldSets = s.state.files[c.piece].sets
+        let known = c.list.df * SET_SHARE > x.segment.docs.to_u64()
+        for i in 0..fields.len { if sets.rank(fields[i]) != i { known = false } }
+        let found: Option<u64> = if known { sets.find(c.list.docs) } else { .None }
+        if found is .Some(i) {
+            // Every row of the word is in a class, so the list itself isn't read.
+            for class in 0..CLASSES {
+                // Where the others have it isn't stored, so it may be at the start.
+                if class < SET_PLACES { sets.add(i, class, x, base, mut within[0], mut near[class]) }
+                else { sets.add(i, class, x, base, mut within[std.num.min(class - SET_PLACES + 1, fields.len)], mut near[0]) }
+            }
+        } else { c.list.bitmap(x, base, mut rows, mut unsure, false) }
+    }
+    for a in p.summaries {
+        let segment = s.segment(a.piece)
+        if a.membership_only() || a.field != fields[0] { a.bitmap(segment, w.start, end, 0, mut unsure); continue }
+        // Those without it in the first field count as if they had it in the second.
+        a.bitmap(segment, w.start, end, 0, mut within[1])
+        a.bitmap(segment, w.start, end, 2, mut within[0])
+        a.bitmap(segment, w.start, end, 1, mut near[0])
+        a.bitmap(segment, w.start, end, 0, mut near[1])
+    }
+    for i in 0..unsure.len() {
+        within[0][i] |= unsure[i]
+        near[0][i] |= unsure[i]
+    }
+}
