@@ -44,7 +44,7 @@ Tried on a PC, six of the cases in one job, with 3,000 papers, 6 processors, 2 G
 - **`INCOMPLETE` names what never ran.** What's there counts; the rest is sent again alone (`CASES="seen,10,1" sbatch uploads-4.sh`), after somebody has read why.
 - **Any `WRONG`, `FAILED` or `NOT STARTED`:** nothing more of that kind is sent before somebody has read why.
 - **uploads:** a second round (in uploads-5 and uploads-6) that's over 10% away from the first. Then the counts don't say enough, and nothing is published from them.
-- **capacity:** below each rate stands the first one that wasn't held, and how busy the server's processors were, by the server and all together. If they were under 80% busy all together for more than one engine, something else was the limit: the next step waits until somebody knows what.
+- **capacity:** a rate with `+` is at least that, and `under` at most: the time ended before the highest was found. If that's so in every turn, the job is `INCOMPLETE` and names it. Below each rate stands the first one that wasn't held, and how busy the server's processors were, by the server and all together. If they were under 80% busy all together for more than one engine, something else was the limit: the next step waits until somebody knows what.
 - **capacity-2 isn't sent** if in capacity-1 the people were the limit ("THE CLIENTS WERE THE LIMIT") for more than one engine.
 - **capacity-3 isn't sent** if at 10.3M sic or Elasticsearch holds fewer than 10 searches a second in `typos` or `exact`: then one such machine serves 10 million papers and not 50.
 - **Meilisearch isn't in capacity-3.** If it doesn't take 10.3M papers within three hours or on that disk, how many it took is its answer.
