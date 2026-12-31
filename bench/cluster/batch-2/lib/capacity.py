@@ -411,7 +411,7 @@ def run(out, work, papers, names, most, turns, minutes, loading):
 
 
 def show(files):
-    wrong, missing = [], []
+    wrong, missing, versions = [], [], {}
     for file in files:
         if not os.path.exists(file):
             wrong.append("nothing was measured")
@@ -425,7 +425,9 @@ def show(files):
                 wrong.append(f"{name} failed to load: {engines.cut(l['failed'], 200)}")
                 continue
             print(f"{name:15}{l['papers']:12,}{l['searchable_seconds']:10} s{l['settled_seconds']:7} s{l['settled'].get('instructions', 0) / 1e12:10.2f}{l['disk'] / 1e9:9.1f}{l['most_disk'] / 1e9:7.1f}{l['most_memory'] / 1e9:9.1f}"
-                  + (f"  stopped: {l['stopped']}" if l["stopped"] else "") + (f"  {l['merge']}" if l.get("merge", "one segment") != "one segment" else ""))
+                  + (f"  stopped: {l['stopped']}" if l["stopped"] else "") + (f"  {l['merge']}" if l.get("merge", "one segment") != "one segment" else "") + f"  {l['version']}")
+            if versions.setdefault(name, l["version"]) != l["version"]:
+                wrong.append(f"{name} in more than one version")
             if not l["stopped"] and l["papers"] != r["asked for"]:
                 wrong.append(f"{name} has {l['papers']:,} papers instead of {r['asked for']:,}")
         print(f"\nHighest rate held, searches a second (each turn), and beside it p95 and instructions of an answer at that rate\n{'':8}{'':15}{'middle':>9}  turns")

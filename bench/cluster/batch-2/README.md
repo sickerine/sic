@@ -51,6 +51,7 @@ Tried on a PC, six of the cases in one job, with 3,000 papers, 6 processors, 2 G
 - Each engine as its makers advise, with the same processors and memory: Elasticsearch with half of the memory as heap, one shard and, once nothing changes any more, one segment; Meilisearch with its own defaults for that much memory; sic with its defaults. Elasticsearch confirms an upload once it's safe on the disk, its default.
 - `typos` and `exact` count every match in all three. `usual` is each as it comes and not the same work; it stands beside them and says so.
 - The rule for "holds" was written before any number: 95 of 100 answers within 200 ms, 99 of 100 within a second, none failed. Answers count from the moment they were due.
+- What an engine puts off until later counts too: bytes and instructions are read again ten seconds after all can be searched, and a case in which that changes who's ahead is named and published as such.
 - Every row is published, whoever wins.
 - **Not comparable with the PC's numbers:** other processors, and up to 20% between two starts.
 
