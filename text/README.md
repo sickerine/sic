@@ -40,7 +40,7 @@ Meilisearch's messages have numbers and text in them as Rust prints them: `plain
 
 ## Languages without spaces
 
-Thai, Khmer, Chinese, Japanese and Korean are cut with the words in [`dictionaries`](../dictionaries/README.md), by the ways of charabia's own libraries: the longest word that fits for Thai and Khmer, the likeliest words for Chinese (jieba), and the cheapest way through a sentence for Japanese and Korean (MeCab, with lindera's changes). `Words` keeps what it looked up lately, up to 3 MB each for Japanese and for Korean, and nothing as long as none comes. After the first 32 short Korean pieces it also remembers how pieces of up to 16 bytes were cut, in up to 512 KiB per reader.
+Thai, Khmer, Chinese, Japanese and Korean are cut with the words in [`dictionaries`](../dictionaries/README.md), by the ways of charabia's own libraries: the longest word that fits for Thai and Khmer, the likeliest words for Chinese (jieba), and the cheapest way through a sentence for Japanese and Korean (MeCab, with lindera's changes). `Words` keeps what it looked up lately, up to 3 MB each for Japanese and for Korean, and nothing as long as none comes. After the first 32 short Korean pieces it also remembers how pieces of up to 16 bytes were cut, in up to 512 KiB per reader. While writing a block of at least 128 rows, a reader also remembers how whole Japanese pieces of up to 127 bytes were cut. This takes 576 KiB on the first such piece. Repeated phrases in titles and descriptions can then skip the dictionary.
 
 ## State
 
