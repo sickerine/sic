@@ -271,6 +271,12 @@ fn Search.wide<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot
             job.order[begin] != "proximity" || job.order[begin + 1] != "attributeRank" || job.order[begin + 2] != "wordPosition" { return top }
         return job.best_prefix(s, disk, settings, q, p, graph, base, begin, k, known)
     }
+    if !joined && !split && leading && edits == 0 && minimum == 0 && p.count >= 2 && k > 0 && k <= 128 &&
+        q.fields.is_none() && q.distinct.is_none() && !settings.by_attribute && settings.position && p.together.is_none() &&
+        job.order.len() == begin + 5 && job.order[begin] == "proximity" && job.order[begin + 1] == "attributeRank" &&
+        job.order[begin + 2] == "wordPosition" && job.order[begin + 3] == "exactness" && job.order[begin + 4] == "exactWords" {
+        if job.first_matches(s, disk, settings, q, p, graph, base, begin, selected, known, k) is .Some(page) { return page }
+    }
     // Neighbours in the best field are rare if they don't fill the page. Then all rows are read at once.
     let tried = false
     // A set of documents alone says nothing about the best field.
@@ -362,6 +368,42 @@ fn Search.wide<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot
     result
 }
 
+// Before trying to find starts in the best field, rank the first few
+// matches in number order. A later tie cannot change a full page at
+// the floor. Otherwise leave the usual search all its choices.
+priv fn Search.first_matches<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings,
+    q: Query, p: Plan, graph: Graph, base: Candidate, start: u64, selected: [u32], known: [u32], k: u64) -> Option<Top> {
+    let literal = graph.literal(p)
+    let floor = p.floor(disk, settings, literal, base, start) ?? return .None
+    if floor == base.costs || settings.over(job.start) { return .None }
+    // Ask filters for their usual window, but read just the first
+    // eighth of the lists. A sparse selection can still fall back.
+    let w = sic.index.Window { start: 0, end: 8192 }
+    let next = 0u64
+    let bits = open_rows(s, sic.index.Window.new(0), selected, known, mut next)
+    bits.truncate(w.end >> 6)
+    cut(mut bits, p.together(disk, w, p.cursors.len()))
+    let left: u64 = if p.alike(0, 1) { 1024 } else { 128 }
+    for i in 0..bits.len() {
+        if left == 0 { bits[i] = 0; continue }
+        let count = bits[i].popcount()
+        if count <= left { left -= count; continue }
+        let mask = bits[i]
+        while left != 0 { mask &= mask - 1; left -= 1 }
+        bits[i] ^= mask
+    }
+    let top = Top {}
+    let pairs = Pairs { used: Set.new<u64>() }
+    p.visit(disk, w, bits) { mut d =>
+        d.match_terms(p, settings, q)
+        if !d.supports(graph.paths[0], p) { return }
+        let judged = job.judge(s, settings, q, p, graph, base, start, MOST_RULES, d, literal, pairs, top.best, k)
+        if judged.cost is .Some(c) { top.offer(s, job.order, MOST_RULES, k, c) }
+    }
+    if top.best.len() == k && top.best[k - 1].costs == floor { return .Some(move top) }
+    .None
+}
+
 // Link the occurrences in one window by row. A wide tie only needs one
 // document at a time, and the same buffers can score the next row.
 // The place in a list is the combined offset within the document for a broad
@@ -416,12 +458,12 @@ fn row_count(bits: [u64]) -> u64 {
 
 // The documents of a window that have a form of each term, as far as these are among the first `words`.
 priv fn Plan.together(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, words: u64) -> Vec<u64> {
-    let bits = Vec.filled<u64>(1024, std.u64.MAX)
+    let bits = Vec.filled<u64>((w.end - w.start.to_u64() + 63) >> 6, std.u64.MAX)
     for t in p.terms {
         // With distinct values a term may have no forms left. Leaving it out only reads more ahead.
         if t.forms.is_empty() || t.forms[0].words[0] >= words { continue }
         let some = t.candidates(p, disk, w, .None, bits[..0])
-        for i in 0..1024 { bits[i] &= some[i] }
+        cut(mut bits, some)
     }
     bits
 }
@@ -936,10 +978,21 @@ priv struct Pending {
     start: u64 = 0
     bits: Vec<u64> = []
     rows: Places = Places {}
+    // For so many rows before these the last word was looked up.
+    done: u64 = 0
 }
 
-priv fn Pending.full(x: Pending, n: u64, end: u64, most: u64, rows: u64) -> bool {
-    !x.rows.ids.is_empty() && (n == end || n == x.start + most || x.rows.ids.len() >= rows || x.rows.positions.len() >= 65536)
+// Whether the last word is looked up for these rows now. A page that's better earlier leaves fewer rows, so that's after `most` windows.
+// If it's a `letter` and the records read for it took as much as one pass through its lists, and those to come would too, the rest waits
+// for that pass. How many rows are left isn't known before, as the page still gets better.
+fn Pending.full(x: Pending, n: u64, end: u64, most: u64, rows: u64, letter: Option<view sic.index.Postings>, disk: sic.index.Snapshot) -> bool {
+    if x.rows.ids.is_empty() { return false }
+    if n == end || x.rows.ids.len() >= rows || x.rows.positions.len() >= 65536 { return true }
+    let gone = n - x.start
+    if gone < most { return false }
+    let .Some(list) = letter else { return true }
+    let left = end - x.start
+    !list.lists_first(disk, std.num.min(x.done, x.rows.ids.len() * left / gone), left)
 }
 
 priv fn Pending.keep(mut x: Pending, d: Document, n: u64, end: u64) {
@@ -1007,6 +1060,7 @@ fn part(mut bits: Vec<u64>, n: u64) -> Vec<u64> {
 // bitmap word translates document numbers to those compact rows.
 priv fn Pending.finish(mut x: Pending, p: Plan, disk: sic.index.Snapshot, begin: u64, mut rows: Places,
     both: bool, settings: Settings, since: u64) -> bool {
+    x.done += x.rows.ids.len()
     let w = sic.index.Window { start: (x.start << 16).to_u32(), end: (x.start << 16) + x.bits.len() * 64 }
     let rank = row_numbers(x.bits)
     let found: Vec<u64> = []
@@ -1195,8 +1249,11 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
     let different = if simple { p.different() } else { p.count }
     let consecutive = simple && start < job.order.len() && job.order[start] == "proximity" && !settings.by_attribute &&
         (p.count > 2 || check_pair && settings.fields.len() > 1)
-    // A prefix summary can retrieve a few positions from the matching
-    // documents. Combined offsets would open every extension list.
+    // Where only the best field counts, few of a common word's documents may have it there. Then many windows are gone through at
+    // once: first it's looked up which documents have all words in it, and only those are read.
+    let titled = known.is_empty() && consecutive && !settings.all_alike() &&
+        if q.fields is .Some(ids) { settings.fields.len() > 1 && ids.len() == 1 && ids[0] == settings.fields[0] } else { false }
+    // A stored prefix can supply a few positions from the records. Combined offsets would open every extension list.
     let early = consecutive && !p.cursors.any({ c => c.summarized() })
     // Order by frequency once. Counting a prefix can visit thousands of lists.
     let order: Vec<(u64, u64)> = []
@@ -1206,6 +1263,9 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
     }
     let rarest = if order.is_empty() { GAP } else { order[0].0 }
     let best_field = q.fields.is_none() && check_pair && start + 1 < job.order.len() && job.order[start + 1] == "attributeRank" &&
+        settings.fields.len() > 1 && settings.weight(0) == 0 && settings.weight(1) != 0
+    // With more words too, a page of neighbours in the best field leaves only documents that have every word there.
+    let many_best = q.fields.is_none() && consecutive && p.count > 2 && start + 1 < job.order.len() && job.order[start + 1] == "attributeRank" &&
         settings.fields.len() > 1 && settings.weight(0) == 0 && settings.weight(1) != 0
     let by_place = consecutive && !settings.fields.is_empty() && settings.weight(0) == 0 &&
         (settings.fields.len() == 1 || settings.weight(1) != 0) && start + 2 < job.order.len() &&
@@ -1249,6 +1309,7 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
         earlier.paths.push(path)
     }
     let pending = Pending {}
+    let letter = extension != GAP && p.cursors[extension].summarized() && p.cursors[extension].long(disk)
     let sorted = best_field && sort == start + 2 && p.cursors[p.cursors.len() - 1].has_field_set()
     let after_sort = stored && sorted && sort + 1 < job.order.len() && job.order[sort + 1] == "wordPosition" &&
         p.terms[0].start == 0 && p.terms[0].forms.len() == 1
@@ -1291,10 +1352,6 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
         for f in t.forms { df += p.cursors[f.words[0]].df() }
         often = often_sorted(disk, df)
     }
-    // Where only the best field counts, few of a common word's documents may have it there. Then many windows are gone through at
-    // once: first it's looked up which documents have all words in it, and only those are read.
-    let titled = known.is_empty() && consecutive && !settings.all_alike() &&
-        if q.fields is .Some(ids) { settings.fields.len() > 1 && ids.len() == 1 && ids[0] == settings.fields[0] } else { false }
     let rows = Places.of(disk)
     // Where all fields count the same, what a document can cost at the least is told from the offsets alone.
     let alike = consecutive && settings.all_alike()
@@ -1309,8 +1366,15 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
     // Whether all words have to be in the best field.
     let bounded = bound_position || titled && by_place
     let group = sic.index.Window.new(0)
+    // Of a pair in the best field alone only the first word's place is compared if it's the rarer one and the last word has many lists.
+    // Their places are read once at most then, and not at all in windows where the first word is too far from its place.
+    let one_first = titled && check_pair && sort == MOST_RULES && order[0].1 == 0 && extension != GAP && p.cursors[extension].spread()
+    // What a cold store was asked for the first word alone. The last one still has to be asked for after that.
+    let first_asked = sic.index.Reach.new()
     // Whether it's worth comparing how close the words are to their places before anything else.
-    let placed = by_place && early && !first
+    let placed = by_place && (early || one_first) && !first
+    // Whether looking for all words in the best field still rules out most rows of a window.
+    let ruling_out = true
     // Try the earlier words alone after a large intersection. Go back to
     // intersecting first if they leave more than a quarter as many rows.
     let target = 0u64
@@ -1331,7 +1395,7 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
         if expired || settings.over(job.start) { break }
         let again = !rest.is_empty()
         let n = if again { scanned - 1 } else { scanned }
-        let flush = pending.full(n, end, settings.sample, settings.room.pending)
+        let flush = pending.full(n, end, settings.sample, settings.room.pending, if letter { .Some(p.cursors[extension]) } else { .None }, disk)
         if !flush && !again && !ended {
             let (length, last) = (top.best.len(), last_doc(top.best))
             let (from, to) = turn(mut top.best, n, end)
@@ -1591,13 +1655,18 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
             // A pair can fill the page with perfect proximity and field
             // rank partway through a scan. Check the field on the intersection
             // before reading every position of either word.
-            if !partial && perfect && !first && !ranked && known.is_empty() {
-                for t in p.terms {
+            let before = if many_best && ruling_out && !partial && top.best.len() == k && top.best[k - 1].costs[start] == 0 &&
+                top.best[k - 1].costs[start + 1] == 0 { row_count(bits) } else { 0 }
+            let titles = before > 64
+            if !partial && (perfect || titles) && !first && !ranked && known.is_empty() {
+                for i in 0..p.terms.len() {
+                    let t: view Term = p.terms[if titles { order[i].1 } else { i }]
                     // The last word's lists are only read together with its places.
                     if rough && t.first != 0 { break }
                     bits = t.candidates(p, disk, w, .Some(settings.fields[0]), bits)
                     if !bits.any({ x => x != 0 }) { break }
                 }
+                if titles && row_count(bits) > before / 4 { ruling_out = false }
                 if !bits.any({ x => x != 0 }) { continue }
             }
             // With perfect proximity and field rank, even the best possible
@@ -1654,9 +1723,11 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 target = count / 4
                 let price = top.price(k, start, true, literal_ties)
                 if price != GAP {
-                    p.within(disk, w, price, mut bits, order, mut rows.reach)
+                    if one_first { p.within(disk, w, price, mut bits, order, mut first_asked, .Some(settings.fields[0])) }
+                    else { p.within(disk, w, price, mut bits, order, mut rows.reach) }
                     let left = row_count(bits)
-                    placed = left <= target
+                    // One list costs little, and rules out more as the page gets better.
+                    placed = one_first || left <= target
                     if left == 0 { continue }
                     count = left
                 }

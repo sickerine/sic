@@ -1,0 +1,454 @@
+namespace sic.index
+
+/// Some documents that come, change and go, the same for the same `r`. The model gets them too.
+priv fn some_changes(mut r: std.rand.Rng, n: u64, mut model: std.OrderedMap<str, str>) -> Batch {
+    let b = Batch.new()
+    for _ in 0..n {
+        let id = r.below(120)
+        if r.below(4) == 0 { b.delete("$id"); let _ = model.remove("$id"); continue }
+        let json = "{\"id\":$id,\"text\":\"${if r.below(2) == 0 { "red" } else { "blue" }} x${r.below(90)}\",\"price\":${r.below(1000)}}"
+        b.put(json)
+        model.insert("$id", json)
+    }
+    b
+}
+
+priv fn grown(dir: str, seed: u64, mut model: std.OrderedMap<str, str>) -> Store needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let r = std.rand.seeded(seed)
+    let store = Store.open_logged(dir, [])?
+    errdefer Store.close(move store)
+    for _ in 0..6 {
+        let _ = store.write(some_changes(mut r, 40, mut model), ROOM)?
+        store.accept()
+    }
+    move store
+}
+
+/// A join that's to be there.
+priv fn Store.begun(s: Store) -> Copying needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let found = s.beside(.Small, BESIDE, false) { _ => true }?
+    match move found { .Some(c) => move c, .None => fail damaged("nothing to join") }
+}
+
+/// Whether a folder has a file for each segment, and none that's half written or that a join left.
+priv fn has_no_more(store: Store, dir: str) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    let names: Vec<str> = [f.name.clone() for f in std.sys.Fs.list(dir)?]
+    let files = names.filter({ n => n.ends_with(".seg") }).len()
+    files == s.segments() && !names.any({ n => staged(n) || n == "joining" })
+}
+
+test "a join beside the writer makes the segment that the writer would have made, less what was removed meanwhile" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let (model, again): (std.OrderedMap<str, str>, std.OrderedMap<str, str>) = (std.OrderedMap.new(), std.OrderedMap.new())
+        let (store, other) = (grown("/a", seed, mut model)?, grown("/b", seed, mut again)?)
+        defer Store.close(move store)
+        defer Store.close(move other)
+        let bell = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move bell)
+        let next = other.marks().1
+        assert other.merge_with_room(BESIDE, bell, { _ => true }, false, false, false, .Never, false)?
+        let c = store.begun()?
+        defer Copying.close(move c)
+        // What's written and removed meanwhile doesn't wait for it.
+        let (r, same) = (std.rand.seeded(seed + 1), std.rand.seeded(seed + 1))
+        for _ in 0..3 {
+            let _ = store.write(some_changes(mut r, 30, mut model), ROOM)?
+            store.accept()
+            let _ = other.write(some_changes(mut same, 30, mut again), ROOM)?
+            other.accept()
+        }
+        assert c.join()?
+        assert std.sys.Fs.read(segment_path("/a", c.id))? == std.sys.Fs.read(segment_path("/b", next))?
+        let before = store.snapshot()?
+        defer Snapshot.close(move before)
+        let changes: u64 = store.records().len()
+        assert store.swap_in(mut c)? && !store.swap_in(mut c)?
+        assert is_like(store, model)? && is_like(other, model)?
+        let (after, like) = (store.snapshot()?, other.snapshot()?)
+        defer Snapshot.close(move after)
+        defer Snapshot.close(move like)
+        assert after.segments() < before.segments() && after.segments() == like.segments()
+        for word in ["red", "blue", "x7", "x40"] { assert after.df(word) == before.df(word) && after.df(word) == like.df(word) }
+        for key in model.keys() { assert after.number(key) == before.number(key) && after.number(key) == like.number(key) }
+        for i in 0..after.segments() { assert after.segment(i).docs == like.segment(i).docs && after.state_of(i).1 == like.state_of(i).1 }
+        // The log only gets the name of the file.
+        let new = store.records()
+        assert changes == 9 && new.len() == 1 && new[0].len() < 4_000
+    }
+}
+
+test "a join beside the writer leaves nothing behind that nobody took" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let model: std.OrderedMap<str, str> = std.OrderedMap.new()
+        let store = grown("/a", seed, mut model)?
+        defer Store.close(move store)
+        if (store.beside(.Small, BESIDE, false) { _ => false }?) is .Some(c) { Copying.close(move c); assert false }
+        for stops in [false, true] {
+            let c = store.begun()?
+            let told = try std.sys.Fs.exists("/a/joining")
+            if stops { c.stops.with { x => x.store(true, .Release) } }
+            let path: str = segment_path("/a", c.id)
+            let made = try c.join()
+            let there = try std.sys.Fs.exists(path)
+            // One that's done may be left all the same.
+            let takes = !stops && seed % 2 == 0
+            let used: Option<bool> = if takes { try store.swap_in(mut c) } else { .Some(false) }
+            Copying.close(move c)
+            assert told? && made? == !stops && there? == !stops && used == .Some(takes)
+            assert std.sys.Fs.exists(path)? == takes && !std.sys.Fs.exists("/a/joining")?
+            assert is_like(store, model)?
+            if stops { continue }
+            // Only those that it replaced may stay until the next manifest.
+            store.settle()?
+            assert has_no_more(store, "/a")?
+            for i in 0..3 {
+                let b = Batch.new()
+                b.put("{\"id\":\"more$i\",\"text\":\"blue\"}")
+                model.insert("more$i", "{\"id\":\"more$i\",\"text\":\"blue\"}")
+                let _ = store.write(b, ROOM)?
+                store.accept()
+            }
+        }
+        store.settle()?
+        assert has_no_more(store, "/a")?
+    }
+}
+
+/// What outlives a process: what its log got, how much of that is safe, and what the index said after each record.
+priv struct Outlived { log: Vec<std.bytes.Bytes> = [], synced: u64 = 0, models: Vec<std.OrderedMap<str, str>> = [] }
+
+priv fn is_cut() -> bool needs { std.sim.Disk } fails { std.sys.IoError } { std.sim.Disk.run(.CutState)? is .Cut { hit: true, .. } }
+
+/// Gives the records of the last change to the log, which a process that was killed at it didn't get to.
+priv fn Outlived.get(mut o: Outlived, store: Store, model: std.OrderedMap<str, str>, mut r: std.rand.Rng) needs { std.sys.Fs, std.sim.Disk } fails { Error, std.sys.IoError } {
+    let new = some_lightened(store, store.records(), mut r)?
+    if is_cut()? { return }
+    o.log.append_move(move new)
+    while o.models.len() <= o.log.len() { o.models.push(model.clone()) }
+    store.accept()
+}
+
+/// Writes, joins beside that, and now and then makes the index safe, until it's done or killed. Tells how many joins were taken.
+priv fn Outlived.live(mut o: Outlived, seed: u64) -> u64 needs { std.sys.Fs, std.sim.Disk, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let r = std.rand.seeded(seed)
+    let model: std.OrderedMap<str, str> = std.OrderedMap.new()
+    o.models.push(model.clone())
+    let store = Store.open_logged("/data/db", [])?
+    defer Store.close(move store)
+    let out: Vec<Copying> = Vec.new_linear()
+    defer out.drain_with { move c => Copying.close(move c) }
+    let (stage, taken) = (0u64, 0u64)
+    for i in 0..30 {
+        if is_cut()? { return taken }
+        if i < 3 || r.below(2) == 0 {
+            if r.below(12) == 0 {
+                // A manifest never knows more than what's safe in the log.
+                o.synced = o.log.len()
+                store.settle()?
+                continue
+            }
+            let _ = store.write(some_changes(mut r, 1 + r.below(30), mut model), ROOM)?
+            o.get(store, model, mut r)?
+            if r.below(3) == 0 { o.synced = o.log.len() }
+            continue
+        }
+        if stage == 0 {
+            if (store.beside(.Small, BESIDE, false) { _ => true }?) is .Some(c) { out.push_linear(move c); stage = 1 }
+        } else if stage == 1 {
+            for c in mut out { let _ = c.join()? }
+            stage = 2
+        } else {
+            for c in mut out {
+                if !store.swap_in(mut c)? { continue }
+                taken += 1
+                o.get(store, model, mut r)?
+            }
+            std.mem.replace(mut out, Vec.new_linear()).drain_with { move c => Copying.close(move c) }
+            stage = 0
+        }
+    }
+    taken
+}
+
+test "joins beside the writer survive a kill and a power cut at every write and sync, also if the last records are lost" (seed: u64) {
+    let (at, edges) = (0u64, 0u64)
+    // The first pass only counts what's written, removed, renamed and synced.
+    while at <= edges {
+        provide { std.sim.SimDisk, std.tasks.PoolTasks } {
+            let rng = std.rand.seeded(seed * 1000 + at)
+            let o = Outlived {}
+            provide { std.sys.SimFs } {
+                std.sys.Fs.make_dir_all("/data")?
+                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+                let _ = std.sim.Disk.run(.Cut { at, before: rng.below(2) == 0 })?
+                if at > 0 { let _: Option<u64> = try o.live(seed) } else {
+                    assert o.live(seed)? > 1
+                    if std.sim.Disk.run(.CutState)? is .Cut { edges: n, .. } { edges = n }
+                }
+            }
+            if o.models.is_empty() { o.models.push(std.OrderedMap.new()) }
+            // The next process may have a look at what there is before the power goes.
+            let looks = rng.below(2) == 0
+            if looks {
+                let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+                provide { std.sys.SimFs } {
+                    let store = Store.open_logged("/data/db", o.log, false, .None, false)?
+                    defer Store.close(move store)
+                    assert is_like(store, o.models[o.log.len()])?
+                }
+            }
+            if rng.below(3) > 0 {
+                if looks { std.sim.Disk.crash(rng.next()) } else { let _ = std.sim.Disk.run(.CutCrash { seed: rng.next() })? }
+                o.log.truncate(o.synced + rng.below(o.log.len() - o.synced + 1))
+            } else if !looks { let _ = std.sim.Disk.run(.Cut { at: 0, before: false })? }
+            provide { std.sys.SimFs } {
+                let model = o.models[o.log.len()].clone()
+                let store = Store.open_logged("/data/db", o.log)?
+                defer Store.close(move store)
+                assert is_like(store, model)?
+                for _ in 0..3 {
+                    let _ = store.write(some_changes(mut rng, 9, mut model), ROOM)?
+                    store.accept()
+                }
+                let c = store.begun()?
+                let made = try c.join()
+                let used = try store.swap_in(mut c)
+                Copying.close(move c)
+                assert made? && used? && is_like(store, model)?
+                store.settle()?
+                assert is_like(store, model)? && has_no_more(store, "/data/db")?
+            }
+        }
+        at += if at == 0 { 1 + seed % 3 } else { 3 }
+    }
+}
+
+test "a join beside the writer makes the name of a new index safe, for its record says nothing of what's in the file" (seed: u64) {
+    let synced: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+    defer Shared.release_mutex(move synced)
+    provide { std.sys.MemFs, std.tasks.PoolTasks, Noting(synced) } {
+        let model: std.OrderedMap<str, str> = std.OrderedMap.new()
+        let store = grown("/data/db", seed, mut model)?
+        defer Store.close(move store)
+        let before: Vec<str> = Shared.with_mutex(synced) { mut all => all.clone() }
+        let c = store.begun()?
+        defer Copying.close(move c)
+        assert c.join()?
+        let after: Vec<str> = Shared.with_mutex(synced) { mut all => all.clone() }
+        assert !before.contains("/data") && after.contains("/data") && after.contains("/data/db")
+    }
+}
+
+test "taking a join from beside the writer costs no write, no sync and a record that only names it" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+        let model: std.OrderedMap<str, str> = std.OrderedMap.new()
+        let store = grown("/a", seed, mut model)?
+        defer Store.close(move store)
+        let c = store.begun()?
+        defer Copying.close(move c)
+        assert c.join()?
+        let _ = store.records()
+        let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+        assert store.swap_in(mut c)?
+        let new = store.records()
+        assert std.sim.Disk.run(.CutState)? is .Cut { edges: 0, .. }
+        assert new.len() == 1 && new[0].len() < 4_000
+    }
+}
+
+test "a join beside the writer isn't taken if its segments are gone or got more than fewer rows, nor before the last batch counts" (seed: u64) {
+    for what in 0..7u64 {
+        provide { std.sys.MemFs, std.tasks.PoolTasks } {
+            let model: std.OrderedMap<str, str> = std.OrderedMap.new()
+            let store = grown("/a", seed, mut model)?
+            defer Store.close(move store)
+            if what == 3 {
+                put_long(store, mut model)?
+            }
+            let c = store.begun()?
+            defer Copying.close(move c)
+            let first = seed % 2 == 0
+            if first { assert c.join()? }
+            let b = Batch.new()
+            match what {
+                0 => b.settings = .Some(Settings { searchable: ["text"] }),
+                // The segments stay, and get a column in a file of its own.
+                5 => b.settings = .Some(Settings { filterable: ["price"] }),
+                // These change nothing in a segment.
+                6 => b.settings = .Some(Settings { exact: ["text"] }),
+                1 => { b.clear(); model = std.OrderedMap.new() },
+                2 => for key in model.keys() { b.delete(key) },
+                // So many that the numbers would get a file of their own.
+                3 => b.all_get(7, mut model),
+                _ => b.put("{\"id\":\"more\",\"text\":\"blue\"}"),
+            }
+            if what == 2 { model = std.OrderedMap.new() }
+            if what == 4 { model.insert("more", "{\"id\":\"more\",\"text\":\"blue\"}") }
+            let _ = store.write(b, ROOM)?
+            if what != 4 { store.accept() }
+            if !first { assert c.join()? }
+            let takes = what == 3 || what == 6
+            assert store.swap_in(mut c)? == takes && is_like(store, model)?
+            store.accept()
+            // Nothing of the batch was in the way but that it didn't count yet.
+            assert store.swap_in(mut c)? == (what == 4) && is_like(store, model)?
+            // Making the index safe leaves the file of a join that's still out where it is, for as long as somebody may take it.
+            store.settle()?
+            assert what == 4 || takes || std.sys.Fs.exists(segment_path("/a", c.id))?
+        }
+    }
+}
+
+/// Three segments of documents with so much text that new numbers cost less than new rows.
+priv fn put_long(store: Store, mut model: std.OrderedMap<str, str>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    for k in 0..3 {
+        let b = Batch.new()
+        for id in 0..400 {
+            let json = "{\"id\":${k * 400 + id},\"text\":\"red ${"some more words ".repeat(20)}$id\",\"price\":${id + 1}}"
+            b.put(json)
+            model.insert("${k * 400 + id}", json)
+        }
+        if k == 0 { b.settings = .Some(Settings { searchable: ["text"], filterable: ["price"] }) }
+        let _ = store.write(b, ROOM)?
+        store.accept()
+    }
+}
+
+/// Gives all documents another price.
+priv fn Batch.all_get(mut b: Batch, price: u64, mut model: std.OrderedMap<str, str>) {
+    let next: std.OrderedMap<str, str> = std.OrderedMap.new()
+    for (key, json) in model.entries() {
+        b.update("{\"id\":$key,\"price\":$price}")
+        next.insert(key.clone(), "${json.split(",\"price\":")[0]},\"price\":$price}")
+    }
+    model = move next
+}
+
+test "segments with new numbers are joined beside the writer, also if only the log knows these, and get no others meanwhile" {
+    // Whether the numbers are only in the log, change again meanwhile, get columns of their own through new settings, or get them all the
+    // same as if nobody knew of the join.
+    for (logged, again, renews, unknown) in [(true, false, false, false), (false, false, false, false), (true, true, false, false), (true, false, true, false), (true, true, false, true)] {
+        provide { std.sys.MemFs, std.tasks.PoolTasks } {
+            let model: std.OrderedMap<str, str> = std.OrderedMap.new()
+            let log: Vec<std.bytes.Bytes> = []
+            // That's where new columns wait until the log is cleared.
+            std.sys.Fs.make_dir_all("/dev/shm")?
+            {
+                let store = Store.open_logged("/a", [])?
+                defer Store.close(move store)
+                put_long(store, mut model)?
+                let first = Batch.new()
+                first.all_get(7, mut model)
+                let _ = store.write(first, ROOM)?
+                store.accept()
+                if !logged { store.settle()?; let _ = store.records() }
+                let c = store.begun()?
+                defer Copying.close(move c)
+                let before: Vec<u64> = [c.state.renewed_by(i) for i in c.start..c.end]
+                assert before.len() == 3 && before.all({ id => id != 0 }) && (store.held_bytes() != 0) == logged
+                let b = Batch.new()
+                if again { b.all_get(8, mut model) }
+                if unknown { Shared.with_mutex(store.pool) { mut p => p.joined.clear() } }
+                if renews { b.settings = .Some(Settings { searchable: ["text"], filterable: ["price", "id"] }) }
+                if again || renews {
+                    let _ = store.write(b, ROOM)?
+                    store.accept()
+                }
+                assert c.join()?
+                // All rows are gone if they were written anew.
+                assert store.swap_in(mut c)? == (!again && !renews) && is_like(store, model)?
+                log.append_move(store.records())
+            }
+            let store = Store.open_logged("/a", log)?
+            defer Store.close(move store)
+            assert is_like(store, model)?
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert (s.segments() == 1) == (!renews && !unknown)
+            let field = s.field("price") ?? fail damaged("field")
+            for i in 0..s.segments() { assert Column.open(s.segment(i).column_bytes(field) ?? []).values == 1 }
+        }
+    }
+}
+
+/// Writes a segment of so many new documents.
+priv fn more(store: Store, mut next: u64, n: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let b = Batch.new()
+    for i in next..next + n { b.put("{\"id\":$i,\"text\":\"red x$i\"}") }
+    next += n
+    let _ = store.write(b, ROOM)?
+    store.accept()
+}
+
+priv fn less(store: Store, from: u64, n: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let b = Batch.new()
+    for i in from..from + n { b.delete("$i") }
+    let _ = store.write(b, ROOM)?
+    store.accept()
+}
+
+priv fn picked(store: Store, most: Limits, left_out: Vec<u64>) -> Option<(u64, u64)> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    s.state.pick(most, BESIDE, left_out)
+}
+
+test "what's joined beside the writer goes by the documents that are left, and by what's read for them" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let (store, next) = (Store.open_logged("/a", [])?, 0u64)
+        defer Store.close(move store)
+        for n in [80u64, 15, 70, 60, 60, 10] { more(store, mut next, n)? }
+        let (small, large) = (Limits { rows: 100 }, Limits { rows: 400, from: 50, least: 3 })
+        assert picked(store, small, [])? is .None
+        // Not across the small one in front of them, nor with the one behind.
+        assert picked(store, large, [])? == .Some((2, 5))
+        assert picked(store, Limits { rows: 400, from: 50, least: 4 }, [])? is .None && picked(store, Limits { rows: 400, bytes: 2000, from: 50, least: 3 }, [])? is .None
+        assert picked(store, Limits { rows: 150, from: 50, least: 3 }, [])? is .None
+        // A byte too few for the three together.
+        let bytes = { let s = store.snapshot()?; defer Snapshot.close(move s); s.pieces()[2].bytes + s.pieces()[3].bytes + s.pieces()[4].bytes }
+        assert picked(store, Limits { rows: 400, bytes, from: 50, least: 3 }, [])? == .Some((2, 5)) && picked(store, Limits { rows: 400, bytes: bytes - 1, from: 50, least: 3 }, [])? is .None
+        less(store, 0, 39)?
+        assert picked(store, small, [])? is .None
+        less(store, 39, 6)?
+        assert picked(store, small, [])? == .Some((0, 2))
+        let first = { let s = store.snapshot()?; defer Snapshot.close(move s); s.pieces()[0].id }
+        assert picked(store, small, [first])? is .None && picked(store, large, [first])? == .Some((2, 5))
+    }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let (store, next) = (Store.open_logged("/a", [])?, 0u64)
+        defer Store.close(move store)
+        for n in [3000u64, 5, 3, 500] { more(store, mut next, n)? }
+        // The join holds nothing but what it joins.
+        {
+            let c = store.begun()?
+            defer Copying.close(move c)
+            assert c.state.files.len() == 2 && c.state.info.pieces.len() == 2 && c.start == 0 && c.end == 2
+        }
+        less(store, 0, 2996)?
+        assert picked(store, Limits { rows: 100 }, [])? == .Some((1, 3))
+    }
+}
+
+test "a join beside the writer isn't taken before there's a safe state that its record can build on" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let model: std.OrderedMap<str, str> = std.OrderedMap.new()
+        {
+            let store = grown("/a", seed, mut model)?
+            defer Store.close(move store)
+            store.settle()?
+        }
+        let store = Store.open_logged("/a", [])?
+        defer Store.close(move store)
+        let c = store.begun()?
+        defer Copying.close(move c)
+        assert c.join()? && !store.swap_in(mut c)? && is_like(store, model)?
+        let b = Batch.new()
+        b.put("{\"id\":\"more\",\"text\":\"blue\"}")
+        model.insert("more", "{\"id\":\"more\",\"text\":\"blue\"}")
+        let _ = store.write(b, ROOM)?
+        store.accept()
+        assert store.swap_in(mut c)? && is_like(store, model)?
+    }
+}
