@@ -1,6 +1,6 @@
 # Batch 1: is a candidate as good as its base, and what do searches cost at 93 million papers
 
-Six jobs for sic (https://github.com/sickerine/sic), each a file with its cores, memory, hours and SU at the top. They stop themselves, leave nothing on the node, use public data only and never start another job. Commits are whole hashes that are on GitHub.
+Seven jobs for sic (https://github.com/sickerine/sic), each a file with its cores, memory, hours and SU at the top. They stop themselves, leave nothing on the node, use public data only and never start another job. Commits are whole hashes that are on GitHub.
 
 | | job | decides | cores, GB | hours | SU at most, each | likely | when |
 |---|---|---|---:|---:|---:|---:|---|
@@ -11,6 +11,7 @@ Six jobs for sic (https://github.com/sickerine/sic), each a file with its cores,
 | 3 | `3-load93.sh HASH` | the size of all of OpenAlex in the closed format; makes the store for 4 | 16, 32 | 2.5 | 31 | 20 | once, when the commit is named (31 December, evening) |
 | 4 | `4-survey93.sh NEW BASE` | which search is mended next, and what got dearer only at this size | 8, 48 | 1.75 | 18.4 | 11 | when searches changed |
 | 5 | `5-first465.sh NEW BASE STORE` | which searches among all 464.8 million papers miss 50 ms, and what joining the segments changes | 8, 48 | 2.5 | 26.2 | 13 | twice: before and after the segments are joined |
+| 6 | `6-singles.sh NEW BASE [COMMIT...]` | which searches that a check found over 5% dearer still are, and since which commit | 8, 20 | 1 | 6.6 | 2 | after a check that's NOT GOOD |
 
 **There's no daily number.** Whatever is worth running goes out when it's ready, at most 100 SU an hour altogether. SU are reckoned as 0.75 for a core and hour with 2 GB and 0.14 for each further GB and hour. "Likely" is reckoned from earlier loads and searches there, not measured.
 
@@ -19,7 +20,7 @@ Six jobs for sic (https://github.com/sickerine/sic), each a file with its cores,
 
     ./fetch.sh NEW BASE && sbatch 1-check.sh NEW BASE
 
-`fetch.sh` only downloads. The first job that needs a commit builds it, with Clang 16 and `lld` as before, and keeps the program in `$SHARE/sic-batch`. Without Slurm the same files run with `bash`.
+`fetch.sh` only downloads. The first job that needs a commit builds it, with Clang 16, `lld` and `perl`, and keeps the program in `$SHARE/sic-batch/nightly`. **It's built like the ones people download,** with `version.sh` and `--lto thin`, some 5 minutes each. The programs in `$SHARE/sic-batch/programs` were built more plainly and aren't used any more, and results from now on end with `-lto`, so nothing is mixed. NOT BUILT: please send what it says. A program that GitHub built can be put there as `nightly/HASH`, but then for both sides. Without Slurm the same files run with `bash`.
 
 **Meilisearch's program needs glibc 2.39,** as in Ubuntu 24.04. Only `2-random.sh` uses it, and says NOT STARTED at once if it can't start. On an older system: put Ubuntu 24.04's libraries in a folder, name the program `meilisearch-1.60.2.program`, and put this in its place, executable. `fetch.sh` leaves it alone.
 
@@ -40,6 +41,7 @@ In this order, each read before the next one starts. The last one waits for job 
 If a try says anything else, please send its output and start nothing more of that job.
 
 ## Then
+0. **6, before everything else:** `./fetch.sh 258ee76bff151634feb472b985f27b27178cecb1 7163247a03c0b48276957b0289929139dfa50d16 && sbatch 6-singles.sh 258ee76bff151634feb472b985f27b27178cecb1 7163247a03c0b48276957b0289929139dfa50d16`. LEVEL: a whole search for the commit can stop. STILL DEARER: the same command with up to three commits between them behind it counts these too, a column each.
 1. **2**, before the release of nightly.31: `2-random.sh 258ee76bff151634feb472b985f27b27178cecb1 31`.
 2. **1b, the first count that waits,** if `stores.sh` shows the store in format 8: `sbatch --mem=32G --time=01:15:00 1b-count.sh e8d8a5ca925b9e7ef98841d9548c5d12e1f93cd6 911dbc8c2a58f3d510a3266eb033db9862472c1c 93 searches/hunt-years.json`. Decides whether distinct by year goes into nightly.32 as it is.
 3. **1**, once alone: `1-check.sh 258ee76bff151634feb472b985f27b27178cecb1 7163247a03c0b48276957b0289929139dfa50d16`. It says what the joined state costs against nightly.30, and leaves a store of 10.3 million papers in each format, 6 GB each. NOT GOOD is a likely answer.

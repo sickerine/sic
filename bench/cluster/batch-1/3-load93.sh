@@ -13,9 +13,9 @@ oa=${OA:-$SHARE/sic-oa} kept=$sic/stores93/$hash sorted=${OA:-$SHARE/sic-oa}/sor
 room "${ROOM:-170}"; program "$hash"; work=$here/93; mkdir "$work"; cp "$oa/manifest.json" "$work/" || exit 2
 results() { cp "$work"/load.txt "$work"/store/grow.json "$here"/*.txt "$to/" 2>/dev/null; rm -rf "$kept.new-$$"; }
 if [ ! -e "$sorted/plan.json" ]; then
-  [ -x "$sic/programs/subjects-$T" ] || { program "$T" sic.subjects.main && mv "$sic/programs/$T" "$sic/programs/subjects-$T"; } || exit 2
+  [ -x "$sic/programs/subjects-$T" ] || program "$T" sic.subjects.main "$sic/programs/subjects-$T"
   PYTHONPATH=$sic/numpy run 30 python3 "$tools/bench/subject_order/sort.py" "$sic/programs/subjects-$T" "$work/manifest.json" "$oa/files" "$sorted" --every 5 --cores "$cores" > "$here/sort.txt" 2>&1 || { tail -20 "$here/sort.txt"; exit 2; }
 fi
-run 110 python3 "$tools/bench/all_papers.py" "$work" "$sic/programs/$hash" --every 5 --memory 4GiB --cores "$cores" --room "${FREE:-60}" --sorted "$sorted" > "$here/load-log.txt" 2>&1 || { tail -30 "$here/load-log.txt" | cut -c1-200; echo "NOT LOADED"; exit 1; }
+run 110 python3 "$tools/bench/all_papers.py" "$work" "$built/$hash" --every 5 --memory 4GiB --cores "$cores" --room "${FREE:-60}" --sorted "$sorted" > "$here/load-log.txt" 2>&1 || { tail -30 "$here/load-log.txt" | cut -c1-200; echo "NOT LOADED"; exit 1; }
 mkdir -p "$sic/stores93" && cp -r "$work" "$kept.new-$$" && mv "$kept.new-$$" "$kept" || { echo "NOT KEPT"; exit 1; }
 cat "$kept/load.txt"

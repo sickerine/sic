@@ -17,8 +17,8 @@ case $size in 10) store=$sic/stores;; 93) store=$sic/stores93;; /*) store=$here/
 [ -n "$searches" ] || searches=$(ls -t "$sic"/stores/*/questions.json 2>/dev/null | head -1); [[ $searches = /* ]] || searches=$batch/$searches
 [ -s "$searches" ] || { echo "NOT STARTED: no searches, or no store yet"; exit 2; }
 [ "$size" = 10 ] && minutes=30 need=15 || minutes=50 need=80
-room "${ROOM:-$need}"; links; program "$base"; program "$new"; mkdir "$here/work"; cp "$to/counts.json" "$here/work/" 2>/dev/null
+room "${ROOM:-$need}"; links; program "$base"; program "$new"; mkdir "$here/work"; left=$((minutes + 5 - SECONDS / 60)); [ $left -ge $minutes ] || minutes=$left; cp "$to/counts.json" "$here/work/" 2>/dev/null
 results() { cp "$here"/work/{result.txt,dearest.tsv,dearer.tsv,counts.json,replies.ndjson} "$here/log.txt" "$to/" 2>/dev/null; }
-run $((minutes + 15)) python3 "$tools/bench/survey.py" "$here/work" "$sic/programs/$base" "$sic/programs/$new" "$store" "$searches" --rounds 4 --cores "$cores" --minutes "${MINUTES:-$minutes}" > "$here/log.txt" 2>&1
-s=$?; mkdir "$here/small"; [ ! -d "$here/work/large" ] || ! grep -q showRankingScoreDetails "$searches" || run 5 python3 "$batch/first465_replies.py" "$tools/bench" "$sic/programs/$new" "$here/work/large" "$here/small" "$searches" "$here/work/replies.ndjson" >> "$here/log.txt" 2>&1
+run $((minutes + 5)) python3 "$tools/bench/survey.py" "$here/work" "$built/$base" "$built/$new" "$store" "$searches" --rounds 4 --cores "$cores" --minutes "${MINUTES:-$minutes}" > "$here/log.txt" 2>&1
+s=$?; mkdir "$here/small"; [ ! -d "$here/work/large" ] || ! grep -q showRankingScoreDetails "$searches" || run 5 python3 "$batch/first465_replies.py" "$tools/bench" "$built/$new" "$here/work/large" "$here/small" "$searches" "$here/work/replies.ndjson" >> "$here/log.txt" 2>&1
 [ -s "$here/work/result.txt" ] && cat "$here/work/result.txt" || { echo "NO ANSWER, ended with $s"; tail -20 "$here/log.txt" | cut -c1-200; s=2; }; exit $s

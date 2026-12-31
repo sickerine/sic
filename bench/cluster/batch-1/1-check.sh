@@ -13,16 +13,17 @@
 new=${1:?NEW} base=${2:?BASE}; shift 2; batch=${BATCH:-${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")" && pwd)}}; . "$batch/node.sh" "check-${new:0:8}-${base:0:8}"
 room 60; links; results() { cp "$here"/work/result.* "$here/log.txt" "$to/" 2>/dev/null; cp "$here/own/result.txt" "$to/own-store.txt" 2>/dev/null; cp "$here/own/counts.json" "$to/own-store.json" 2>/dev/null; }
 own=${SEARCHES:-}; [ -z "$own" ] || { [[ $own = /* ]] || own=$batch/$own; [ -s "$own" ] && [[ " $* " = *" --load "* ]] || { echo "NOT STARTED: SEARCHES needs a file that's there, and --load"; exit 2; }; }
-minutes=70; [ -z "$own" ] || minutes=60  # What comes after needs the rest.
 RECORDS=${RECORDS-10300310} papers=${OPENALEX:?} stores=(--stores "$sic/stores")
 # TRY=yes: two files of papers, nothing kept. With the same commit twice it has to say GOOD.
 [ -z "${TRY:-}" ] || { mkdir "$here/papers"; ln -s "$OPENALEX"/000[01].ndjson.gz "$here/papers/"; papers=$here/papers stores=() FILES=2 RECORDS=; }
 files=$(ls "$papers"/*.ndjson.gz | wc -l); [ "$files" = "${FILES:-103}" ] || { echo "NOT STARTED: $files files of papers"; exit 2; }
 program "$base"; program "$new"
-run $((minutes + 10)) python3 "$tools/bench/candidate.py" "$here/work" "$sic/programs/$base" "$sic/programs/$new" "$papers" "${stores[@]}" ${RECORDS:+--records "$RECORDS"} --cores "$cores" --minutes $minutes "$@" 2> "$here/log.txt" > "$here/out.txt"
+# What building took is gone, and what comes after needs its part.
+minutes=$((80 - SECONDS / 60)); [ -z "$own" ] || minutes=$((minutes - 15)); [ $minutes -le 70 ] || minutes=70
+run $((minutes + 7)) python3 "$tools/bench/candidate.py" "$here/work" "$built/$base" "$built/$new" "$papers" "${stores[@]}" ${RECORDS:+--records "$RECORDS"} --cores "$cores" --minutes $minutes "$@" 2> "$here/log.txt" > "$here/out.txt"
 s=$?; [ -s "$here/work/result.txt" ] && cat "$here/work/result.txt" || { echo "NO ANSWER, ended with $s"; tail -20 "$here/log.txt" | cut -c1-200; s=2; }
 if [ -n "$own" ] && [ $s != 2 ]; then
   echo; echo "$(basename "$own") in the store that ${new:0:8} loaded:"
-  run 14 python3 "$tools/bench/survey.py" "$here/own" "$sic/programs/$base" "$sic/programs/$new" "$here/work/new/store" "$own" --rounds 4 --cores "$cores" --minutes 10 >> "$here/log.txt" 2>&1; o=$?
+  run 14 python3 "$tools/bench/survey.py" "$here/own" "$built/$base" "$built/$new" "$here/work/new/store" "$own" --rounds 4 --cores "$cores" --minutes 10 >> "$here/log.txt" 2>&1; o=$?
   cat "$here/own/result.txt" 2>/dev/null || { echo "NO ANSWER, ended with $o"; tail -5 "$here/log.txt" | cut -c1-200; o=2; }; [ $o = 0 ] || s=$o
 fi; exit $s
