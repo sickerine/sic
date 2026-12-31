@@ -18,8 +18,8 @@ All are changed: put into another form, and without what isn't needed to cut tex
 | `thai.blood` | [PyThaiNLP](https://github.com/PyThaiNLP/pythainlp), `words_th.txt` | given up by the PyThaiNLP project | [CC0 1.0](dictionaries/licences/thai.txt) |
 | `khmer.blood` | [ICU](https://github.com/unicode-org/icu), `khmerdict.txt` | Unicode, Inc. and others; International Business Machines Corporation and others | [Unicode License V3](dictionaries/licences/khmer.txt) |
 | `chinese.blood` | [jieba](https://github.com/fxsjy/jieba) 0.42.1, `dict.txt` | 2013 Sun Junyi | [MIT](dictionaries/licences/chinese.txt) |
-| `japanese.blood`, `japanese_costs.blood`, `japanese_rests.blood` | [UniDic](https://clrd.ninjal.ac.jp/unidic/) for MeCab 2.1.2 | 2011-2013 The UniDic Consortium | [BSD](dictionaries/licences/japanese.txt), chosen from the three it offers |
-| `korean.blood` | [mecab-ko-dic](https://bitbucket.org/eunjeon/mecab-ko-dic) 2.1.1-20180720 | Yongwoon Lee and Yungho Yu | [Apache 2.0](dictionaries/licences/korean.txt) |
+| `japanese.blood`, `japanese_words.blood`, `japanese_costs.blood`, `japanese_shared.blood` | [UniDic](https://clrd.ninjal.ac.jp/unidic/) for MeCab 2.1.2 | 2011-2013 The UniDic Consortium | [BSD](dictionaries/licences/japanese.txt), chosen from the three it offers |
+| `korean.blood`, `korean_words.blood`, `korean_costs.blood`, `korean_shared.blood` | [mecab-ko-dic](https://bitbucket.org/eunjeon/mecab-ko-dic) 2.1.1-20180720 | Yongwoon Lee and Yungho Yu | [Apache 2.0](dictionaries/licences/korean.txt) |
 
 ## Unicode data: Unicode License V3
 
