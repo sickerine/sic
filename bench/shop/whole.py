@@ -140,7 +140,7 @@ def race(a):
     groups = limited()
     if any(wanted(a.only, "meilisearch", x) for x in ("all", "texts")) and not matches(f"{a.folder}/app/meilisearch"):
         raise SystemExit(f"fetch Meilisearch {VERSION} first")
-    how = {"meilisearch": VERSION, "commit": about["commit"], "sic": hashlib.sha256(open(program, "rb").read()).hexdigest()[:16], "products": a.products, "seconds": a.seconds, "hold": a.hold, "kinds": a.kinds, "rates": a.rates, "cores": a.cores, "only": a.only or ["sic", "elasticsearch", "meilisearch"], "limited": groups}
+    how = {"meilisearch": VERSION, "commit": about["commit"], "sic": hashlib.sha256(open(program, "rb").read()).hexdigest()[:16], "products": a.products, "seconds": a.seconds, "hold": a.hold, "kinds": a.kinds, "rates": a.rates, "warm": a.warm, "cores": a.cores, "only": a.only or ["sic", "elasticsearch", "meilisearch"], "limited": groups}
     path = f"{a.folder}/results.jsonl"
     lines = [json.loads(line) for line in open(path)] if os.path.exists(path) else []
     if not lines:
@@ -227,7 +227,7 @@ def race(a):
             s = a.seconds
             ended, said = called([*front, "run", engine, store, f"{a.folder}/shop", str(a.products), "--parts", *([] if a.no_most else ["most"]), "both", "--kinds", *a.kinds, "--most", str(max(3, min(60, s // 3))), "--hold", str(s if a.hold is None else a.hold),
                                   "--seconds", str(s), "--rates", *map(str, a.rates), "--batch", "100", "--senders", "4", "--connections", "4", "--window", "1000",
-                                  *(["--times"] if a.times else []), *(["--refresh", refresh] if refresh else []), *(["--changed", f"{store}/changed.json"] if once else [])], a.limit, env, log)
+                                  "--warm", str(a.warm), *(["--times"] if a.times else []), *(["--refresh", refresh] if refresh else []), *(["--changed", f"{store}/changed.json"] if once else [])], a.limit, env, log)
             note(round=r, name=name, ended=ended, result=said)
             if once and ended == 0 and (a.keep or later or r < a.rounds):
                 os.rename(store, loaded)
@@ -349,6 +349,7 @@ def main():
     p.add_argument("--hours", type=float, default=3.7, help="no run is begun that might not end within this")
     p.add_argument("--cores", type=int, nargs=2, metavar=("SERVER", "CLIENTS"), help="how many of the cores given each side gets, if not three quarters and the rest")
     p.add_argument("--whole-rounds", action="store_true", help="when started again after a stop in the middle of a round, all engines run that round again, not only those that were missing")
+    p.add_argument("--warm", type=int, default=0, help="seconds of changes and searches before the first kind, which don't count")
     p.add_argument("--times", action="store_true", help="keep each search's and each looked-for change's time, as race.py says")
     p.add_argument("--keep", action="store_true", help="leave the store that all rounds went on with, for a race in another folder that has the same `stores`")
     p.add_argument("--only", nargs="*", choices=[*dict.fromkeys(x for e, f, how, _ in RUNS for x in (e, f"{e}-{f}", *([f"{e}-{how}"] if how else [])))])

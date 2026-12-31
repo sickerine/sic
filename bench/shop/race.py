@@ -762,6 +762,9 @@ def run(a):
                 if held and strictly:
                     break
         if "both" in a.parts:
+            if a.warm:
+                # Kept, but never counted: a server that has just started is slow with whatever comes first.
+                result["warm"] = go(seconds=a.warm, kind="price", rate=a.rates[0], searches=True, probe=True)
             for kind in a.kinds:
                 for rate in a.rates:
                     quiet(engine, 60)
@@ -820,6 +823,7 @@ def main():
     x.add_argument("--most", type=float, help="seconds of looking for the most changes a second, if not --seconds")
     x.add_argument("--alone", type=float, help="seconds of searches without changes, if not --seconds")
     x.add_argument("--parts", nargs="*", default=["searches", "most", "both"]), x.add_argument("--seed", type=int, default=1)
+    x.add_argument("--warm", type=float, default=0, help="seconds of price changes with searches beside them before the first kind, at the first rate, which don't count")
     x.add_argument("--times", action="store_true", help="keep when each search and each change that was looked for was due and how long it took, and the bytes read from the disk by second")
     x.add_argument("--changed", help="a file that keeps what the store has now, for a further run on it")
     a = p.parse_args()

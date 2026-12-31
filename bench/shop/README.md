@@ -79,6 +79,7 @@ The big shop has two million products and 10,000 changes a second, for ten minut
 - **Used:** while an engine runs, the summary's figures for memory, disk, the machine's load, and what else ran on its cores are looked at each second, or less often if looking takes long.
 - **A round counts** if every engine came to the end of its run or fell behind by the rule, everything that was read back is right, the clients used under 80% of their cores, and others took under 5% of the time of its cores in each run. The summary says so for each round. `race` ends with 0 only if all of them count.
 - **After a stop** the same command goes on after the last finished run. With `--whole-rounds` all engines run a round again that was stopped in the middle, and what it had is kept in `thrown-away.jsonl`.
+- **`--warm`** begins with so many seconds of price changes and searches that don't count, for all engines alike. In a try with 100,000 products and three seconds a kind, Elasticsearch took 2.4 s to show the first kind and a tenth of a second for the third, whatever they were: its program is still being compiled while it runs.
 - **`--times`** keeps when each search and each looked-for change was due, how long it took, and the bytes the engine read from the disk by second. So a moment at which something else disturbed the machine can be found.
 
 Each kind of change by itself, at 2,000 a second:
