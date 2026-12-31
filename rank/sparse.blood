@@ -4,6 +4,7 @@ namespace sic.rank
 // Estimate one union per word, counting joins at every word they
 // cross. A split only needs its less common half in that union.
 struct Drivers {
+    /// So many documents of a filter are looked up one by one across all windows rather than joining the lists.
     limit: u64 = 0
     slots: Vec<Vec<u64>> = []
     costs: [u64; 10] = [0; 10]
@@ -12,8 +13,8 @@ struct Drivers {
     least: [u64; 10] = [0; 10]
 }
 
-// `limit` bounds the documents to look up one by one across all windows.
-fn Plan.drivers(p: Plan, disk: sic.index.Snapshot, enabled: bool, limit: Option<u64> = .None) -> Drivers {
+// Starts from the rarest word where that takes less than joining the lists of all, or with a `limit` if it's in no more documents.
+fn Plan.drivers(p: Plan, disk: sic.index.Snapshot, settings: Settings, enabled: bool, limit: Option<u64> = .None) -> Drivers {
     let d = Drivers {}
     if !enabled || p.count == 0 { return d }
     // A single literal has nothing to intersect, but a short list skips all the empty windows.
@@ -33,16 +34,14 @@ fn Plan.drivers(p: Plan, disk: sic.index.Snapshot, enabled: bool, limit: Option<
             }
         }
     }
-    // Charge a large union more for checking the same candidates
-    // against many lists. Bound the vector of all documents at 1 MiB.
-    d.limit = std.num.min(1 << 18, disk.windows() * (if broad { 24 } else { 64 }))
-    if limit is .Some(n) { d.limit = n }
-    if alone && d.costs[0] > d.limit { return Drivers {} }
+    d.limit = limit ?? std.num.min(MOST_FOLLOWED, disk.windows() * (if broad { 24 } else { 64 }))
     let choice = 0u64
     for i in 0..p.count {
         if d.costs[i] < d.costs[choice] { choice = i }
-        d.least[i] = if d.costs[choice] <= d.limit { choice + 1 } else { 0 }
+        let follow = if limit is .Some(n) { d.costs[choice] <= n } else { p.follows(disk, settings, d, choice, i + 1, true) }
+        d.least[i] = if follow { choice + 1 } else { 0 }
     }
+    if alone && d.least[0] == 0 { return Drivers {} }
     d
 }
 
@@ -168,33 +167,38 @@ fn sparse_filter<S: ?Discard + Source>(s: S, ids: [u32], mut masks: Vec<u64>) {
     }
 }
 
-/// Looking a document up in an open block of a list, and unpacking one of its rows, in instructions.
-priv const A_LOOK: u64 = 25
-priv const A_ROW: u64 = 8
+/// The documents of the rarest word are held all at once, in at most 1 MiB.
+priv const MOST_FOLLOWED: u64 = 1 << 18
 
 // Whether this one has the lists of so many words that opening them pays once few documents are left.
 priv fn Plan.unfinished(p: Plan, slot: u64) -> bool { p.cursors[slot].many() || p.cursors[slot].broad() }
 
-// The word that the others are best looked up from, plus one, if that surely takes less than unpacking the lists of all.
-fn Plan.rarest_first(p: Plan, drivers: Drivers, a_block: u64) -> u64 {
+// Whether looking the documents of one word up in the lists of the others takes less than joining the lists of all in each window.
+// Each word is charged for all of these documents, though fewer are left after each. Without `unfinished` a word that's the beginning
+// of many comes last, with their lists or the records of these documents, whichever is less.
+priv fn Plan.follows(p: Plan, disk: sic.index.Snapshot, settings: Settings, d: Drivers, pick: u64, words: u64, unfinished: bool) -> bool {
+    let rows = d.costs[pick]
+    if rows > MOST_FOLLOWED { return false }
+    let (apart, whole) = (0u64, 0u64)
+    for i in 0..words {
+        for slot in d.slots[i] {
+            let c: view sic.index.Postings = p.cursors[slot]
+            if !unfinished && p.unfinished(slot) { apart += c.opening(rows * settings.lists_a_record); continue }
+            whole += c.joining(disk)
+            apart += if i == pick { c.listing() } else { c.marking(disk, rows, disk.windows() * 1024) }
+        }
+    }
+    apart < whole
+}
+
+// The word that the others are best looked up from, plus one, if it isn't one whose lists are left for the end.
+fn Plan.rarest_first(p: Plan, disk: sic.index.Snapshot, settings: Settings, drivers: Drivers) -> u64 {
     let pick = GAP
     for i in 0..p.count {
         if drivers.slots[i].is_empty() { return 0 }
         if (pick == GAP || drivers.costs[i] < drivers.costs[pick]) && !drivers.slots[i].any({ slot => p.unfinished(slot) }) { pick = i }
     }
-    if pick == GAP { return 0 }
-    let rows = drivers.costs[pick]
-    let (apart, whole) = (rows * A_LOOK, rows * A_ROW)
-    for i in 0..p.count {
-        if i == pick { continue }
-        for slot in drivers.slots[i] {
-            if p.unfinished(slot) { continue }
-            let n = p.cursors[slot].df()
-            apart += rows * A_LOOK + std.num.min(rows, n / 128 + 1) * a_block
-            whole += n * A_ROW
-        }
-    }
-    if 3 * apart < 2 * whole { pick + 1 } else { 0 }
+    if pick != GAP && p.follows(disk, settings, drivers, pick, p.count, false) { pick + 1 } else { 0 }
 }
 
 // Those of these documents that have a word beginning with this one, which none of them has as it is.
@@ -457,7 +461,7 @@ fn Plan.confirm_splits<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.
     if !settings.typos && !settings.prefix && disk.missed() && Source.selection(s) is .All {
         limit = .Some(std.num.min(1 << 18, most_asked(disk, p.count)))
     }
-    let drivers = p.drivers(disk, true, limit)
+    let drivers = p.drivers(disk, settings, true, limit)
     let pick = drivers.least[p.count - 1]
     let found = Found {}
     if pick > 0 {
