@@ -55,6 +55,8 @@ done
 
 On later starts, leave out `--import-dump`.
 
+A cloned snapshot shares disk blocks with the index, so it protects against mistakes but only protects against disk failure once you copy it to another disk.
+
 ```sh
 ./sic --db-path data --http-addr 127.0.0.1:7701 --env production
 ```

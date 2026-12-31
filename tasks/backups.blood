@@ -1,0 +1,267 @@
+namespace sic.tasks
+
+// Only the batch worker chooses the point of a backup and writes its outcome. Between the two, the
+// writer of the archive has its own log and names for the files. A crash leaves the tasks enqueued.
+
+priv fn saving_dir(dir: str) -> str { "$dir/scratch/saving" }
+
+fn Engine.backup_dir(e: Engine) -> str { saving_dir(e.options.dir) }
+
+/// Takes a fixed view before another batch may touch the indexes or remove files of tasks.
+fn Engine.back_up(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    e.clear_abandoned()
+    e.await_round()
+    e.check_backup(g.step == .Snapshot, false)?
+    let dir = e.backup_dir()
+    let _ = try std.sys.Fs.remove_tree(dir)
+    make_dir("$dir/files")?
+    errdefer { let _ = try std.sys.Fs.remove_tree(dir) }
+    make_dir("$dir/indexes")?
+    let without: Vec<u32> = if g.step == .Snapshot { g.uids.clone() } else { [] }
+    let files = e.copy_log(without, "$dir/copy", "$dir/log") catch { x => {
+        if g.step != .Dump || x.code != "invalid_store_file" { fail x }
+        // A dead record needn't prevent a dump. Only in this case do callers wait for the
+        // catalog and queue while all live records are checked and written anew.
+        Shared.with_mutex(e.ledger.catalog) { mut c =>
+            Shared.with_mutex(e.ledger.queue) { mut q =>
+                let end = q.next_unsafe()
+                let _ = write_anew("$dir/log", q, c.kept(), 0, .None, end) { _ => false }?
+                q.files_for_backup(end)?
+            }
+        }
+    } }
+    let _ = try std.sys.Fs.remove("$dir/copy")
+    for f in files { keep_for_backup(e.file_path(f), "$dir/files/$f")? }
+    for x in names_of("${e.options.dir}/indexes")? {
+        let from = "${e.options.dir}/indexes/$x"
+        let to = "$dir/indexes/$x"
+        make_dir(to)?
+        // Opening an index can remove files which neither manifest needs.
+        for gone in keep_index(from, to)? {
+            let commits = Shared.with_mutex(e.ledger.queue) { mut q => q.commits_of(std.num.parse_u32(x) ?? 0)? }
+            let needed = sic.index.is_needed(from, commits, gone) catch { w => fail from_index(w) }
+            if needed { fail internal("The file `$from/$gone` is gone, but the index needs it.") }
+        }
+    }
+    e.go_on()?
+    let started: i64 = Shared.with_mutex(e.ledger.queue) { mut q => match q.doing { .Some(d) => d.started, .None => 0 } }
+    let retry = Shared.with_mutex(e.ledger.queue) { mut q =>
+        q.backup_tried(g.uids, 2)
+    }
+    if retry || !(Shared.with_mutex(e.busy) { mut b => b.saver }) {
+        // There needn't be a separate thread when stepping an engine by hand.
+        provide { StreamOnly } { e.write_backup(g, started, mut r)? }
+        return
+    }
+    Shared.with_mutex(e.ledger.queue) { mut q =>
+        q.saving = std.mem.take(mut q.doing)
+        // still_tried takes only the foreground attempt back between batches.
+        q.began = 0
+    }
+    Shared.with_mutex(e.busy) { mut b => b.waiting = .Some(Done { group: g.clone(), started, result: Result {}, dir: .None }) }
+    r.beside = true
+    e.backups.with { bell => { let _ = bell.try_send(()) } }
+}
+
+/// Once after a crash the backup runs alone. The current try is already counted after note.
+fn Queue.backup_tried(q: Queue, uids: [u32], times: u64) -> bool {
+    q.tried.begun.any({ x => x.times == times && uids.any({ u => in_runs(x.tasks, u) }) })
+}
+
+/// A segment or a body never changes. A manifest is replaced as a whole. Where links aren't available
+/// a private copy works too.
+priv fn keep_for_backup(from: str, to: str) needs { std.sys.Fs } fails { Error } {
+    if (try std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))).is_ok() { return }
+    let _ = std.sys.Fs.copy_file(from, to) catch { x => fail from_io(x) }
+}
+
+priv fn keep_index(from: str, to: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let gone: Vec<str> = []
+    for x in std.sys.Fs.list(from) catch { w => fail from_io(w) } {
+        if sic.index.staged(x.name) || x.name == "joining" { continue }
+        let name = x.name
+        if x.kind is .Dir {
+            make_dir("$to/$name")?
+            for f in keep_index("$from/$name", "$to/$name")? { gone.push("$name/$f") }
+        } else if (try keep_for_backup("$from/$name", "$to/$name")) is .Err(w) {
+            if is_there("$from/$name")? { fail w }
+            gone.push(name.clone())
+        }
+    }
+    gone
+}
+
+pub fn Engine.save_aside(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
+    Shared.with_mutex(e.busy) { mut b => b.saver = true }
+    provide { DiskRanges } {
+        e.backups.with { bell =>
+            while true {
+                bell.recv() ?? return
+                e.save_pending()
+            }
+        }
+    }
+}
+
+fn Engine.save_next(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    provide { StreamOnly } { e.save_pending() }
+}
+
+priv fn Engine.save_pending(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Ranges } {
+    let .Some(d) = Shared.with_mutex(e.busy) { mut b => std.mem.take(mut b.waiting) } else { return }
+    if (try e.write_backup(d.group, d.started, mut d.result)) is .Err(x) {
+        if x.code != "aborted" { d.result.all_failed(d.group, x) }
+    }
+    saved_backup(e.busy, e.ledger.queue, move d)
+}
+
+priv fn saved_backup(busy: Shared<Mutex<Busy>>, queue: Shared<Mutex<Queue>>, move d: Done) {
+    Shared.with_mutex(busy) { mut b => b.saved = .Some(d); b.yield_space = false }
+    Shared.with_mutex(queue) { mut q => q.wake() }
+}
+
+priv fn Engine.write_backup(e: Engine, g: Group, started: i64, mut r: Result) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Ranges } fails { Error } {
+    defer {
+        Shared.with_mutex(e.busy) { mut b => b.archive = ""; b.shared_blocks = 0 }
+        let _ = try std.sys.Fs.remove_tree(e.backup_dir())
+    }
+    e.check_backup(g.step == .Snapshot)?
+    provide { Patient(e.asking) } {
+        if g.step == .Snapshot { e.do_snapshot(g, mut r)? } else { e.do_dump(g, started, mut r)? }
+    }
+}
+
+/// Canceling a different batch must not interrupt a backup.
+fn Engine.check_backup(e: Engine, snapshot: bool = true, wait: bool = true) fails { Error } {
+    let (over, called, full, doubts) = Shared.with_mutex(e.busy) { mut b => (b.over, b.called_off, b.yield_space, b.attempt.doubts.clone()) }
+    if full { fail given_up() }
+    if over || (Shared.with_mutex(e.ledger.queue) { mut q => if q.saving.is_some() { q.interrupt } else { called } }) { fail aborted() }
+    if !snapshot { return }
+    for d in doubts {
+        if d.damage is .Some(place) { fail damaged_file(e.damage_in(d.dir, place)) }
+        if d.found is .Some(place) { fail damaged_file(e.damage_in(d.dir, place)) }
+        if wait && d.waits { e.pass(d.dir, true)? }
+    }
+}
+
+/// Bytes which would have been removed by now, on the disk the upload writes to. Merely giving
+/// a live file another name doesn't take the space of that file.
+priv fn retained(path: str, disk: u64) -> u64 needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(path) else { return 0 }
+    let held = 0u64
+    for entry in entries {
+        let file = "$path/${entry.name}"
+        if entry.kind is .Dir { held += retained(file, disk) }
+        else if (try std.sys.Fs.stat(file)) is .Ok(s) && s.dev == disk && s.nlink <= 1 { held += s.len }
+    }
+    held
+}
+
+fn UploadRoom.held_back(e: UploadRoom, disk: u64) -> u64 needs { std.sys.Fs } {
+    let dir = saving_dir(e.dir)
+    let held = retained("$dir/indexes", disk) + retained("$dir/files", disk)
+    let path = Shared.with_mutex(e.busy) { mut b => b.archive.clone() }
+    if path != "" && (try std.sys.Fs.stat(path)) is .Ok(s) && s.dev == disk && s.nlink <= 1 {
+        held += s.len.saturating_sub(Shared.with_mutex(e.busy) { mut b => b.shared_blocks })
+    }
+    held
+}
+
+/// Only installed for an upload beside a backup. How large was the write the disk refused?
+layer ShortOf(bytes: Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, data: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.write_at(fd, at, data) catch { x => {
+            if is_full(x) { Shared.with_mutex(bytes) { mut n => n = std.num.max(n, data.len()) } }
+            fail x
+        } }
+    }
+    fn write_all(fd: std.os.Fd, data: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, data) catch { x => {
+            if is_full(x) { Shared.with_mutex(bytes) { mut n => n = std.num.max(n, data.len()) } }
+            fail x
+        } }
+    }
+    ..
+}
+
+priv fn given_up() -> Error { Error.new(FULL, "The disk ran out of space during an upload. The backup was stopped to release the files it kept.") }
+
+/// Only the shared state needed to release a backup. The engine itself belongs to one thread.
+pub linear struct UploadRoom {
+    dir: str
+    busy: Shared<Mutex<Busy>>
+    queue: Shared<Mutex<Queue>>
+    asking: Shared<Mutex<()>>
+}
+
+pub fn Engine.upload_room(e: Engine) -> Shared<Mutex<UploadRoom>> {
+    Shared.new_mutex(UploadRoom { dir: e.options.dir.clone(), busy: e.busy.share(), queue: e.ledger.queue.share(), asking: e.asking.share() })
+}
+
+pub fn UploadRoom.close(move room: Shared<Mutex<UploadRoom>>) needs { std.sys.Fs } {
+    Shared.release_mutex_with(move room) { move r =>
+        let UploadRoom { busy, queue, asking, .. } = move r
+        close_busy(move busy)
+        close_queue(move queue)
+        Shared.release_mutex(move asking)
+    }
+}
+
+fn Engine.release_backup(e: Engine, bytes: u64) -> bool needs { std.sys.Fs } {
+    let room = e.upload_room()
+    defer UploadRoom.close(move room)
+    Shared.with_mutex(room) { mut r => r.release_backup(bytes) }
+}
+
+/// Only used while receiving documents, before taking the queue to record their task.
+pub layer UploadFiles(room: Shared<Mutex<UploadRoom>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        Shared.with_mutex(room) { mut r =>
+            let first = provide { Patient(r.asking) } { try std.sys.Fs.open(path, how) }
+            match move first {
+                .Ok(fd) => move fd,
+                .Err(x) => {
+                    if !is_full(x) || how is .Read || !r.release_backup(1) { fail x }
+                    std.sys.Fs.open(path, how)?
+                },
+            }
+        }
+    }
+    fn write_at(fd: std.os.Fd, at: u64, data: [u8]) -> u64 fails { std.sys.IoError } {
+        Shared.with_mutex(room) { mut r =>
+            let first = provide { Patient(r.asking) } { try std.sys.Fs.write_at(fd, at, data) }
+            match first {
+                .Ok(n) => n,
+                .Err(x) => {
+                    if !is_full(x) || !r.release_backup(data.len()) { fail x }
+                    std.sys.Fs.write_at(fd, at, data)?
+                },
+            }
+        }
+    }
+    ..
+}
+
+/// Asked only when the disk has actually refused a write. A pending backup can be ended here.
+/// Otherwise the writer gives up at the next piece. Don't hold the queue or wait for publication.
+fn UploadRoom.release_backup(e: UploadRoom, bytes: u64) -> bool needs { std.sys.Fs } {
+    let .Some(uid) = Shared.with_mutex(e.queue) { mut q => match q.saving { .Some(d) => Option.Some(d.uid), .None => Option<u32>.None } } else { return false }
+    let .Ok(s) = try std.sys.Fs.stat("${e.dir}/indexes") else { return false }
+    // We can't know how much later writes will need. At least cover what just failed.
+    if e.held_back(s.dev) < (if bytes == 0 { 4096 } else { bytes }) { return false }
+    let (same, pending) = Shared.with_mutex(e.busy) { mut b =>
+        if b.saved.is_some() || !(Shared.with_mutex(e.queue) { mut q => q.saving is .Some(d) && d.uid == uid }) { return (false, Option<Done>.None) }
+        b.yield_space = true
+        (true, std.mem.take(mut b.waiting))
+    }
+    match move pending {
+        .Some(d) => {
+            let _ = try std.sys.Fs.remove_tree(saving_dir(e.dir))
+            d.result.all_failed(d.group, given_up())
+            saved_backup(e.busy, e.queue, move d)
+        },
+        .None => {},
+    }
+    while same && (Shared.with_mutex(e.busy) { mut b => b.yield_space && !b.over }) { let _ = std.sync.WaitFlag.new().wait_timeout(1_000_000) }
+    true
+}
