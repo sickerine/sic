@@ -135,7 +135,7 @@ priv fn serve(move options: Options, variables: std.sync.Shared<std.sys.EnvMap>,
     let places = addresses(options.address)?
     // The files are read once and before anything is begun: they may be pipes, or gone in a moment.
     let secure = options.papers.read(SPEAKERS * places.len())?
-    defer Vec.drain_with(move secure) { move t => tls.TlsServer.close(move t) }
+    defer Vec.drain_with(move secure) { move c => tls.ServerConfig.wipe(move c) }
     let listeners = listen_at_all(places, options.address)?
     defer Vec.drain_with(move listeners) { move l => std.sys.Net.close_quiet(move l) }
     sic.tasks.claim(options.engine.dir)?
@@ -144,7 +144,7 @@ priv fn serve(move options: Options, variables: std.sync.Shared<std.sys.EnvMap>,
     options.engine.threads = quick_threads(std.tasks.Tasks.width()) + THREADS + READERS + sic.tasks.CALLERS + SPEAKERS * listeners.len() + TALKS + SINGLE
     // A dump may have embedders that have to be asked for something.
     let engine = provide {
-        std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, Within(options.reach.clone()), Narrow(options.load_threads)
+        std.sys.Poll.Live, std.sys.TlsRoots.Live, tls.Unaudited, http.DnsLookup, Within(options.reach.clone()), Narrow(options.load_threads)
         http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), http.Client.Redirects(http.RedirectConfig { allow_https_downgrade: true })
     } { sic.tasks.Engine.open(options.engine.clone())? }
     defer sic.tasks.Engine.close(move engine)
@@ -158,7 +158,7 @@ priv fn serve(move options: Options, variables: std.sync.Shared<std.sys.EnvMap>,
     defer Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
     // Until the pool has had something to do, each thread that waits looks up once a second.
     let _ = std.tasks.run_workers(2) { _ => () }
-    let duties: Vec<Duty> = [.Work, .Tell, .Host, .Hurry, .Log, .Batches, .Number, .Look]
+    let duties: Vec<Duty> = [.Work, .Join, .Tell, .Host, .Hurry, .Log, .Batches, .Number, .Look]
     for _ in 0..THREADS { duties.push(.Patient) }
     for _ in 0..quick { duties.push(.Quick) }
     for _ in 0..READERS { duties.push(.Ahead) }
@@ -199,7 +199,7 @@ priv fn serve(move options: Options, variables: std.sync.Shared<std.sys.EnvMap>,
 
 /// What a thread does.
 @derive(Copy, Eq)
-priv enum Duty { Quick, Patient, Ahead, Work, Tell, Host, Hurry, Log, Batches, Number, Look, Talk, Call, Accept { listener: i32 }, Speak { listener: i32 }, Save { every: u64 } }
+priv enum Duty { Quick, Patient, Ahead, Work, Join, Tell, Host, Hurry, Log, Batches, Number, Look, Talk, Call, Accept { listener: i32 }, Speak { listener: i32 }, Save { every: u64 } }
 
 /// What a thread starts with.
 priv linear struct Post {
@@ -212,21 +212,22 @@ priv linear struct Post {
     duty: Duty
     talk: Option<Talk> = .None
     /// What a thread that speaks TLS needs. Each has its own.
-    tls: Option<tls.TlsServer> = .None
+    tls: Option<tls.ServerConfig> = .None
 }
 
 /// The state of the layers has to be the thread's own, so each thread has its own way out.
-priv fn App.run(a: App, post: Post) needs { std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads, std.tasks.Tasks, std.Log } {
+priv fn App.run(a: App, mut post: Post) needs { std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads, std.tasks.Tasks, std.Log } {
     provide {
-        Variables(post.variables, post.encoder), std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, Within(a.options.reach.clone())
+        Variables(post.variables, post.encoder), std.sys.Poll.Live, std.sys.TlsRoots.Live, tls.Unaudited, http.DnsLookup, Within(a.options.reach.clone())
         http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), http.Client.Redirects(http.RedirectConfig { allow_https_downgrade: true })
     } {
         match post.duty {
             .Quick => a.serve(post.engine, post.put),
             .Patient => a.attend(post.engine, post.take, post.put),
             .Accept { listener } => a.accept(listener),
-            .Speak { listener } => if post.tls is .Some(t) { a.speak_tls(t, listener) catch { e => std.Log.error("A thread for HTTPS has ended: ${e.kind.message()}") } },
+            .Speak { listener } => if std.mem.replace(mut post.tls, .None) is .Some(config) { a.speak_tls(move config, listener) catch { e => std.Log.error("A thread for HTTPS has ended: ${e.kind.message()}") } },
             .Work => provide { Narrow(a.options.load_threads) } { post.engine.work() { bytes => post.engine.has_room(bytes) } },
+            .Join => post.engine.join_aside(),
             .Tell => a.tell(post.engine),
             .Host => a.host(post),
             .Hurry => a.hurry(post.put),
@@ -272,7 +273,13 @@ priv fn App.host(a: App, post: Post) needs { std.sys.Stdio, std.sys.Fs, std.sys.
 priv fn start_thread(move post: Post) -> Option<std.sys.Thread<()>>
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads, std.tasks.Tasks, std.Log }
 {
-    let made = std.sys.Thread.spawn(move post, std.sys.Thread.Options {}, { move post => { std.sync.Shared.with(post.app) { a => a.run(post) }; Post.close(move post) } })
+    let made = std.sys.Thread.spawn(move post, std.sys.Thread.Options {}, { move post => {
+        // The thread takes the certificates out of its post, so it holds the app by itself.
+        let app = post.app.share()
+        std.sync.Shared.with(app) { a => a.run(mut post) }
+        std.sync.Shared.release_with(move app) { move a => App.close(move a) }
+        Post.close(move post)
+    } })
     match move made {
         .Ok(t) => .Some(move t)
         .Err(e) => {
@@ -285,7 +292,7 @@ priv fn start_thread(move post: Post) -> Option<std.sys.Thread<()>>
 
 priv fn Post.close(move p: Post) needs { std.sys.Fs } {
     let Post { app, engine, put, take, variables, tls: secure, .. } = move p
-    if move secure is .Some(t) { tls.TlsServer.close(move t) }
+    if move secure is .Some(c) { tls.ServerConfig.wipe(move c) }
     sic.tasks.Engine.close(move engine)
     std.sync.Sink.release(move put)
     std.sync.Receiver.release(move take)

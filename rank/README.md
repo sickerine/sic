@@ -214,6 +214,12 @@ for perfect proximity, check adjacent offsets before looking up fields
 even in a small window. Keep using prefix summaries when available to
 avoid opening every extension list.
 
+The scan ends once the last hit on a full page costs what any document
+costs at least. A word that no document has as typed is part of that:
+exactness can't be better than its worst value if it isn't the last
+word, and exactWords always lacks it. Without this a page of documents
+with the same typo would never end the scan.
+
 When proximity or attribute comes before typo, an edited spelling can
 improve a document that also has a literal match. Keep every spelling
 in the words bucket until the typo rule. If each winner has the minimum
@@ -257,7 +263,18 @@ After enough matches to saturate the count and fill the page with literal
 starts, later windows only need the possible whole-field matches. Check
 their actual fields, positions and lengths before accepting them.
 
-For a broad pair, first try documents with both words in the best field
+For common words with the usual rules, the ranges of all their spellings
+can rule out a perfect score. Two words that share no field cost three
+for proximity. Otherwise try every distance that costs less and that
+their position ranges allow. Add up the cheapest field and position for
+each word separately. A whole field still needs the literal positions,
+a common field and the right length. Each test can use a different row,
+so the result can only be too optimistic. Among the first 8,192 document numbers
+try the first 128 matches in order, or 1,024 when the first two words
+are the same. If the last hit on a full page attains all these bounds,
+later ties lose on document number. Otherwise continue as usual.
+
+For a broad pair, try documents with both words in the best field
 and the first word near position zero. A full page with perfect proximity
 and field rank gives an upper bound on position cost. If that bound is
 higher than the initial allowance, repeat with the larger bound. Without
