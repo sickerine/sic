@@ -1,43 +1,60 @@
 namespace sic.index
 
-// The keys of a joined segment. Those of its inputs are sorted already, so texts only have to be merged. All numbers are taken together
-// and sorted once more.
+// The keys of a joined segment. Those of its inputs are sorted already, so they only have to be merged, and what's made passes
+// straight on to the file. Beside a few numbers for each block of 4 KB nothing stays in memory.
 
-/// The numbers of a segment's keys from the lowest on, without those of removed rows.
+/// The numbers of a segment's keys from the lowest on, with their rows, but without removed ones.
 priv struct SortedKeys {
     keys: [u8]
-    n: u64
-    first: u64
-    /// None if they are consecutive.
+    /// Where everything is, unless they are consecutive.
     p: Option<NumberBlocks>
-    cursor: NumberCursor
-    /// How many it has seen.
-    seen: u64 = 0
+    cursor: NumberCursor = NumberCursor.new()
+    /// The next row of consecutive ones.
+    next: u32 = 0
     /// The current one.
     row: u32 = 0
     number: u64 = 0
 }
 
-priv fn SortedKeys.new(keys: [u8], s: Segment) -> SortedKeys from { keys } {
-    let p: Option<NumberBlocks> = if is_consecutive(keys) { .None } else { .Some(NumberBlocks.of(keys)) }
-    SortedKeys { keys, n: s.docs.to_u64(), first: std.bytes.load_u64_le(keys, 0), p, cursor: NumberCursor.new() }
+priv fn SortedKeys.new(keys: [u8]) -> SortedKeys from { keys } {
+    SortedKeys { keys, p: if is_consecutive(keys) { .None } else { .Some(NumberBlocks.of(keys)) } }
 }
 
 @inline
 priv fn SortedKeys.advance(mut k: SortedKeys, s: Segment) -> bool {
-    loop {
-        if k.p is .Some(p) {
-            if !k.cursor.advance(p, k.keys) { return false }
-            k.row = k.cursor.row
-            k.number = k.cursor.number
-        } else {
-            if k.seen == k.n { return false }
-            k.row = k.seen.to_u32()
-            k.number = k.first + k.seen
+    let .Some(p) = k.p else {
+        while k.next < s.docs {
+            k.row = k.next
+            k.next += 1
+            if s.alive(k.row) { k.number = std.bytes.load_u64_le(k.keys, 0) + k.row.to_u64(); return true }
         }
-        k.seen += 1
-        if s.alive(k.row) { return true }
+        return false
     }
+    while k.cursor.advance(p, k.keys) {
+        if s.alive(k.cursor.row) { k.row = k.cursor.row; k.number = k.cursor.number; return true }
+    }
+    false
+}
+
+/// The lowest and the highest, if a row is left.
+priv fn SortedKeys.ends(k: SortedKeys, s: Segment) -> Option<(u64, u64)> {
+    let ahead = SortedKeys.new(k.keys)
+    if !ahead.advance(s) { return .None }
+    let last = ahead.number
+    let .Some(p) = k.p else {
+        for i in 0..s.docs {
+            let row = s.docs - 1 - i
+            if s.alive(row) { return .Some((ahead.number, std.bytes.load_u64_le(k.keys, 0) + row.to_u64())) }
+        }
+        return .None
+    }
+    for i in 0..p.count {
+        let block = p.count - 1 - i
+        let (cursor, some) = (NumberCursor.at(block), false)
+        while cursor.advance(p, k.keys) && cursor.block == block { if s.alive(cursor.row) { last = cursor.number; some = true } }
+        if some { return .Some((ahead.number, last)) }
+    }
+    .None
 }
 
 /// The keys of each segment, if all are numbers with the same prefix.
@@ -48,7 +65,7 @@ priv fn sorted_keys(segments: [Segment]) -> Option<Vec<SortedKeys>> from { segme
         let .Some(keys) = segments[i].numeric_keys() else { return .None }
         let own: [u8] = numbers_begin(keys)
         if i == 0 { prefix = own } else if !own.eq(prefix) { return .None }
-        out.push(SortedKeys.new(keys, segments[i]))
+        out.push(SortedKeys.new(keys))
     }
     .Some(move out)
 }
@@ -83,29 +100,71 @@ fn repeated_keys(segments: [Segment]) -> Option<Vec<str>> {
     .Some(["$prefix$x" for x in twice])
 }
 
-/// The keys of joined segments that all have number keys with the same prefix, as [[write_numbers]] would write them at `at` in the file.
-/// Says no if that would be larger than text or can't be done, and nothing if it was told to stop.
-priv fn merge_numbers(segments: [Segment], numbers: [NewRows], n: u64, at: u64, pending: || -> bool, mut out: Output) -> Option<bool>
+/// From so many keys on numbers never take more bytes than text: some 5 for each, beside 8 and the key itself.
+priv const SURELY_SMALLER: u64 = 64
+
+/// The keys of joined segments that all have number keys with the same prefix, as [[write_numbers]] would write them. Says no if that
+/// might be larger than text or can't be done, and nothing if it was told to stop.
+priv fn merge_numbers(segments: [Segment], numbers: [NewRows], n: u64, pending: || -> bool, mut out: Output) -> Option<bool>
     needs { std.sys.Fs } fails { Error } {
+    if n < SURELY_SMALLER || n > MOST_NUMBERS { return .Some(false) }
     let .Some(inputs) = sorted_keys(segments) else { return .Some(false) }
-    if n < 2 || n > MOST_NUMBERS { return .Some(false) }
-    let order = Vec.with_capacity<u64>(n)
-    for i in 0..inputs.len() {
-        while inputs[i].advance(segments[i]) {
-            if order.len() & 0xffff == 0 && pending() { return .None }
-            order.push((inputs[i].number << ROW_BITS) | numbers[i].number(segments[i], inputs[i].row))
-        }
-        if inputs[i].seen != inputs[i].n { fail damaged("numeric keys") }
-    }
-    if order.len() != n { fail damaged("numeric keys") }
-    order.sort_unstable()
     let prefix: [u8] = numbers_begin(segments[0].numeric_keys() ?? [])
-    let (made, first) = (std.bytes.Bytes.new(), order[0] >> ROW_BITS)
-    let consecutive = true
-    for i in 0..n { if order[i] != ((first + i) << ROW_BITS) | i { consecutive = false; break } }
-    if consecutive { write_consecutive(first, n, prefix, mut made) } else { write_sorted(order, prefix, at, mut made) }
-    if made.len() > n * 8 + 4 { return .Some(false) }
+    let (first, last) = (std.u64.MAX, 0u64)
+    for i in 0..inputs.len() {
+        if inputs[i].ends(segments[i]) is .Some((lo, hi)) {
+            first = std.num.min(first, lo)
+            last = std.num.max(last, hi)
+        }
+    }
+    if last < first || last - first < n - 1 { fail damaged("numeric keys") }
+    let made = std.bytes.Bytes.new()
+    if last - first == n - 1 {
+        let .Some(consecutive) = in_order(segments, numbers, first, pending) else { return .None }
+        if consecutive {
+            push_header(mut made, first, n - 1, n, prefix, 64 - (n - 1).leading_zeros(), CONSECUTIVE)
+            out.write(made)?
+            return .Some(true)
+        }
+    }
+    let writer = NumberWriter.new(out.sums.size, n, first, last, prefix, mut made)
+    // A number has less than 34 bits. The input follows below.
+    let heap: Vec<u64> = []
+    for i in 0..inputs.len() { if inputs[i].advance(segments[i]) { heap.push((inputs[i].number << 30) | i) } }
+    heap.sort_unstable()
+    let (count, before) = (0u64, 0u64)
+    while !heap.is_empty() {
+        if count & 0xffff == 0 && pending() { return .None }
+        let i = heap[0] & 0x3fff_ffff
+        let number = inputs[i].number
+        if number < first || number > last || count == n || (count > 0 && number <= before) { fail damaged("numeric keys") }
+        writer.push(number, numbers[i].number(segments[i], inputs[i].row).to_u32(), mut made)
+        if made.len() >= AT_ONCE { out.write(made)?; made.clear() }
+        before = number
+        count += 1
+        if inputs[i].advance(segments[i]) { heap[0] = (inputs[i].number << 30) | i } else {
+            heap[0] = heap[heap.len() - 1]
+            heap.truncate(heap.len() - 1)
+        }
+        if heap.len() > 1 { sift(mut heap, 0) { a, b => a < b } }
+    }
+    if count != n { fail damaged("numeric keys") }
+    writer.end(mut made)
     out.write(made)?
+    .Some(true)
+}
+
+/// Whether the joined rows have consecutive numbers from `first` on.
+priv fn in_order(segments: [Segment], numbers: [NewRows], first: u64, pending: || -> bool) -> Option<bool> {
+    let .Some(inputs) = sorted_keys(segments) else { return .Some(false) }
+    for i in 0..inputs.len() {
+        let steps = 0u64
+        while inputs[i].advance(segments[i]) {
+            if steps & 0xffff == 0 && pending() { return .None }
+            steps += 1
+            if inputs[i].number != first + numbers[i].number(segments[i], inputs[i].row) { return .Some(false) }
+        }
+    }
     .Some(true)
 }
 
@@ -194,7 +253,7 @@ fn Generation.combine_keys(st: Generation, start: u64, end: u64, runs: [Stretch]
     }
     let segments: Vec<Segment> = [st.segment(i) for i in start..end]
     let begin = if (last - first).to_u64() + 1 == n { 0u64 } else { n * 4 }
-    let .Some(merged) = merge_numbers(segments, numbers, n, begin, pending, mut out)? else { return .None }
+    let .Some(merged) = merge_numbers(segments, numbers, n, pending, mut out)? else { return .None }
     if merged { return .Some((move piece, NUMBERS)) }
     let at = 0u64
     if segments.any({ s => s.numeric_keys() is .Some(_) }) || st.left_numbers(runs)? {
