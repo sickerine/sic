@@ -180,6 +180,17 @@ class Tasks:
     def product(self, k):
         return self.http.ask("GET", f"/indexes/docs/documents/{k}")
 
+    def has(self, table):
+        """The same table with what the store has now, once all that was sent is done. After a run that was stopped in the middle nobody else knows."""
+        while self.waiting(self.http):
+            time.sleep(0.1)
+        found, at, same = {}, 0, {}
+        while rows := self.http.ask("POST", "/indexes/docs/documents/fetch", {"offset": at, "limit": 20000, "fields": ["id", "price", "stock", "offer"]})["results"]:
+            for d in rows:
+                found[str(d["id"])] = (d["price"], d["stock"], {"offer": d["offer"]} if d.get("offer") else same)
+            at += len(rows)
+        return {k: found.get(k) for k in table}
+
 
 # By themselves both take two thirds of the machine's memory for indexing, whatever this is allowed. So it's two thirds of that.
 ROOM = ["--max-indexing-memory", f"{machine.MEMORY * 2 // 3 >> 20}MiB"]
@@ -723,7 +734,9 @@ def run(a):
     result = {"engine": a.engine, "products": a.products, "batch": a.batch, "searches a second": a.searches}
     try:
         start(engine)
-        if a.changed and os.path.exists(a.changed):
+        if a.unfinished:
+            table = engine.has(table)
+        elif a.changed and os.path.exists(a.changed):
             table = {k: v and tuple(v) for k, v in json.load(open(a.changed)).items()}
         # Changes from an earlier run leave other prices and more segments, and then its times would be those of another race.
         if wrong := check(engine, table, random.Random(a.seed)):
@@ -772,7 +785,8 @@ def run(a):
                     result.setdefault("both", []).append({"kind": kind, "a second": rate, "held": x["most behind"] <= rate * LATE, **x})
                     if "fell behind after" in x or x["piles up"]:
                         break
-                if "fell behind after" in x:
+                # The next kind goes on once all is done. If it isn't after that long, there's nothing more to learn.
+                if "fell behind after" in x and engine.waiting(engine.http):
                     break
         result["used"] = watch.result()
         # Nobody waits for what an engine that fell behind still has to do, so there's nothing to compare.
@@ -826,6 +840,7 @@ def main():
     x.add_argument("--warm", type=float, default=0, help="seconds of price changes with searches beside them before the first kind, at the first rate, which don't count")
     x.add_argument("--times", action="store_true", help="keep when each search and each change that was looked for was due and how long it took, and the bytes read from the disk by second")
     x.add_argument("--changed", help="a file that keeps what the store has now, for a further run on it")
+    x.add_argument("--unfinished", action="store_true", help="sic and Meilisearch: a run on this store was stopped in the middle, so ask the engine what it has")
     a = p.parse_args()
     a.go(a)
 

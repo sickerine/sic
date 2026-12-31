@@ -203,6 +203,11 @@ def race(a):
             # it's called `now`, so that after a stop in the middle it's loaded anew.
             loaded, store, log = f"{stores}/{engine}-{searched}", f"{stores}/now", f"{a.folder}/log-{engine}"
             print(f"{time.strftime('%H:%M:%S')} round {r}: {name}", flush=True)
+            # Unless it only has to be asked what it has, which takes a minute and not twenty.
+            if os.path.exists(f"{store}/unfinished"):
+                whose = f"{stores}/" + open(f"{store}/unfinished").read()
+                if not os.path.exists(whose):
+                    os.rename(store, whose)
             shutil.rmtree(store, ignore_errors=True)
             if not os.path.exists(loaded):
                 ended, said = called([*front, "load", engine, store, f"{a.folder}/shop", str(a.products), "--searched", searched], a.limit * 3, env, log)
@@ -216,8 +221,12 @@ def race(a):
             # Elasticsearch's settings name the folder, so they're made anew.
             later = [x for x in RUNS[RUNS.index((engine, searched, refresh, name)) + 1 :] if x[:2] == (engine, searched) and (r, x[3]) not in done]
             size = sum(f.stat().st_blocks * 512 for f in pathlib.Path(loaded).rglob("*") if f.is_file())
-            once = os.path.exists(f"{loaded}/changed.json") or shutil.disk_usage(stores).free < size + (6 << 30)
-            if once or r == a.rounds and not later:
+            unfinished = os.path.exists(f"{loaded}/unfinished")
+            once = unfinished or engine in a.one_store or os.path.exists(f"{loaded}/changed.json") or shutil.disk_usage(stores).free < size + (6 << 30)
+            if once or r == a.rounds and not later and not a.keep:
+                if once and engine != "elasticsearch":
+                    with open(f"{loaded}/unfinished", "w") as f:
+                        f.write(f"{engine}-{searched}")
                 os.rename(loaded, store)
             else:
                 subprocess.run(["cp", "-a", loaded, store], check=True)
@@ -227,7 +236,9 @@ def race(a):
             s = a.seconds
             ended, said = called([*front, "run", engine, store, f"{a.folder}/shop", str(a.products), "--parts", *([] if a.no_most else ["most"]), "both", "--kinds", *a.kinds, "--most", str(max(3, min(60, s // 3))), "--hold", str(s if a.hold is None else a.hold),
                                   "--seconds", str(s), "--rates", *map(str, a.rates), "--batch", "100", "--senders", "4", "--connections", "4", "--window", "1000",
-                                  "--warm", str(a.warm), *(["--times"] if a.times else []), *(["--refresh", refresh] if refresh else []), *(["--changed", f"{store}/changed.json"] if once else [])], a.limit, env, log)
+                                  "--warm", str(a.warm), *(["--times"] if a.times else []), *(["--refresh", refresh] if refresh else []), *(["--changed", f"{store}/changed.json"] if once else []), *(["--unfinished"] if unfinished else [])], a.limit, env, log)
+            if os.path.exists(f"{store}/unfinished"):
+                os.remove(f"{store}/unfinished")
             note(round=r, name=name, ended=ended, result=said)
             if once and ended == 0 and (a.keep or later or r < a.rounds):
                 os.rename(store, loaded)
@@ -351,7 +362,8 @@ def main():
     p.add_argument("--whole-rounds", action="store_true", help="when started again after a stop in the middle of a round, all engines run that round again, not only those that were missing")
     p.add_argument("--warm", type=int, default=0, help="seconds of changes and searches before the first kind, which don't count")
     p.add_argument("--times", action="store_true", help="keep each search's and each looked-for change's time, as race.py says")
-    p.add_argument("--keep", action="store_true", help="leave the store that all rounds went on with, for a race in another folder that has the same `stores`")
+    p.add_argument("--keep", action="store_true", help="leave the stores, for a race in another folder that has the same `stores`")
+    p.add_argument("--one-store", nargs="*", default=[], choices=["sic", "elasticsearch", "meilisearch"], help="who goes on with one store through all rounds, as if a second one didn't fit on the disk")
     p.add_argument("--only", nargs="*", choices=[*dict.fromkeys(x for e, f, how, _ in RUNS for x in (e, f"{e}-{f}", *([f"{e}-{how}"] if how else [])))])
     a = p.parse_args()
     fetch(a) if a.what == "fetch" else race(a)
