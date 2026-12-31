@@ -1,13 +1,13 @@
-"""singles.py TOOLS WORK STORES RESULT BASE NEW [PROGRAM...]: counts the searches that a check found over 5% dearer again, with these programs, each in the kept store of its own format.
+"""singles.py TOOLS WORK STORES RESULT BASE NEW [PROGRAM...]: counts the searches that a check found over 5% dearer again, with these programs, each in a kept store of its own format.
 
-RESULT is the check's result.json. WORK/result.txt has a line a search, WORK/singles.json every count. It ends with 1 if NEW is still over 5% dearer somewhere or a reply differs."""
+RESULT is the check's result.json. BASE and the PROGRAMs get the store that the check asked BASE in, NEW the one it asked NEW in, or else the one of its format that was finished last. WORK/result.txt has a line a search, WORK/singles.json every count. It ends with 1 if NEW is still over 5% dearer somewhere or a reply differs."""
 import json, os, subprocess, sys
 from pathlib import Path
 
 bench, work, stores, result, *servers = sys.argv[1:]
 sys.path[:0] = [bench, bench + "/engines"]
 from bring import bring
-from candidate import LEAST, SINGLE, format_of, judged
+from candidate import LEAST, SINGLE, chosen, format_of, judged
 from count import opened
 from grow import processor, write
 from large import compared, small
@@ -19,21 +19,23 @@ def main():
     work_, os.environ["MEILI_EXPERIMENTAL_ASK"] = Path(work), "true"
     work_.mkdir(parents=True, exist_ok=True)
     os.close(opened(1, True))  # It ends here if there are no counters.
-    pair = json.loads(Path(result).read_text())["warm"]
+    before = json.loads(Path(result).read_text())
+    pair, writers = before["warm"], [one["program"] for one in before["loads"]]
     _, _, single = judged(pair)
     which = sorted((n for n in single if single[n] > SINGLE), key=lambda n: -single[n])
     if not which:
         raise SystemExit("the check found no search over 5% dearer")
     asked, names, places, abouts = [pair["questions"][n] for n in which], [Path(s).name[:8] for s in servers], [], []
-    for server in servers:
+    for i, server in enumerate(servers):
         kind = format_of(server, work_)
-        kept, here = Path(stores) / kind.replace(" ", "-"), work_ / kind.replace(" ", "-")
-        if not (kept / "store/at-rest.json").exists():
+        kept, _ = chosen(Path(stores), kind, [writers[-1 if i == 1 else 0]])
+        if not kept:
             raise SystemExit(f"no kept store of the format {kind}, which {Path(server).name[:8]} needs")
+        here = work_ / kept.parent.name
         if not here.exists():
-            bring((kept / "store").resolve(), here, minutes=15)
-            rested = json.loads((kept / "store/at-rest.json").read_text())
-            abouts.append(f"{kind}: {rested['documents']:,} papers, {rested['segments']} segments, written by {rested.get('written by', '?')}")
+            bring(kept.resolve(), here, minutes=15)
+            rested = json.loads((kept / "at-rest.json").read_text())
+            abouts.append(f"{kept.parent.name}: {kind}, {rested['documents']:,} papers, {rested['segments']} segments, written by {rested.get('written by', '?')}")
         places.append(str(here / "data"))
     said = [" ".join(line for line in subprocess.run([s, "--version"], capture_output=True, text=True).stdout.splitlines() if "built with" in line) or "BUILT WITHOUT --lto" for s in servers]
     known, different = {name: [[] for _ in asked] for name in names}, {}

@@ -13,6 +13,30 @@ Ten jobs for sic (https://github.com/sickerine/sic), each a file with what it de
 
 **268.6 SU at most:** 44.6 for the uploads with their first run, 171 for the capacity and 5 for its small try, 39 for SeekStorm and 9 for its small try. SU are reckoned as 0.75 for a core and hour with 2 GB.
 
+## A shop whose products change
+Four jobs in the same folder, sent apart from the ten above and not in their sum. sic, Meilisearch and Elasticsearch on one node in turns, with 6 processors for the server and 2 for the clients, 2 million public products, 100 searches a second and changes beside them.
+
+| order | job | decides | cores, GB | hours | SU at most | likely |
+|---|---|---|---:|---:|---:|---:|
+| 1 | `products-try.sh`, 100,000 products | whether the others are sent, and how long the warm-up is | 8, 16 | 0.5 | 3 | 2 |
+| 2 | `products-b.sh`, ten minutes of new prices | whether anybody gets slower with time | 8, 16 | 2.75 | 16.5 | 10 |
+| 2 | `products-a.sh`, beside b or before it | the rates for c, and Elasticsearch's better way to refresh | 8, 16 | 4 | 24 | 16 |
+| 3 | `products-c.sh`, after a has been read | the README's rows on changing products | 8, 16 | 6 | 36 | 28 |
+
+**79.5 SU at most.** Hours are reckoned from runs on another machine with two million products, not measured here.
+
+    ./fetch.sh 31 && ./products-fetch.sh           # where there's internet
+    sbatch products-try.sh                         # read it, then
+    sbatch products-b.sh; sbatch products-a.sh     # read a, then
+    sbatch products-c.sh
+
+- **Right is** a text that ends with `RIGHT`, no engine with wrong answers, and in the try a warm-up that's level from the 60th second on, for each engine. If one still gets quicker then, `WARM=SECONDS` goes in front of all three others, the same for every engine.
+- **`INCOMPLETE`:** the same command goes on. Whole rounds count. One that was stopped in the middle is run again by all engines, and so is, once, one in which others had 5% or more of our processors' time or we were made to wait. The text says how many were thrown away.
+- **`WRONG`:** nothing more is sent. If sic loses a change or shows a wrong one, the job stops by itself.
+- **`*` at an engine is a result:** its changes pile up at that rate.
+- **Losses are published too.** "Quicker" is only said where the slowest round beats the other's quickest.
+- **b by itself is one round.** The README's row needs the five rounds of c.
+
 ## Before
 `SHARE` is lasting storage, `NODE` the node's own disk if neither `$SLURM_TMPDIR` nor `$TMPDIR` is, `OPENALEX` the folder with the 103 files of 10,300,310 papers, `PAPERS` the one with Semantic Scholar's papers-000.jsonl.gz to papers-127.jsonl.gz. `LIBRARIES` is only needed on nodes with a glibc older than 2.39, for Meilisearch: the folder with Ubuntu 24.04's libraries, `ld-linux-x86-64.so.2` among them, the same as for batch 1. The jobs make their own wrapper from it. All are exported and whole paths. In this folder, where there's internet:
 
