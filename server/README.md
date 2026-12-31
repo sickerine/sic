@@ -265,7 +265,7 @@ for each processor and at least 10 (`QUICK`), however many clients ask, and up t
 
 | What | At most | For each | Set by |
 | --- | --- | --- | --- |
-| Indexing and joins | 1 GiB, a budget and no hard limit: the peak can be higher, see below | server | `--max-indexing-memory`, `working_memory` in [write.blood](../index/write.blood), `join_limit` in [merge.blood](../index/merge.blood) |
+| Indexing and joins | 1 GiB, or a quarter of the memory there is if that's less: the machine's or the least limit of its groups (cgroup v1 or v2). Each time the system ends sic because memory ran out, it's started again with half of that, but at least 16 MiB, and the next start after a week without such an end gets twice as much again; a running server keeps what it has. Joins beside batches and small ones always take 16 MiB and aren't made smaller. If its group has `memory.oom.group`, the system ends the keeper too, and the next start has all of it again. A budget and no hard limit: the peak can be higher, see below | server | `--max-indexing-memory`, `usual_memory` in [tasks.blood](../tasks/tasks.blood), `working_memory` in [write.blood](../index/write.blood), `join_limit` in [merge.blood](../index/merge.blood) |
 | An upload of documents | its longest document and some MB, the rest is a file | upload | `PIECE`, `STEP` and `WINDOW` in [upload.blood](upload.blood) and [source.blood](source.blood) |
 | A Brotli body | the unpacked body plus a mapped file for large inputs, at most 4 at a time | server | `UNPACKED` in [serve.blood](serve.blood) |
 | Any other JSON body | 100 MB, **with no limit for all together** | connection | `--http-payload-size-limit` |
