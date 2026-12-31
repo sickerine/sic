@@ -171,8 +171,8 @@ def mistakes(c, path):
 def pasted(c, path):
     """Searches from other databases find what the reply says they were read as."""
     for text, name, ours, notes in [
-        ("(heart or lung).mp. not cancer.ti.", "Ovid", "(heart OR lung) NOT title:cancer", 0),
-        ("1. exp Heart/\n2. lung$.mp.\n3. or/1-2\n4. limit 3 to english", "Ovid", "\"Heart\" OR lung*", 2),
+        ("(heart or lung).mp. not cancer.ti.", "Ovid", "(heart OR lung) NOT title:cancer", 1),
+        ("1. exp Heart/\n2. lung$.mp.\n3. or/1-2\n4. limit 3 to english", "Ovid", "\"Heart\" OR lung*", 3),
         ("heart[ti] OR lung[tiab] AND care", "PubMed", "(title:heart OR lung) AND care", 2),
         ("TITLE(heart OR lung AND care) AND PUBYEAR > 2004", "Scopus", "title:((heart OR lung) AND care)", 3),
         ("TS=(heart NEAR/2 care)", "Web of Science", "heart NEAR/2 care", 2),
