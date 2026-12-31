@@ -4,6 +4,8 @@ namespace sic.rank
 priv const MOST_TITLES: u64 = 256
 /// So many are read together, and tell how many of the others to expect.
 priv const SOME_TITLES: u64 = 32
+/// What it takes to read a title from a document's record and split it into words, in instructions.
+priv const A_TITLE: u64 = 35_000
 
 // Whether a page of titles can be the right one: only what these rules tell apart counts, and nothing leaves a document out.
 priv fn Query.fits_titles(q: Query, settings: Settings, order: [str], k: u64) -> bool {
@@ -19,13 +21,15 @@ fn by_titles<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings: Set
     mut p: Plan, mut counts: Counts) -> Option<Answer> {
     let k = page.offset + page.limit
     if p.count < 2 || !q.fits_titles(settings, order, k) || !(Source.selection(s) is .All) || settings.over(start) { return .None }
-    // A number can begin words that count as numbers alone.
+    // The records only tell of the beginnings that are short, and a number can begin words that count as numbers alone.
     let last = p.terms.find_index({ t => t.size == 1 && t.first + 1 == p.count }) ?? return .None
     let typed = p.terms[last].parts[0].clone()
-    if !p.terms[last].prefix || typed.is_empty() || typed.byte(0) >= 48 && typed.byte(0) < 58 { return .None }
+    if !p.terms[last].prefix || typed.is_empty() || typed.len() > 4 || typed.byte(0) >= 48 && typed.byte(0) < 58 { return .None }
     if p.typed(s, disk, settings, k, mut counts).is_none() { return .None }
     let tail = p.extension_of(last)
-    if tail == GAP || !p.cursors[tail].spread() { return .None }
+    if tail == GAP { return .None }
+    // Finding out that titles don't fill the page takes some of them. That has to be little next to the lists of the last word in all windows.
+    if !p.cursors[tail].spread(20 * SOME_TITLES * A_TITLE / (settings.a_block * disk.windows()) + 1) { return .None }
     let job = bucket_plan(s, disk, settings, q, p.clone(), order, capacity, start)
     let paths = [path for path in job.reachable(q) if path.dropped == 0]
     if paths.len() != 1 || job.plan.needs_visible(settings, q) { return .None }
@@ -48,6 +52,17 @@ priv fn Search.is_free(job: Search, d: Document, graph: Graph, p: Plan, settings
     true
 }
 
+// What can still get onto the page: anything, what has the last word as it was typed, or only a field that's just the search.
+@derive(Eq)
+priv enum Stage { Open, Full, Whole, Done }
+
+priv fn Top.stage(top: Top, k: u64, start: u64, end: u64) -> Stage {
+    if top.best.len() != k { return .Open }
+    let last = top.best[k - 1]
+    if last.needs_whole(start, start + 3, end) { return .Whole }
+    if last.costs[start + 3] == 0 { .Done } else { .Full }
+}
+
 // Only a document with the first word in the best field and at the start of one can cost nothing by nearness, field and place. Those are
 // gone through in order, and of each just the title is read for the last word. If it's there but not next to the others, the other
 // fields can still have them side by side, and then all are read. Once a page of these is full a later one can only come before
@@ -65,18 +80,21 @@ fn Search.from_titles<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.S
     let last = literal.words[p.count - 1]
     let word = job.plan.terms[job.plan.terms.find_index({ t => t.size == 1 && t.first + 1 == p.count }) ?? return Top {}].parts[0].clone()
     let top = Top {}
+    let first: view sic.index.Postings = p.cursors[p.terms[0].forms[0].words[0]]
     let (next, read, windows) = (0u64, 0u64, disk.windows())
+    let stage = Stage.Open
     for n in 0..windows {
         if settings.over(job.start) { return Top {} }
         let w = sic.index.Window.new(n)
         let rest = open_rows(s, w, [], [], mut next)
-        if !rest.any({ x => x != 0 }) { continue }
-        let full = top.best.len() == k
-        if full {
-            cut(mut rest, p.cursors[last].bitmap(disk, w))
-            if !rest.any({ x => x != 0 }) { continue }
+        if stage != .Open { cut(mut rest, p.cursors[last].bitmap(disk, w)) }
+        // Who has the others is known from fewer rows than who begins a title with a common word.
+        for i in 1..p.count - 1 {
+            let having = p.terms[i].candidates(p, disk, w, .None)
+            cut(mut rest, having)
         }
-        let starts = p.cursors[p.terms[0].forms[0].words[0]].starts_in(disk, w, title, 0, rest)
+        if !rest.any({ x => x != 0 }) { continue }
+        let starts = first.starts_in(disk, w, title, 0, rest, if stage == .Whole { literal.count.to_u32() } else { 0 })
         cut(mut rest, starts)
         for i in 1..p.count - 1 {
             if !rest.any({ x => x != 0 }) { break }
@@ -116,15 +134,25 @@ fn Search.from_titles<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.S
                     }
                 }
             }
-            if top.best.len() == k {
-                if !full {
-                    full = true
-                    if !rest.is_empty() { cut(mut rest, p.cursors[last].bitmap(disk, w)) }
+            let now = top.stage(k, start, job.order.len())
+            if now == .Done { return top }
+            if now != stage {
+                stage = now
+                if !rest.is_empty() {
+                    cut(mut rest, p.cursors[last].bitmap(disk, w))
+                    if stage == .Whole {
+                        let whole = first.starts_in(disk, w, title, 0, rest, literal.count.to_u32())
+                        cut(mut rest, whole)
+                    }
                 }
-            } else if read >= MOST_TITLES || read >= SOME_TITLES && top.best.len() * MOST_TITLES < k * read || settings.over(job.start) { return Top {} }
+            }
+            // Both before the page is full and until only a whole field can still get onto it.
+            let have = if stage == .Open { top.best.len() } else { top.best.count({ c => c.needs_whole(start, start + 3, job.order.len()) }) }
+            if stage != .Whole && (read >= MOST_TITLES || read >= SOME_TITLES && have * MOST_TITLES < k * read) &&
+                (stage == .Open || read + row_count(rest) * (windows - n) > MOST_TITLES) || settings.over(job.start) { return Top {} }
         }
         // Not if the windows so far have less than half of what they should.
-        if !full && k * (n + 1) >= 2 * windows && 2 * top.best.len() * windows < k * (n + 1) { return Top {} }
+        if stage == .Open && k * (n + 1) >= 2 * windows && 2 * top.best.len() * windows < k * (n + 1) { return Top {} }
     }
     top
 }
