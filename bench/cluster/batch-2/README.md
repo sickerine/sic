@@ -32,12 +32,13 @@ Tried on a PC, `uploads-4.sh` as it is, with 3,000 papers, 6 processors, 2 GB an
 
 `capacity-1.sh` as it is, with 100,000 papers, one turn, 3 processors for the servers, 2 GB and nightly.30: ends with `RIGHT`, all nine rows there. Million instructions for an answer at the highest rate held (typos, exact, usual): sic 6, 1, 7; Elasticsearch 37, 17, 42; Meilisearch 31, 5, 33. sic and Meilisearch counted the same for all 100 questions in each kind, sic and Elasticsearch for 65 (typos) and 89 (exact), since they split words and forgive mistakes differently. The rates of that PC say nothing about the cluster.
 
-`capacity-*` waits for one more check on the PC, and `seekstorm.sh` for its first try as it is.
+**Not to be sent yet: `seekstorm.sh`,** which hasn't been tried as it is.
 
 ## What would make us stop early
 - **`NOT FINISHED IN THE TIME` and `NOT MEASURED` are results,** not faults: an engine was too slow for the case.
 - **Any `WRONG`, `FAILED` or `NOT STARTED`:** nothing more of that kind is sent before somebody has read why.
 - **uploads:** a second round (in the full uploads-4, not in the small try) that's over 10% away from the first. Then the counts don't say enough, and the other three aren't repeated.
+- **capacity:** below each rate stands the first one that wasn't held, and how busy the server's processors were, by the server and all together. If they were under 80% busy all together for more than one engine, something else was the limit: the next step waits until somebody knows what.
 - **capacity-2 isn't sent** if in capacity-1 the people were the limit ("THE CLIENTS WERE THE LIMIT") for more than one engine.
 - **capacity-3 isn't sent** if at 10.3M sic or Elasticsearch holds fewer than 10 searches a second in `typos` or `exact`: then one such machine serves 10 million papers and not 50.
 - **Meilisearch isn't in capacity-3.** If it doesn't take 10.3M papers within three hours or on that disk, how many it took is its answer.
