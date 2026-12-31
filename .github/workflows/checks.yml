@@ -225,23 +225,373 @@ jobs:
         run: |
           # bench.py asks a file of conformance for a free port.
           cp -R bench conformance "$RUNNER_TEMP"
-          papers=https://openalex.s3.amazonaws.com/data/jsonl/works/updated_date=2025-10-10/part_0000.gz
-          { curl -fsS $papers 2>/dev/null || true; } | gzip -dc 2>/dev/null | head -20000 | gzip -1 > "$RUNNER_TEMP/papers.gz" &
-          # As people download it, but without a profile, since one only fits its own commit. Both have the same name.
+          # Decides whether shared table coverage or 4/8-state record size merits an ARM reader trial.
+          set -euo pipefail
+          unset BLOOD_RT_LOCKDEP
+          cat > "$RUNNER_TEMP/bench/trace_records.py" <<'END_PROBE'
+          """Run from an empty scratch directory with the path to the trial binary."""
+          import concurrent.futures
+          import gzip, json
+          import os
+          from pathlib import Path
+          import random
+          import subprocess
+          import sys
+
+
+          from openalex import PLACE, document, pick
+
+
+          def papers():
+              # Draw from the same files as the earlier million-paper profile.
+              files, _ = pick(4_800_000)
+
+              def begin(i):
+                  path = Path(f"part-{i}.gz")
+                  key = files[i]["url"].split("openalex/", 1)[1].replace("=", "%3D")
+                  subprocess.run(["curl", "-fsSL", "--retry", "3", "-r", "0-200000000", "-o", path, PLACE + key], check=True)
+                  return gzip.open(path), files[i]["meta"]["record_count"]
+
+              with concurrent.futures.ThreadPoolExecutor(4) as pool:
+                  sources = list(pool.map(begin, range(len(files))))
+              chance = random.Random(3)
+
+              def next_paper():
+                  while sources:
+                      stream, _ = source = chance.choices(sources, weights=[n for _, n in sources])[0]
+                      try:
+                          line = stream.readline()
+                          if line.endswith(b"\n"):
+                              return document(line).encode()
+                      except EOFError:
+                          pass
+                      stream.close()
+                      sources.remove(source)
+                  raise RuntimeError("Too few complete lines")
+
+              raw = 0
+              chosen={n:random.Random(7417+n).sample(range(n),12048) for n in (100000,1000000)}
+              want=set().union(*chosen.values())
+              seen={}
+              for i in range(10):
+                  with gzip.open(f"many/{i:02d}.ndjson.gz", "wb", compresslevel=1) as out:
+                      for j in range(100_000):
+                          line=next_paper()
+                          rank=i*100000+j
+                          if rank in want:seen[rank]=json.loads(line)['id']
+                          raw+=out.write(line)
+                  print('prepared',i+1,flush=True)
+              for n,order in chosen.items():
+                  Path(f'ids-{n}').write_text('\n'.join(seen[r] for r in order)+'\n')
+              print("Plain", raw, "Source bytes", sum(f.stat().st_size for f in Path("many").glob("*.gz")))
+
+          import base64, hashlib, struct, math, itertools, time
+          from collections import Counter, defaultdict
+          from bench import SETS, start, stop, create, settle, disk, to_merge
+          # The three pairs below split the 41050 user-cycle estimate by actual site.
+          # Numbers in each pair are charged over their own events only.
+          PRICE=(9855,6364,7720,4818,3650,8643)
+          CAP=(256,1024,4096,16384)
+          GROUP=('field','word','letter')
+          # An entry holds the low/frequency pair, symbol and downstream action. One
+          # midpoint symbol per slot, guarded by its exact interval. The model determines
+          # every slot. The warmup determines only which contexts and widths to buy.
+          def covers(lo,hi,f,b):
+              stride=65536>>b
+              mid=(f & -stride)+(stride>>1)
+              return lo<=mid<hi
+
+          def fit(rows,total):
+              rewards=[p/n for p,n in zip(PRICE,total)]
+              choices=[]
+              for ctx,events in rows.items():
+                  # Upper concave envelope of reward against bytes for this context.
+                  hull=[(0,0,-1)]
+                  for b in range(17):
+                      # 16 bytes per direct slot and two 16-byte directory slots per
+                      # included context, for a half-full hash table, model-local.
+                      size=32+(16<<b)
+                      value=sum(rewards[i]*events[i][b] for i in events)
+                      if value<=hull[-1][1]:continue
+                      while len(hull)>1:
+                          x,y,_=hull[-2];u,v,_=hull[-1]
+                          if (v-y)*(size-u)>(value-v)*(u-x):break
+                          hull.pop()
+                      hull.append((size,value,b))
+                  for (x,y,a),(u,v,b) in zip(hull,hull[1:]):
+                      choices.append((-(v-y)/(u-x),ctx,a,b,u-x))
+              choices.sort()
+              plans=[]
+              for cap in CAP:
+                  plan={};spent=[0]*3
+                  for _,ctx,a,b,extra in choices:
+                      if plan.get(ctx,-1)==a and sum(spent)+extra<=cap*1024:
+                          spent[ctx[1]]+=extra
+                          plan[ctx]=b
+                  assert sum(spent)==sum(32+(16<<b) for b in plan.values())<=cap*1024
+                  print('plan KiB',cap,'used',spent,'contexts',[sum(k[1]==j for k in plan) for j in range(3)],'bits',sorted(Counter(plan.values()).items()))
+                  plans.append(plan)
+              return plans
+
+          # Independently replay the actual code tape. For N lanes restart lane
+          # numbering at each top-level field, retaining all N states across fields.
+          # All lanes consume a single stack of refill words. No per-field directory.
+          def layout(ops,size,lanes,raw):
+              initial=[65536+(size&65535)]+[65536]*(lanes-1)
+              states=initial.copy()
+              stack=bytearray()
+              for i,lo,freq,original in reversed(ops):
+                  j=i&(lanes-1)
+                  x=states[j]
+                  if x>=freq<<16:
+                      stack.extend((x&255,(x>>8)&255))
+                      x>>=16
+                  q,r=divmod(x,freq)
+                  x=(q<<16)+r+lo
+                  if lanes==1:assert x==original,(size,i,x,original)
+                  states[j]=x
+              # One mask byte, then refills and 3 or 4 little-endian bytes per lane.
+              # The one-stream reader infers the width from parity, no byte needed.
+              mask=sum(int(x>=1<<24)<<j for j,x in enumerate(states))
+              payload=(bytes([mask]) if lanes>1 else b'')+stack+b''.join(x.to_bytes(3+((mask>>j)&1),'little') for j,x in enumerate(states))
+              if lanes==1:assert payload==raw[:-2],(len(payload),len(raw)-2)
+              # Check that the proposed packing can recover every transition.
+              end=len(payload);start=int(lanes>1)
+              mask=payload[0] if start else 1-len(payload)%2
+              for j in reversed(range(lanes)):
+                  width=3+((mask>>j)&1)
+                  states[j]=int.from_bytes(payload[end-width:end],'little')
+                  end-=width
+              for i,lo,freq,_ in ops:
+                  j=i&(lanes-1)
+                  x=states[j]
+                  f=(x&65535)-lo
+                  assert 0<=f<freq
+                  x=(x>>16)*freq+f
+                  if x<65536:
+                      end-=2
+                      assert end>=start
+                      x=(x<<16)+payload[end]+256*payload[end+1]
+                  states[j]=x
+              assert end==start and states==initial
+              return len(payload)+2
+
+          def directory(ns):
+              return 8+sum(8+(len(group)*max(group).bit_length()+7)//8 for i in range(0,len(ns),32) for group in [ns[i:i+32]])
+
+          def steps(tape,model):
+              # Code 9 delimits fields, 10 and 11 point at the preceding choice.
+              ops=[];events=[];pos=0
+              for kind,c,code,x in struct.iter_unpack('<IIII',tape):
+                  if kind==9:
+                      pos=0
+                      continue
+                  if kind in (10,11):
+                      ctx,lo,hi,f,a,b=events[-1]
+                      assert ctx[1]==kind-10 and b==-1
+                      # A history distance has no fixed next-word context.
+                      events[-1]=(ctx,lo,hi,f,a,1 if kind==10 else (3 if previous!=12 else -2))
+                      continue
+                  lo=code&65535;freq=code>>16;f=x&65535
+                  assert lo<=f<lo+freq<=65536,(kind,lo,freq,x)
+                  ops.append((pos,lo,freq,x));pos+=1
+                  previous=kind
+                  if kind<=1:continue
+                  if kind in (2,3,4):
+                      family=0;a=0 if kind==2 else -1;b=-1
+                  elif kind in (5,6,12):
+                      family=1;a=2 if kind!=6 else -1;b=-1
+                  else:
+                      assert kind in (7,8)
+                      family=2;a=4 if kind==7 else -1;b=5
+                  events.append(((model,family,c),lo,lo+freq,f,a,b))
+              return ops,events
+
+          def study(client,ids,n,store):
+              rows=defaultdict(dict);training=[0]*6
+              total=[0]*6;hits=[[0]*6 for _ in CAP]
+              contexts=[set() for _ in GROUP];visits=[0]*3
+              sizes={k:[] for k in (1,4,8)}
+              bins=defaultdict(Counter)
+              counts=Counter();models=Counter();fingerprint=hashlib.sha256()
+              # Separate warmup IDs. Evaluation order is a seeded sample without replacement.
+              assert len(ids)==12048==len(set(ids))
+              for index,uid in enumerate(ids):
+                  if index==2048:
+                      print('training',n,training,len(rows))
+                      plans=fit(rows,training);rows.clear()
+                  reply=client.send('GET','/indexes/docs/documents/'+uid)
+                  doc=json.loads(reply)
+                  assert doc['id']==uid
+                  if '_tape' not in doc:
+                      if index>=2048:
+                          counts['raw']+=1;counts['json']+=len(reply)
+                          for ns in sizes.values():ns.append(len(reply)+3)
+                      continue
+                  body=reply.rsplit(b',"_tape":"',1)[0]+b'}'
+                  assert json.loads(body)['id']==uid and len(body)<len(reply)
+                  raw=base64.b64decode(doc['_raw'],validate=True)
+                  tape=base64.b64decode(doc['_tape'],validate=True)
+                  model=doc['_model']
+                  ops,events=steps(tape,model)
+                  if index<2048:
+                      for ctx,lo,hi,f,a,b in events:
+                          for slot in (a,b):
+                              if slot==-2:training[3]+=1
+                              if slot<0:continue
+                              training[slot]+=1
+                              table=rows[ctx].setdefault(slot,[0]*17)
+                              for width in range(17):
+                                  table[width]+=covers(lo,hi,f,width)
+                      continue
+                  models[model]+=1
+                  fingerprint.update(body)
+                  counts['json']+=len(body);counts['symbols']+=len(ops)
+                  counts['lookups']+=len(events)
+                  counts['fields']+=sum(i==0 for i,_,_,_ in ops)
+                  band=2500 if 2000<=len(body)<3000 else (6995 if 6495<=len(body)<7495 else 0)
+                  bucket=bins[band]
+                  bucket['n']+=1;bucket['bytes']+=len(body)
+                  bucket['steps']+=len(ops);bucket['lookups']+=len(events)
+                  for k,ns in sizes.items():ns.append(layout(ops,len(body),k,raw))
+                  for ctx,lo,hi,f,a,b in events:
+                      j=ctx[1];visits[j]+=1;contexts[j].add(ctx)
+                      if a>=0:total[a]+=1;bucket[a]+=1
+                      if b>=0:total[b]+=1;bucket[b]+=1
+                      if b==-2:total[3]+=1;bucket[3]+=1
+                      if a<0 and b<0:continue
+                      for t,plan in enumerate(plans):
+                          width=plan.get(ctx)
+                          if width is None or not covers(lo,hi,f,width):continue
+                          if a>=0:hits[t][a]+=1;bucket[10+t*6+a]+=1
+                          if b>=0:hits[t][b]+=1;bucket[10+t*6+b]+=1
+                  if (index-2047)%2500==0:print('traced',n,index-2047,flush=True)
+              assert len(sizes[1])==10000 and not counts['raw'],counts
+              print('sample',n,'events',dict(counts),'contexts',list(map(len,contexts)),'visits',visits,'models',dict(models),'sha',fingerprint.hexdigest())
+              print('weights',PRICE,'offers',total)
+              for cap,got in zip(CAP,hits):
+                  assert all(0<=h<=t for h,t in zip(got,total))
+                  ans=[w*h/t for w,h,t in zip(PRICE,got,total)]
+                  groups=[100*sum(ans[i:i+2])/sum(PRICE[i:i+2]) for i in (0,2,4)]
+                  print('coverage',n,cap,'hits',got,'percent',*[round(v,4) for v in groups+[100*sum(ans)/sum(PRICE)]],'covered cycles',round(sum(ans),2),'at 75%',round(.75*sum(ans),2))
+              for band,v in bins.items():
+                  if not band:continue
+                  print('band',n,band,v['n'],v['bytes'],v['steps'],v['lookups'],'sites',[v[i] for i in range(6)],'hits',[[v[10+t*6+i] for i in range(6)] for t in range(4)])
+              base=sum(sizes[1])+directory(sizes[1])
+              for k,ns in sizes.items():
+                  used=sum(ns)+directory(ns)
+                  extra=(used-base)/len(ns)
+                  print('layout',n,k,'record bytes',sum(ns),'length bytes',directory(ns),'lookups',counts['lookups'],'mean B',used/len(ns),'extra B',extra,'store %',round(100*extra*n/store,5))
+              print('COMPLETE',n)
+
+          def main():
+              os.environ['MALLOC_ARENA_MAX']='4'
+              folder=Path('work').resolve()
+              folder.mkdir()
+              p,c,_=start(str(Path('server').resolve()),str(folder),'--max-indexing-memory','384MiB','--max-indexing-threads','4','--log-level','ERROR')
+              try:
+                  create(c,SETS['openalex']['settings'])
+                  tasks=[]
+                  for i in range(10):
+                      path=Path(f'many/{i:02d}.ndjson.gz')
+                      with path.open('rb') as f:
+                          tasks.append(c.ask('POST','/indexes/docs/documents',f,'application/x-ndjson','gzip')['taskUid'])
+                      if i not in (0,9):continue
+                      for t in tasks:c.wait(t)
+                      n=(i+1)*100000
+                      settle(p,c,240)
+                      count=c.ask('GET','/indexes/docs/stats')['numberOfDocuments']
+                      assert count==n and to_merge(c)==0,(count,n,to_merge(c))
+                      files=sum(f.stat().st_size for f in (folder/'data').rglob('*') if f.is_file())
+                      print('store',n,'allocated',disk(str(folder)),'files',files)
+                      uid=Path(f'ids-{n}').read_text().splitlines()
+                      print('order',n,hashlib.sha256(str(uid).encode()).hexdigest())
+                      study(c,uid,n,files)
+              finally:
+                  stop(p)
+              print('TRACE OK')
+              print('! is more than 2%')
+          if sys.argv[1]=='prepare':
+              Path('many').mkdir()
+              papers()
+          else:
+              main()
+          END_PROBE
+          (cd "$RUNNER_TEMP" && python3 -u bench/trace_records.py prepare) &
+          prepare=$!
+          python3 - <<'END_PATCH'
+          from pathlib import Path
+          def patch(name,old,new):
+              p=Path(name+'.blood')
+              s=p.read_text()
+              assert s.count(old)==1,(name,old,s.count(old))
+              p.write_text(s.replace(old,new))
+          sig='fn event(mut n: Self, kind: u64, context: u64, interval_bits: u64, state: u64)'
+          patch('documents/reread','trait Listener {','trait Listener {\n    '+sig)
+          patch('documents/reread','impl Listener for Quiet {','impl Listener for Quiet {\n    '+sig+' {}')
+          patch('documents/reread','struct Noted { codes:', 'struct Noted { tape: std.bytes.Bytes = std.bytes.Bytes.new(), codes:')
+          patch('documents/reread','impl Listener for Noted {','impl Listener for Noted {\n    '+sig+''' {
+                  n.tape.push_u32_le(kind.to_u32())
+                  n.tape.push_u32_le(context.to_u32())
+                  n.tape.push_u32_le((interval_bits & 0xffffffff).to_u32())
+                  n.tape.push_u32_le(state.to_u32())
+              }''')
+          def before(file,target,k,c,i,indent=4):
+              note,x=('notes','s.x') if file=='letters' else ('r.notes','r.x')
+              event=f'Listener.event<N>(mut {note}, {k}, {c}, {i}, {x})'
+              patch('documents/'+file,target,event+'\n'+' '*indent+target)
+          # Every advance, in exactly decoder order. Use model offsets to name distributions.
+          before('codes','r.advance(data, r.x >> 16)?',0,0,'65536 | (r.x & 65535)')
+          before('numbers','r.advance(data, (r.x >> 16) * WEIGHTS',1,0,'(65536 + x) * WEIGHTS[width]')
+          before('contexts','r.advance(data, after_symbol(r.x, entry))?',2,'start','entry')
+          before('contexts','r.advance(data, (r.x >> 16) * first',3,'word32(dir, 0)','first << 16',12)
+          before('contexts','r.advance(data, (r.x >> 16) * (head',3,'word32(dir, 0)','(head & 0xffff0000) | first',12)
+          before('contexts','r.advance(data, (r.x >> 16) * miss',4,'at','miss << 16',8)
+          before('contexts','r.advance(data, (r.x >> 16) * (to - from)',4,'at','((to - from) << 16) | from')
+          before('record','Listener.code<N>(mut r.notes, entry)\n    r.advance', 'if (entry >> 32) >= AGAIN && (entry >> 32) < AGAIN + HISTORY { 12u64 } else { 5u64 }','table.start','entry')
+          before('record','Listener.code<N>(mut r.notes, entry)\n        r.advance',5,'word32(b, directory(RARE + bank))','entry',8)
+          before('pairs','Listener.code<N>(mut r.notes, entry)',5,'at','entry')
+          before('pairs','Listener.code<N>(mut r.notes, miss << 16)',6,'at','miss << 16',8)
+          before('letters','Listener.code<N>(mut notes, entry)',7,'s.at','entry',8)
+          before('letters','Listener.code<N>(mut notes, miss << 16)',8,'s.at','miss << 16',12)
+          # Number 9 starts a top-level field. Numbers 10 and 11 identify downstream loads.
+          before('record','Listener.member<N>(mut r.notes, out.len(), n) }\n                    out.push_bytes(b[at + 4',9,0,0,20)
+          before('record','Listener.member<N>(mut r.notes, out.len(), n) }\n                    out.push_bytes(r.names',9,0,0,20)
+          before('record','let at = code - TEXT + 4\n                let end',10,0,0,16)
+          patch('documents/record','let word = r.word(b, data, prev, table)?\n        prev = context(b, table.pairs, word)\n        if word == 1 { break }','''let word = r.word(b, data, prev, table)?
+                  if word >= TEXT && table.pairs != 0 { Listener.event<N>(mut r.notes, 11, 0, 0, r.x) }
+                  prev = context(b, table.pairs, word)
+                  if word == 1 { break }''')
+          p=Path('documents/documents.blood')
+          p.write_text(p.read_text()+r'''
+          pub fn Model.trace_hit(m: Model, record: [u8], mut out: std.bytes.Bytes) fails { Error } {
+              let body = m.unpack(record)?
+              if body.raw { out.push_bytes(body.data); return }
+              let r = noting<Noted>(body.data, body.most, Noted {})?
+              let seen = Seen.new(word32(m.bytes, 0))
+              let start = out.len()
+              r.whole(m.bytes, body.data, start + body.most, ROOT, 0, mut seen, mut out)?
+              body.finished(r, out.len() - start)?
+              let reference = std.bytes.Bytes.new()
+              m.append(record, mut reference)?
+              if !reference.view_of().eq(out.view_range(start, out.len())) { fail Error.Record }
+              out.truncate(out.len() - 1)
+              out.push_str(",\"_tape\":\"")
+              out.push_str(std.enc.base64_str(r.notes.tape.view_of(), .Standard))
+              out.push_str("\",\"_raw\":\"")
+              out.push_str(std.enc.base64_str(record, .Standard))
+              out.push_str("\",\"_model\":")
+              out.push_u64(m.hash)
+              out.push_byte('}')
+          }
+          ''')
+          patch('index/snapshot','model.append(record, mut out)','model.trace_hit(record, mut out)')
+          END_PATCH
           export SIC_VERSION=0.1.0-count
-          build() { $([ ! -f version.sh ] || echo sh version.sh --) blood build --release --lto thin sic.server.main -o "$RUNNER_TEMP/$1"; }
-          build after
-          git checkout -q HEAD^
-          # It may need another version of Blood, which an older one has to be asked for by name, and other libraries.
-          export BLOOD_TOOLCHAIN_AUTO=1 BLOOD_TOOLCHAIN
-          BLOOD_TOOLCHAIN=$(sed -n 's/^ *toolchain: "\(.*\)".*/\1/p' workspace.blood)
-          blood pkg fetch
-          build before
-          cd "$RUNNER_TEMP" && wait
-          python3 bench/openalex.py openalex papers.gz
-          python3 bench/shapes.py changes . --count 100000
-          sudo sysctl -q kernel.perf_event_paranoid=2
-          python3 bench/count.py before after .
+          sh version.sh -- blood build --release --lto thin sic.server.main -o "$RUNNER_TEMP/server"
+          wait "$prepare"
+          cd "$RUNNER_TEMP"
+          python3 -u bench/trace_records.py measure
       - name: Keep the store
         if: github.event_name == 'push' && !inputs.machine
         run: |
