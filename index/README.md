@@ -417,8 +417,9 @@ finds and counts its rows without positions. A missing pair says nothing.
 Ordered `NEAR`, a word next to itself, prefixes and chosen fields still use
 positions.
 
-The writer takes up to four of the most frequent words that are in at least an
-eighth of the rows, and lists each pair of them. The eight lists have the rows
+Of the words that are in at least an eighth of the rows, the writer takes up to
+four with the most positions, since `NEAR` without lists would read those. It
+lists each pair of them. The eight lists have the rows
 by the least distance between the two words: 1, 2, up to 3, 4, 5, 6, 7 to
 11, and 12 to 16. The third one repeats the rows of the first two. `NEAR/2`
 allows two words between, which is a distance of 3, so it takes only that
