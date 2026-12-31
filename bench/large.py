@@ -12,7 +12,8 @@ only read. Without --papers it gets a sample of OpenAlex's free snapshot, 10,000
 Once all joining is done the store isn't written to any more; WORK/load.txt and WORK/store/grow.json tell how the load went. It serves every pair, also those of later
 runs with the same WORK, which don't need the papers. For another machine it's enough to copy WORK/store and WORK/questions.json.
 
-For each pair both servers start on copies of the store, whose segments are links, and get the same questions in turns, 20 (--searches) of each kind.
+For each pair both servers start on copies of the store, whose segments are links, and get the same questions in turns, 20 (--searches) per kind
+except for the fixed 200 judged questions to /ask.
 Each server has a processor of its own. There are 3 rounds (--rounds) with new servers, as a repeated Boolean search remembers its count,
 and the lowest number counts. Before each, the whole store is read into memory, which has to have room for it: searches that wait for the disk do
 other work as well. A count during which a page still had to come from the disk is only taken if no round has a better one.
@@ -30,7 +31,7 @@ It needs Linux on x86-64 or ARM that lets the processor's counters be read, and 
 import argparse, collections, glob, itertools, json, multiprocessing, os, random, re, shutil, signal, statistics, struct, subprocess, sys, time
 from pathlib import Path
 from bench import SETS, clock, create, disk, processes, questions, settle, start, stop, titles, to_merge
-from count import more, opened
+from count import judged, more, opened
 from grow import Run, load, numbered, processor
 from openalex import sample
 
@@ -61,7 +62,7 @@ def index_settings(plan):
 
 
 def kinds(plan, files, count):
-    """The questions of each kind, made from the titles of the papers."""
+    """Questions made from the titles of the papers and the fixed set of judged questions."""
     chance = random.Random(7)
     asked = questions(plan, files, count, 5)
     year, cited = plan["year"], plan["sort"].split(":")[0]
@@ -81,6 +82,7 @@ def kinds(plan, files, count):
     out["known_sort"] = [{"q": q, "sort": [plan["sort"]]} for q in ("number", "study", "australia", *chance.sample(known, count))][:count]
     out["distinct_narrow"] = [{"q": "", "distinct": d, "filter": f, "sort": [s]} for d, f, s in itertools.product(
         plan["distinct"], plan["narrow"], (plan["sort"], f"{year}:asc"))]
+    out["ask_judged"] = judged()
     return [[kind, {**q, "showRankingScore": True}] for kind, qs in out.items() for q in qs]
 
 
