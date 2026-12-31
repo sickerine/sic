@@ -5,7 +5,7 @@
 
 STORE is a folder with data/, from a finished load or from one that still has segments to join. It ends with 1, and leaves nothing, if there isn't room for
 10 GB more than it has, or if a file of it changed while it was copied. TARGET/at-rest.json says what's in it, which other scripts here read.
-Large files are copied in pieces, eight at a time. If it would take more than --minutes, it ends after the first one. --servers is how many servers will have
+Large files are copied in pieces, eight at a time, and only what the disk has counts as copied: memory would take many GB first. If it would take more than --minutes, it ends after the first one. --servers is how many servers will have
 copies of the small files at once, for which there has to be room too.
 With --link the segments are linked instead, which takes seconds and no room, on the same disk: a state that stays while the store goes on and joins them.
 """
@@ -13,8 +13,10 @@ import argparse, json, os, shutil, signal, sys, threading, time
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from pathlib import Path
 
-PIECE, READ, SPARE = 256 << 20, 8 << 20, 10e9
+PIECE, READ, SPARE = 256 << 20, 16 << 20, 10e9
 JUDGED = 60  # seconds after which the speed is known
+# Waits until the disk has what was written to a file. macOS only has the second.
+through = getattr(os, "fdatasync", os.fsync)
 
 
 def held(store):
@@ -53,6 +55,7 @@ def bring(store, target, link=False, minutes=None, servers=0):
                     raise OSError(f"{f} became shorter")
                 written = os.pwrite(copy.fileno(), some, at)
                 at += written
+                through(copy.fileno())
                 done.append(written)
 
     try:
