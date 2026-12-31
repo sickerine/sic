@@ -187,6 +187,55 @@ priv fn set_place(row: u64, at: u64, mut grid: [u64], mut used: [u32]) requires 
     grid[(16 * row + (at >> 6)) & 2047] |= 1u64 << (at & 63)
 }
 
+/// A block that's laid out as a whole: its rows, where the steps of each end, and at `i` the sum of all steps before step `i`. The sums go
+/// on from one row to the next, so a row's places are its own ones less the one before its first step.
+priv struct Summed {
+    rows: [u32; 128] = [0; 128]
+    ends: [u32; 128] = [0; 128]
+    sums: Vec<u32> = []
+}
+
+/// Blocks with more steps aren't laid out.
+priv const MOST_SUMMED: u64 = 4096
+/// Reading the places of one row costs as much as adding up so many steps.
+priv const STEPS_A_ROW: u64 = 64
+
+/// Lays out the reader's block, unless going through the `wanted` rows one by one costs less.
+priv fn Summed.open(mut x: Summed, b: [u8], r: RowReader, wanted: u64) -> bool {
+    let c = r.list.cursor(0)
+    c.next = r.block * POSTING_BLOCK
+    let _ = c.block(b)
+    if c.steps > std.num.min(MOST_SUMMED, wanted * STEPS_A_ROW) { return false }
+    let n = c.decode_rows(b, mut x.rows)
+    if c.ends == 0 { for i in 0..n { x.ends[i] = i.to_u32() + 1 } } else { place_ones(b, c.ends, 1, n, mut x.ends) }
+    // They're compared eight at a time.
+    if x.sums.is_empty() { x.sums = Vec.filled<u32>(MOST_SUMMED + 9, 0) }
+    let (at, done) = (c.positions, 0u64)
+    while done < c.steps {
+        let some = std.num.min(c.steps - done, POSTING_BLOCK)
+        sum_steps(b, at, some, x.sums[done], mut x.sums[done + 1..done + 1 + some])
+        skip_steps(b, mut at, some)
+        done += some
+    }
+    true
+}
+
+/// Which steps row `j` of the block has.
+@inline
+priv fn Summed.steps(x: Summed, j: u64) -> (u64, u64) { (if j == 0 { 0u64 } else { x.ends[j - 1].to_u64() }, x.ends[j].to_u64()) }
+
+/// Whether one of the steps leads to this sum.
+@inline
+priv fn Summed.leads(x: Summed, first: u64, end: u64, sum: u32) -> bool {
+    let (at, wanted) = (first + 1, std.simd.u32x8.splat(sum))
+    while at <= end {
+        let same = (std.simd.u32x8.load_slice(x.sums, at) == wanted).bitmask()
+        if same != 0 { return at + same.trailing_zeros().to_u64() <= end }
+        at += 8
+    }
+    false
+}
+
 /// Where the words of a union are in one row after another of a stretch.
 pub struct Places {
     priv readers: Vec<PlaceReader> = []
@@ -201,6 +250,7 @@ pub struct Places {
     /// One bit for each nonempty word of the row. Bit 16 means it has places outside the grid.
     pub used: Vec<u32> = []
     priv laid: u32 = std.u32.MAX
+    priv summed: Summed = Summed {}
 }
 
 pub fn Places.new() -> Places { Places {} }
@@ -285,6 +335,87 @@ pub fn Places.look(mut p: Places, s: Segment, row: u32) {
     }
 }
 
+/// The only list, if its blocks can be laid out.
+priv fn Places.alone(p: Places) -> Option<RowReader> {
+    if p.readers.len() != 1 || !p.ready.is_empty() || p.readers[0].r.list.single || p.readers[0].r.list.width == 0 { .None } else { .Some(p.readers[0].r) }
+}
+
+/// Adds where a phrase would begin in these rows that has the word `later` places on, as the row above the place.
+@overflow(wrap)
+pub fn Places.begin(mut p: Places, s: Segment, rows: [u32], later: u32, mut starts: Vec<u64>) {
+    let .Some(only) = p.alone() else { p.begin_each(s, rows, later, mut starts); return }
+    let (r, b, i) = (only, s.words(), 0u64)
+    while i < rows.len && r.seek(b, rows[i]) {
+        let (last, to, j) = (r.last(b, r.block), i, 0u64)
+        while to < rows.len && rows[to] <= last { to += 1 }
+        if !p.summed.open(b, r, to - i) { p.begin_each(s, rows[i..to], later, mut starts); i = to; continue }
+        for row in rows[i..to] {
+            j = first_from(p.summed.rows, j, row)
+            if p.summed.rows[j] != row { continue }
+            let (first, end) = p.summed.steps(j)
+            let before = p.summed.sums[first]
+            for k in first..end {
+                let at = p.summed.sums[k + 1] - before
+                if at >= later { starts.push((row.to_u64() << 32) | (at - later).to_u64()) }
+            }
+        }
+        i = to
+    }
+}
+
+priv fn Places.begin_each(mut p: Places, s: Segment, rows: [u32], later: u32, mut starts: Vec<u64>) {
+    for row in rows {
+        p.look(s, row)
+        for at in p.here { if at >= later { starts.push((row.to_u64() << 32) | (at - later).to_u64()) } }
+    }
+}
+
+/// Leaves only those starts, which are in order, that have the word `later` places on.
+@overflow(wrap)
+pub fn Places.fit(mut p: Places, s: Segment, mut starts: Vec<u64>, later: u32) {
+    let n = 0u64
+    let .Some(only) = p.alone() else { p.fit_each(s, mut starts, 0, starts.len(), later, mut n); starts.truncate(n); return }
+    let (r, b, i) = (only, s.words(), 0u64)
+    while i < starts.len() && r.seek(b, (starts[i] >> 32).to_u32()) {
+        let (last, to, wanted, before) = (r.last(b, r.block).to_u64(), i, 0u64, std.u64.MAX)
+        while to < starts.len() && starts[to] >> 32 <= last {
+            if starts[to] >> 32 != before { wanted += 1; before = starts[to] >> 32 }
+            to += 1
+        }
+        if !p.summed.open(b, r, wanted) { p.fit_each(s, mut starts, i, to, later, mut n); i = to; continue }
+        let j = 0u64
+        while i < to {
+            let row = starts[i] >> 32
+            j = first_from(p.summed.rows, j, row.to_u32())
+            let there = p.summed.rows[j].to_u64() == row
+            let (first, end) = p.summed.steps(j)
+            let sum = p.summed.sums[first] + later
+            while i < to && starts[i] >> 32 == row {
+                starts[n] = starts[i]
+                if there && p.summed.leads(first, end, sum + (starts[i] & 0xffff_ffff).to_u32()) { n += 1 }
+                i += 1
+            }
+        }
+    }
+    starts.truncate(n)
+}
+
+/// Does it for the starts from `i` up to `end` row by row, and puts those that stay at `n`.
+priv fn Places.fit_each(mut p: Places, s: Segment, mut starts: Vec<u64>, i: u64, end: u64, later: u32, mut n: u64) {
+    let i = i
+    while i < end {
+        let (row, j) = (starts[i] >> 32, 0u64)
+        p.look(s, row.to_u32())
+        while i < end && starts[i] >> 32 == row {
+            let at = (starts[i] & 0xffff_ffff).to_u32() + later
+            while j < p.here.len() && p.here[j] < at { j += 1 }
+            starts[n] = starts[i]
+            if j < p.here.len() && p.here[j] == at { n += 1 }
+            i += 1
+        }
+    }
+}
+
 /// Counts the places in these rows that are in the fields from column `first` to column `last`, and notes in `mixed` which rows also have
 /// some outside. False if this word's places don't come from a single long list, and then nothing is done.
 pub fn Places.enclosed(mut p: Places, s: Segment, first: u64, last: u64, rows: [u32], mut counts: [u32], mut mixed: Vec<u64>) -> bool requires counts.len == rows.len {
@@ -311,55 +442,6 @@ pub fn Places.lay(mut p: Places, s: Segment, from: u32) {
         set_place((p.ready[p.at] >> 32) - from.to_u64(), p.ready[p.at] & 0xffff_ffff, mut p.grid, mut p.used)
         p.at += 1
     }
-}
-
-/// Counts consecutive pairs in these rows when this word has a single reader.
-/// If `later`, this word follows the one in the grid.
-/// Only rows where the other word extends beyond the grid need another pass.
-pub fn Places.adjacent(mut p: Places, s: Segment, mut other: Places, rows: [u32], later: bool, mut counts: [u32], mut beyond: Vec<u64>) -> bool {
-    if p.readers.len() != 1 || !p.ready.is_empty() || p.readers[0].c.list.single { return false }
-    let b = s.words()
-    for i in 0..rows.len {
-        let row = rows[i]
-        let from = row & ~(GRID_ROWS - 1)
-        other.lay(s, from)
-        let j = (row - from).to_u64()
-        let used = other.used[j]
-        if used >> 16 != 0 { beyond.push(i); continue }
-        if used == 0 { continue }
-        let grid = other.grid[j * 16..j * 16 + 16]
-        let last = 31u64 - used.leading_zeros().to_u64()
-        let end = 64 * (last + 1) - grid[last].leading_zeros()
-        counts[i] = p.readers[0].adjacent(s, b, row, grid, end, later)
-    }
-    true
-}
-
-@overflow(wrap)
-priv fn PlaceReader.adjacent(mut p: PlaceReader, s: Segment, b: [u8], row: u32, grid: [u64], end: u64, later: bool) -> u32 {
-    if !p.seek(b, row) { return 0 }
-    let (step, last) = p.span(b, p.k + 1)
-    p.k += 1
-    // The position in the grid is one before or after the one being decoded.
-    let (before, after) = if later { (1u64, 0u64) } else { (0u64, 1u64) }
-    let (at, count) = (0u64, 0u32)
-    while step < last {
-        p.unpack(b, step)
-        let stop = std.num.min(last, (p.group + 1) << 7)
-        for i in step..stop {
-            at += p.steps[i & 127].to_u64()
-            if at + after >= end + before { return count }
-            if at < before { continue }
-            let wanted = at + after - before
-            if grid[wanted >> 6] & (1u64 << (wanted & 63)) != 0 {
-                let second = (at + after).to_u32()
-                let (start, _) = s.field_bounds(row, second)
-                if second != start { count += 1 }
-            }
-        }
-        step = stop
-    }
-    count
 }
 
 /// Leaves in `a` what's in `b` too, `later` places further on. Both are in order.
