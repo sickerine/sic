@@ -7,26 +7,36 @@ fn phrase(kind: u64, i: u64) -> str {
     std.text.join(words, " ")
 }
 
+// The kind of documents that are nearly empty.
+priv const EMPTY: u64 = 1000
+
 // Writes some documents of a kind, and remembers them.
 fn Store.send(store: Store, mut all: std.OrderedMap<str, str>, n: u64, kind: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let b = Batch.new()
     if all.is_empty() { b.settings = .Some(Settings { searchable: [] }) }
     for i in all.len()..all.len() + n {
-        let json = "{\"id\":\"d$i\",\"more\":\"${phrase(kind, i * 11 + 3)} $i\",\"kind$kind\":\"${phrase(kind, i * 7)}\"}"
+        let json = if kind == EMPTY { "{\"id\":\"d$i\",\"more\":null}" } else { "{\"id\":\"d$i\",\"more\":\"${phrase(kind, i * 11 + 3)} $i\",\"kind$kind\":\"${phrase(kind, i * 7)}\"}" }
         b.put(json)
         all.insert("d$i", json)
     }
     let _ = store.write(b, 1 << 30)?
 }
 
-// The bytes of all records, their segments and the model that new ones get.
+// The model that was learned last, whichever new records get.
+fn Manifest.newest_model(m: Manifest) -> u64 {
+    let id = 0u64
+    for a in m.assets { if a.is_model() { id = std.num.max(id, a.id) } }
+    id
+}
+
+// The bytes of all records, their segments and the newest model.
 fn Store.sizes(store: Store) -> (u64, u64, u64) needs { std.sys.Fs } fails { Error } {
     let s = store.snapshot()?
     defer Snapshot.close(move s)
     let st: view Generation = s.state
     let n = 0u64
     for i in 0..st.info.pieces.len() { n += st.segment(i).records().len() }
-    (n, st.info.pieces.len(), st.info.latest_model())
+    (n, st.info.pieces.len(), st.info.newest_model())
 }
 
 test "a large join first learns from what it joins if that's much better, and only once" (seed: u64) {
@@ -59,7 +69,16 @@ test "a large join first learns from what it joins if that's much better, and on
     }
 }
 
-test "joins of any segments keep every document and make the records no larger, whichever models they have" (seed: u64) {
+// About how many bytes all records would take with the model that new ones get.
+priv fn Store.with_latest(store: Store) -> u64 needs { std.sys.Fs } fails { Error } {
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    let st: view Generation = s.state
+    let (size, _, count) = st.priced(0, st.info.pieces.len(), st.model()?, { => false })?
+    size * st.info.docs / count
+}
+
+test "joins of any segments keep every document and make the records no larger than they were, or than with the model of new ones" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed)
         let store = Store.open("/db")?
@@ -79,8 +98,9 @@ test "joins of any segments keep every document and make the records no larger, 
                 if !store.merge(1 << 30)? { break }
                 let (after, _, model) = store.sizes()?
                 models.insert(model, true)
-                // What a thousand documents say about the others isn't exact.
-                assert after * 100 <= before * 103
+                // What a thousand documents say about the others isn't exact. Segments of two models get one, which may know less of
+                // some documents than their own did, but never less than the model that new ones get.
+                assert after * 100 <= before * 103 || after * 100 <= store.with_latest()? * 103
                 if steps == 0 { break }
                 steps -= 1
             }
@@ -163,7 +183,7 @@ test "a join doesn't take a new model that saves something, but less than a fift
     }
 }
 
-test "a join takes the model that makes its records smaller, the latest or the one most of them have" (seed: u64) {
+test "a join takes the model that makes its records smaller, that of new records or the one learned for it" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed)
         let store = Store.open("/db")?
@@ -177,11 +197,166 @@ test "a join takes the model that makes its records smaller, the latest or the o
         let first = st.info.latest_model()
         // Learned from the second kind only, so it's worse for the first.
         let refit = try st.refit("/db", 2, 5, 1 << 30, { _ => true }, { => false })
-        let latest = st.info.latest_model()
+        let new = st.info.learned
+        assert st.info.latest_model() == first
         let models = (try st.join_model(0, 2, { => false }), try st.join_model(2, 5, { => false }))
         store.discard(move st)
-        assert refit is .Ok(true) && latest != first
-        assert models.0? == first && models.1? == latest
+        assert refit is .Ok(true) && new != 0 && new != first
+        assert models.0? == first && models.1? == new
+    }
+}
+
+test "a join takes the model of a few of its documents if that makes all of them smaller" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("/db")?
+        defer Store.close(move store)
+        let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+        let each = 1500 + r.below(200)
+        store.large_join = 3 * each
+        store.send(mut all, 2 * each, 1)?
+        let first = store.sizes()?.2
+        for _ in 0..4 { store.send(mut all, each, 2)? }
+        while store.merge(1 << 30)? {}
+        let new = store.sizes()?.2
+        // More of the same, all written with the first model.
+        for _ in 0..8 { store.send(mut all, each, 2)? }
+        let st = store.acquire()?
+        let n = st.info.pieces.len()
+        let last = st.info.pieces[n - 1].model
+        let taken = try st.join_model(0, n, { => false })
+        store.discard(move st)
+        assert new != first && last == first
+        assert taken? == new
+    }
+}
+
+// The bytes of the records that came last, and which model they have.
+priv fn Store.last_records(store: Store) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    let st: view Generation = s.state
+    let last = st.info.pieces.len() - 1
+    (st.segment(last).records().len(), st.info.pieces[last].model)
+}
+
+test "whatever joins learned, new documents of any kind are stored no larger than with the first model alone" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let (store, plain) = (Store.open("/db")?, Store.open("/plain")?)
+        defer Store.close(move store)
+        defer Store.close(move plain)
+        let (all, same): (std.OrderedMap<str, str>, std.OrderedMap<str, str>) = (std.OrderedMap.new(), std.OrderedMap.new())
+        let each = 1500 + r.below(200)
+        store.large_join = 3 * each
+        plain.large_join = std.u64.MAX
+        // Three kinds and nearly empty ones, one after the other and then mixed, as in files that are sorted by subject or date.
+        let (kinds, learned): (Vec<u64>, u64) = (if seed % 2 == 0 { [1, EMPTY, EMPTY, EMPTY, EMPTY, 1, 2, 2, EMPTY, EMPTY, EMPTY, EMPTY, EMPTY, 1] } else { [1, 2, 2, 2, 2, 1, 3, 3, 3, 3, 3, 3] }, 0)
+        for _ in 0..4 { kinds.push([EMPTY, 1, 2, 3][r.below(4)]) }
+        for kind in kinds {
+            let n = if all.is_empty() { 2 * each } else { each }
+            store.send(mut all, n, kind)?
+            plain.send(mut same, n, kind)?
+            assert store.last_records()? == plain.last_records()? || store.last_records()?.0 <= plain.last_records()?.0
+            let model = store.sizes()?.2
+            while store.merge(1 << 30)? { if store.sizes()?.2 > model { learned += 1; model = store.sizes()?.2 } }
+            while plain.merge(1 << 30)? {}
+            // A join takes a model by what a thousand documents say.
+            assert store.sizes()?.0 * 100 <= plain.sizes()?.0 * 101
+        }
+        assert learned > 0
+        assert stored(store, all)?
+    }
+}
+
+test "a join of nearly empty documents and a few full ones doesn't take the model that only knows the nearly empty ones" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("/db")?
+        defer Store.close(move store)
+        let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+        let each = 2000 + r.below(500)
+        store.send(mut all, each, 1)?
+        for _ in 0..4 { store.send(mut all, each, EMPTY)? }
+        // One full document to about twenty others, so that most of the bytes are theirs.
+        store.send(mut all, each / 5, 1)?
+        let st = store.acquire()?
+        let first = st.info.latest_model()
+        let refit = try st.refit("/db", 1, 5, 1 << 30, { _ => true }, { => false })
+        let small = st.info.learned
+        let models = (try st.join_model(1, 5, { => false }), try st.join_model(1, 6, { => false }))
+        store.discard(move st)
+        assert refit is .Ok(true) && small != 0 && small != first
+        assert models.0? == small && models.1? == first
+    }
+}
+
+test "a model that learned from everything isn't taken if the newest documents would be larger with it" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        for newest in [1u64, 2] {
+            let store = Store.open("/$newest")?
+            defer Store.close(move store)
+            let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+            let each = 1200 + r.below(200)
+            for kind in [1u64, 2, 2, 2, 2, newest] { store.send(mut all, each, kind)? }
+            let st = store.acquire()?
+            defer store.discard(move st)
+            let now = st.priced(0, 6, st.model()?, { => false })?
+            // It knows the second kind only, of which most are.
+            let new = st.learn_from(1, 5, 2000, now.1 / now.2, 1 << 30, { => false })? ?? fail damaged("model")
+            let model = try { sic.documents.Model.open(new)? } catch { _ => fail damaged("model") }
+            assert st.priced(0, 6, model, { => false })?.0 < now.0
+            assert st.is_better(model, now.0, { => false })? == (newest == 2)
+            assert !st.is_better(st.model()?, now.0, { => false })?
+            // The newest alone don't decide either.
+            assert !st.is_better(model, st.priced(0, 6, model, { => false })?.0, { => false })?
+        }
+    }
+}
+
+// The bytes of all records of the last segment if a model wrote them.
+priv fn Generation.last_with(st: Generation, with: sic.documents.Model) -> u64 fails { Error } {
+    let encoder = sic.documents.Encoder.new()
+    let symbols = sic.documents.Symbols.new()
+    let (json, record) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let last = st.info.pieces.len() - 1
+    let (s, model, size) = (st.segment(last), st.model_for(last)?, 0u64)
+    for row in 0..s.docs {
+        let (old, bytes) = s.stored(row, model)?
+        json.clear()
+        record.clear()
+        try { old.decode(bytes, mut json)? } catch { _ => fail damaged("record") }
+        try { encoder.encode(with, symbols, json, mut record)? } catch { _ => fail damaged("record") }
+        size += record.len()
+    }
+    size
+}
+
+test "an index that has grown learns again, but takes no model that makes the newest documents larger, and then rests" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        for newest in [1u64, 2] {
+            let store = Store.open("/$newest")?
+            defer Store.close(move store)
+            let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+            store.send(mut all, 1200 + r.below(200), 1)?
+            // It learns again from 20,000 documents on. The first kind is one in twenty of them.
+            for _ in 0..4 { store.send(mut all, 4700 + r.below(100), 2)? }
+            store.send(mut all, 1100 + r.below(100), newest)?
+            let st = store.acquire()?
+            defer store.discard(move st)
+            let (first, models) = (st.info.latest_model(), st.info.assets.len())
+            assert first != 0 && st.sample(1 << 30, .First) > 0
+            assert st.relearn("/$newest", 1 << 30, false, { _ => true }, { => false })?
+            // The new one knows a little of the first kind too, and in a few cases as much as the old one. What about a thousand
+            // documents say isn't exact.
+            assert st.last_with(st.model()?)? * 100 <= st.last_with(st.model(first)?)? * 101
+            let taken = st.info.latest_model() != first
+            assert taken || newest == 1
+            assert st.info.assets.len() == models + if taken { 1u64 } else { 0u64 }
+            assert st.sample(1 << 30, .First) == 0
+        }
     }
 }
 
@@ -210,13 +385,14 @@ test "a join writes its records with the older model if that one was chosen, and
         let first = st.info.latest_model()
         // Most documents are of the first kind, and what's learned from the last two uploads is worse for those.
         let refit = try st.refit("/db", 4, 6, 1 << 30, { _ => true }, { => false })
-        let (latest, chosen) = (st.info.latest_model(), try st.join_model(0, 6, { => false }))
+        let (new, chosen) = (st.info.learned, try st.join_model(0, 6, { => false }))
         st.info.generation += 1
         if store.save(move st)? is .Some(e) { fail e }
-        assert refit is .Ok(true) && latest != first && chosen? == first
+        assert refit is .Ok(true) && new != 0 && new != first && chosen? == first
         while store.merge(1 << 30)? {}
         let (_, segments, model) = store.sizes()?
-        assert segments == 1 && model == latest
+        // Nothing needs the other one then.
+        assert segments == 1 && model == first
         assert stored(store, all)?
         Store.close(std.mem.replace(mut store, Store.open("/db")?))
         assert stored(store, all)?
@@ -263,15 +439,15 @@ test "a join of longer documents than those learned from before learns from fewe
         let n = 3000 + r.below(400)
         store.send_long(mut all, n, mut r)?
         let st = store.acquire()?
-        let model = st.info.latest_model()
-        st.info.training_rows = 0
+        let mean = try { let (_, long, count) = st.priced(first, st.info.pieces.len(), st.model()?, { => false })?; long / count }
         // Enough for all of them if they were as short as the first.
         let memory = (48u64 << 20) + 6_000_000
         assert sample_room(n, st.info.mean(), memory) == n
         let done = try st.refit("/db", first, st.info.pieces.len(), memory, { _ => true }, { => false })
-        let (rows, new) = (st.info.training_rows, st.info.latest_model())
+        let new = st.info.learned
         store.discard(move st)
-        assert done is .Ok(true) && new != model
+        assert done is .Ok(true) && new != 0
+        let rows = refit_rows(n, mean?, memory)
         assert rows >= 500 && rows <= 1000
     }
 }
@@ -291,8 +467,8 @@ priv fn Rewritten.follow(mut r: Rewritten, store: Store) needs { std.sys.Fs } fa
         if !r.times.contains(p.id) { new = true }
         now.insert(p.id, r.times.get(p.id) ?? (gone + if r.learned { 1u64 } else { 0u64 }))
     }
-    r.learned = !new && st.info.latest_model() != r.model
-    r.model = st.info.latest_model()
+    r.learned = !new && st.info.newest_model() != r.model
+    r.model = st.info.newest_model()
     r.times = move now
 }
 
@@ -366,7 +542,8 @@ test "deleting documents, other columns and a restart leave what a segment says 
             all.insert("d$i", json)
         }
         let _ = store.write(more, 1 << 30)?
-        while store.merge(1 << 30)? { assert store.sizes()?.2 == model }
+        // Nothing is learned. The model goes with the last records that need it.
+        while store.merge(1 << 30)? { assert store.sizes()?.2 <= model }
         assert store.learned_from()? == [n]
         assert stored(store, all)?
     }

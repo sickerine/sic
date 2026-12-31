@@ -177,6 +177,7 @@ They need a Meilisearch 1.60.2. Every one takes `--seed` and prints what differs
 - `conformance/tasks/crash.py SIC`: kills during long tasks, exports, dumps, snapshots and starts from them.
 - `conformance/tasks/full.py SIC FILE --disk FOLDER`: a small disk that runs full at every stage of the work, and what goes on when there's room again.
 - `conformance/tasks/crash_large.py SIC FILE...`: kills while a large index loads, learns, joins and changes.
+- `conformance/tasks/stopped.py SIC WORK`: streams small changes with settings, dumps and snapshots, ends the server by kills, power cuts and bad disks, and compares it with a plain copy of what it accepted. `--ways` picks the ends. Power cuts and full disks need root.
 - `conformance/tasks/moving.py MEILISEARCH SIC FILE...`: moves a large Meilisearch over with a dump and compares everything.
 - `conformance/tasks/everything.py MEILISEARCH SIC`: moves a Meilisearch that uses every feature over and back again, and compares everything. `--searches` says how many.
 - `conformance/tasks/halfway.py MEILISEARCH SIC DUMP`: starts from a dump that's cut off or changed, on a disk that's too small (`--disk FOLDER`), and from the same dump twice.
