@@ -1,0 +1,122 @@
+namespace sic.server
+
+test "slice documents require a snapshot and row and reject unexpected files" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        let folder = "--slice-documents=/lines"
+        let start = "--slice-from=20"
+        let sample = "--import-snapshot=sample"
+        assert (try Options.read([folder])).is_err()
+        assert (try Options.read([folder, sample])).is_err()
+        assert (try Options.read([folder, start])).is_err()
+        assert (try Options.read([folder, start, sample, "--ignore-missing-snapshot"])).is_err()
+        let o = Options.read([folder, start, sample])?
+        assert o.slice_documents == .Some("/lines")
+        std.sys.Fs.make_dir_all("/lines")?
+        assert (try SliceFiles.new(o)).is_err()
+        std.sys.Fs.write("/lines/first.ndjson", b"{\"id\":1}\n")?
+        std.sys.Fs.write("/lines/second.json", b"{\"id\":2}\n")?
+        assert (try SliceFiles.new(o)).is_err()
+    }
+}
+
+test "slice documents arrive in filename order through plain files and consecutive gzip and zstd frames" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lines")?
+        let o = Options { slice_documents: .Some("/lines") }
+        let expected = std.bytes.Bytes.new()
+        let original: Vec<(str, Vec<u8>)> = []
+        for i in 0..3 {
+            let path = ["/lines/a.ndjson", "/lines/b.ndjson.gz", "/lines/c.ndjson.zst"][i]
+            let bytes: Vec<u8> = []
+            let n = 2 + rng.below(7)
+            for j in 0..n {
+                let end = if j + 1 == n { "" } else if rng.below(2) == 0 { "\r\n" } else { "\n" }
+                let line = " { \"id\" : \"$i-$j\", \"t\":\"\\u0061\\/b\\ud83d\\ude00\" } $end"
+                expected.push_str("{\"id\":\"$i-$j\",\"t\":\"a/b😀\"}\n")
+                let b = std.bytes.of_str(line)
+                if i == 0 { bytes.push_bytes(b) }
+                else if i == 1 { bytes.append_copy(std.compress.gzip.compress(b)) }
+                else { bytes.append_copy(std.compress.zstd.compress(b)) }
+            }
+            original.push((path.clone(), move bytes))
+        }
+        for i in [2u64, 1, 0] { std.sys.Fs.write(original[i].0, original[i].1)? }
+        let input = SliceFiles.new(o)?
+        input.budget = 1 + rng.below(100)
+        let got = std.bytes.Bytes.new()
+        while true {
+            let .Some(p) = input.next()? else { break }
+            got.push_bytes(p.lines)
+        }
+        assert std.bytes.eq(got, expected)
+        for (path, contents) in original { assert std.sys.Fs.read(path)? == contents }
+    }
+}
+
+test "slice documents report the file and physical line and refuse a damaged stream" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lines")?
+        let o = Options { slice_documents: .Some("/lines") }
+        let at = 1 + r.below(30)
+        let text = std.text.join(["{\"id\":$i}\n" for i in 1..at], "")
+        for bad in ["", "[]", "null", "{", "{}{}", "{\"id\":", "{\"bad\":1,}"] {
+            let body = std.compress.gzip.compress(std.bytes.of_str("$text$bad\n{\"id\":9}\n"))
+            std.sys.Fs.write("/lines/bad.ndjson.gz", body)?
+            let input = SliceFiles.new(o)?
+            let .Err(e) = try input.next() else { std.test.fail_msg("an invalid line passed"); return }
+            assert e.message.contains("bad.ndjson.gz") && e.message.contains("line $at.")
+            assert std.sys.Fs.read("/lines/bad.ndjson.gz")? == body
+        }
+        let raw = b"{\"id\":7}\n"
+        for kind in ["gz", "zst"] {
+            let path = "/lines/bad.ndjson.$kind"
+            let bytes = if kind == "gz" { std.compress.gzip.compress(raw) } else { std.compress.zstd.compress(raw) }
+            bytes.truncate(bytes.len() - 1)
+            std.sys.Fs.write(path, bytes)?
+            let input = SliceFiles.new(o)?
+            assert (try input.next()).is_err()
+            std.sys.Fs.remove(path)?
+        }
+    }
+}
+
+test "slice documents stay outside the database and are not needed after publication" {
+    provide { std.sys.MemFs } {
+        let o = Options { slice_documents: .Some("/in"), engine: sic.tasks.Options { dir: "/in/new" } }
+        std.sys.Fs.make_dir_all("/in")?
+        std.sys.Fs.write("/in/part.ndjson", b"{}\n")?
+        assert (try SliceFiles.new(o)).is_err()
+        o.engine.dir = "/db"
+        std.sys.Fs.make_dir_all("/db/files")?
+        std.sys.Fs.write("/db/files/part.ndjson", b"{}\n")?
+        o.slice_documents = .Some("/db/./files")
+        assert (try SliceFiles.new(o)).is_err()
+        assert std.sys.Fs.read("/db/files/part.ndjson")? == b"{}\n"
+        std.sys.Fs.write("/db/log", b"present")?
+        o.engine.ignore_existing = true
+        o.slice_documents = .Some("/removed")
+        let files = SliceFiles.new(o)?
+        assert files.next()? is .None
+    }
+}
+
+test "slice documents refuse a changed file between parts" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/in")?
+        let o = Options { slice_documents: .Some("/in") }
+        let path = "/in/part.ndjson"
+        let rows = std.text.join(["{\"id\":1}\n" for _ in 0..120000], "")
+        for change in 0..3 {
+            std.sys.Fs.write(path, std.bytes.of_str(rows))?
+            let files = SliceFiles.new(o)?
+            files.budget = 1
+            assert files.next()? is .Some(_)
+            if change == 0 { std.sys.Fs.write_atomic(path, std.bytes.of_str(rows))? }
+            else if change == 1 { std.sys.Fs.write(path, std.bytes.of_str("$rows{}\n"))? }
+            else { std.sys.Fs.write(path, b"{\"id\":1}\n")? }
+            assert (try files.next()).is_err()
+        }
+    }
+}

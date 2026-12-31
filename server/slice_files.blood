@@ -1,8 +1,8 @@
 namespace sic.server
 
-// A slice reads each file in order. Keep only a block of input and one batch of checked lines, even for files larger than memory.
+// A slice reads each file in order. Keep only one unfinished line and one batch of checked lines between reads.
 struct SliceFiles {
-    paths: Vec<str> = []
+    paths: Vec<(str, std.sys.Stat)> = []
     file: u64 = 0
     line: u64 = 1
     source: Option<Source> = .None
@@ -14,30 +14,29 @@ fn slice_io(e: std.sys.IoError) -> sic.tasks.Error { sic.tasks.Error.new("intern
 
 priv fn wrong_slice(path: str, why: str) -> sic.tasks.Error { sic.tasks.Error.new("internal", "Cannot load $path: $why") }
 
-/// Refuse input inside the new database before its startup can clean up an unfinished import.
-priv fn separate(dir: str, db: str) needs { std.sys.Fs } fails { sic.tasks.Error } {
-    let target = std.sys.Fs.stat(db) catch { e => {
-        if e.kind == .NotFound { return }
-        fail slice_io(e)
-    } }
-    let path = dir.clone()
-    let here = std.sys.Fs.stat(path) catch { e => fail slice_io(e) }
+/// Follow links before comparing folders. Neither may be inside the other. An import can remove leftover indexes and scratch files.
+priv fn inside(path: str, dir: str) -> bool {
+    let at = path.clone()
     loop {
-        if here.file_id() == target.file_id() && here.file_id() is .Some(_) {
-            fail wrong_slice(dir, "Keep the input outside the database folder.")
-        }
-        path = "$path/.."
-        let parent = std.sys.Fs.stat(path) catch { e => fail slice_io(e) }
-        if here.file_id() == parent.file_id() { return }
-        here = parent
+        if at == dir { return true }
+        let up = std.path.parent(at) ?? return false
+        if up == at { return false }
+        at = up
     }
+}
+
+priv fn resolved(path: str) -> str needs { std.sys.Fs } fails { sic.tasks.Error } {
+    std.path.resolve(path) catch { e => fail slice_io(e) }
 }
 
 fn SliceFiles.new(o: Options) -> SliceFiles needs { std.sys.Fs } fails { sic.tasks.Error } {
     let budget = std.num.min(512u64 << 20, std.num.max(1u64 << 20, o.engine.memory / 4))
     let files = SliceFiles { budget, input: std.bytes.Bytes.new() }
     let .Some(dir) = o.slice_documents else { return move files }
-    separate(dir, o.engine.dir)?
+    if (std.sys.Fs.exists("${o.engine.dir}/log") catch { e => fail slice_io(e) }) { return move files }
+    let db = resolved(o.engine.dir)?
+    let folder = resolved(dir)?
+    if inside(folder, db) || inside(db, folder) { fail wrong_slice(dir, "Keep the input and database folders separate.") }
     let entries = std.sys.Fs.list(dir) catch { e => fail slice_io(e) }
     for entry in entries {
         let path = "$dir/${entry.name}"
@@ -45,28 +44,34 @@ fn SliceFiles.new(o: Options) -> SliceFiles needs { std.sys.Fs } fails { sic.tas
         if info.kind != .File || !(path.ends_with(".ndjson") || path.ends_with(".ndjson.gz") || path.ends_with(".ndjson.zst")) {
             fail wrong_slice(path, "Expected a file ending in .ndjson, .ndjson.gz or .ndjson.zst.")
         }
-        files.paths.push(move path)
+        if inside(resolved(path)?, db) { fail wrong_slice(path, "Keep the input outside the database folder.") }
+        files.paths.push((move path, info))
     }
     if files.paths.is_empty() { fail wrong_slice(dir, "There are no files of documents.") }
-    files.paths.sort()
+    files.paths.sort_by { a, b => a.0.cmp(b.0) }
     move files
 }
 
+priv fn changed(path: str) -> sic.tasks.Error { wrong_slice(path, "The file changed during the import.") }
+
 fn SliceFiles.next(mut files: SliceFiles) -> Option<sic.tasks.SlicePart> needs { std.sys.Fs } fails { sic.tasks.Error } {
     while files.file < files.paths.len() {
-        let path = files.paths[files.file].clone()
+        let (path, stamp) = files.paths[files.file].clone()
         let fd = std.sys.Fs.open(path, .Read) catch { e => fail slice_io(e) }
         defer std.sys.Fs.close_quiet(move fd)
+        if (std.sys.Fs.stat_fd(fd) catch { e => fail slice_io(e) }) != stamp { fail changed(path) }
         let source = files.source.take() ?? Source.local(path)
         let lines = std.bytes.Bytes.new()
         let first = files.line
+        let scanned = 0u64
         while lines.len() < files.budget {
             let more = source.local_piece(fd, mut files.input) catch { e => fail wrong_slice(path, "At line ${files.line}: ${e.message}") }
             let bytes = files.input.view_of()
             let at = 0u64
             while at < bytes.len() {
-                let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
-                if end == bytes.len() && more { break }
+                let end = std.bytes.find_byte(bytes, at + scanned, bytes.len(), '\n')
+                scanned = 0
+                if end == bytes.len() && more { scanned = end - at; break }
                 if !slice_line(bytes[at..end], mut lines) {
                     fail wrong_slice(path, "Expected one JSON object on line ${files.line}.")
                 }
@@ -75,6 +80,8 @@ fn SliceFiles.next(mut files: SliceFiles) -> Option<sic.tasks.SlicePart> needs {
             }
             files.input.consume(at)
             if !more {
+                if source.file_bytes() != stamp.len || (std.sys.Fs.stat_fd(fd) catch { e => fail slice_io(e) }) != stamp ||
+                    (std.sys.Fs.stat(path) catch { e => fail slice_io(e) }) != stamp { fail changed(path) }
                 if files.line == 1 { fail wrong_slice(path, "No documents.") }
                 files.file += 1
                 files.line = 1
