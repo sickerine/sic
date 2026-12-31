@@ -1,0 +1,344 @@
+namespace sic.filter
+
+// To count what a filter finds takes going through all rows, and a shop's visitors ask for the same few filters again and again. So the
+// counts of those asked for last are kept. After a commit the rows that were removed are taken off, and only new segments and new columns
+// are counted. What a page needs that way takes as long as one of all documents.
+
+/// Which filter it is: as bytes that no other one has, and the fields it asks about.
+struct Asked { key: Vec<u8>, fields: Vec<u16> }
+
+/// What identifies a filter with more values than this takes too long to write for each search.
+priv const ASKED_VALUES: u64 = 128
+
+/// Fewer documents than this are counted quickly.
+priv const WORTH: u64 = 1024
+
+/// No filter gets more than one of so many parts of the room.
+const SHARE: u64 = 8
+
+/// At least this is counted for a filter, so that there aren't so many that looking for one takes long.
+const EACH_TAKES: u64 = 16 << 10
+
+/// The key for what a filter found, which is none of those of a field or of a list.
+priv const FILTERED: u64 = 1 << 61
+
+/// None for a filter that asks more than the columns, or for too many values.
+fn Ask.asked(a: Ask) -> Option<Asked> {
+    if a.many_values() > ASKED_VALUES { return .None }
+    let .Some(key) = a.key() else { return .None }
+    let fields: Vec<u16> = []
+    a.push_fields(mut fields)
+    fields.sort_unstable()
+    fields.dedup()
+    .Some(Asked { key, fields })
+}
+
+priv fn Ask.many_values(a: Ask) -> u64 {
+    match a {
+        .Not(inner) => inner.view().many_values()
+        .And(parts) | .Or(parts) => {
+            let n = 0u64
+            for p in parts { n += p.many_values(); if n > ASKED_VALUES { break } }
+            n
+        }
+        .Field { what: .Values { keys, numbers }, .. } => keys.len() + numbers.len()
+        _ => 1
+    }
+}
+
+/// The columns of a segment that decide which of its rows are found.
+priv fn Asked.columns(a: Asked, s: sic.index.Snapshot, segment: u64) -> Vec<u64> { [s.column_id(segment, f) for f in a.fields] }
+
+/// What a filter found in a segment: in so many documents, of those that weren't removed by then.
+priv linear struct FilteredPart { piece: u64, removed: u32, unbroken: u64, asked: Vec<u64>, found: u64, rows: Shared<Vec<u64>> }
+
+/// Which column was counted. If only the places before `first` were, there are so many different `names` among them, and otherwise that's 0.
+@derive(Copy)
+priv struct FilteredColumn { piece: u64, id: u64, first: u32 = 0, names: u64 = 0 }
+
+priv linear struct FilteredField { field: u16, columns: Vec<FilteredColumn>, counts: Shared<Vec<Counts>> }
+
+/// What was counted for a filter. `fresh` if that isn't kept yet.
+linear struct Filtered { key: Vec<u8>, parts: Vec<FilteredPart>, fields: Vec<FilteredField>, fresh: bool }
+
+priv fn FilteredField.share(x: FilteredField) -> FilteredField { FilteredField { field: x.field, columns: x.columns.clone(), counts: x.counts.share() } }
+
+fn Filtered.share(x: Filtered) -> Filtered {
+    let (parts, fields): (Vec<FilteredPart>, Vec<FilteredField>) = (Vec.new_linear(), Vec.new_linear())
+    for i in 0..x.parts.len() {
+        let p: view FilteredPart = x.parts[i]
+        parts.push_linear(FilteredPart { piece: p.piece, removed: p.removed, unbroken: p.unbroken, asked: p.asked.clone(), found: p.found, rows: p.rows.share() })
+    }
+    for i in 0..x.fields.len() { fields.push_linear(x.fields[i].share()) }
+    Filtered { key: x.key.clone(), parts: move parts, fields: move fields, fresh: false }
+}
+
+fn Filtered.release(move x: Filtered) {
+    let Filtered { parts, fields, .. } = move x
+    parts.drain_with { move p => let FilteredPart { rows, .. } = move p; Shared.release(move rows) }
+    fields.drain_with { move f => let FilteredField { counts, .. } = move f; Shared.release(move counts) }
+}
+
+/// The bytes it takes. Filters can share the removed rows, which are counted for each.
+priv fn Filtered.size(x: Filtered) -> u64 {
+    let n = x.key.len()
+    for i in 0..x.parts.len() { n += Shared.with(x.parts[i].rows, { rows => rows.len() * 8 }) }
+    for i in 0..x.fields.len() { n += Shared.with(x.fields[i].counts) { all => let sum = 0u64; for c in all { sum += c.size() }; sum } }
+    std.num.max(n, EACH_TAKES)
+}
+
+priv fn Filtered.total(x: Filtered) -> u64 {
+    let n = 0u64
+    for i in 0..x.parts.len() { n += x.parts[i].found }
+    n
+}
+
+priv fn Counts.size(x: Counts) -> u64 {
+    match x {
+        .Each(counts) => counts.len() * 4
+        .Some { places, counts } => (places.len() + counts.len()) * 4
+        .Small { bits, places, counts } => bits.len() * 8 + (places.len() + counts.len()) * 4
+        .Whole(removed) => removed.view().size()
+    }
+}
+
+/// Without these rows, all of which were counted.
+priv fn Counts.less(move x: Counts, c: sic.index.Column, rows: [u32]) -> Counts {
+    let gone: Vec<u32> = []
+    for row in rows {
+        let (from, to) = c.of(row)
+        for e in from..to { let p = c.entry(e); if p < c.values { gone.push(p) } }
+    }
+    match move x {
+        .Each(counts) => {
+            let left = move counts
+            for p in gone { left[p.to_u64()] -= 1 }
+            .Each(move left)
+        }
+        .Some { places, counts } => {
+            let left = move counts
+            for p in gone {
+                let i = lower_bound(places, p.to_u64())
+                // If only the first places were counted it can be another.
+                if i < places.len() && places[i] == p { left[i] -= 1 }
+            }
+            .Some { places: [places[i] for i in 0..places.len() if left[i] > 0], counts: [n for n in left if n > 0] }
+        }
+        .Small { bits, places, counts } => {
+            let table = Vec.filled<u32>(bits.len() * 16, 0)
+            for i in 0..table.len() { table[i] = small_at(bits, i.to_u32()) }
+            for i in 0..places.len() { table[places[i].to_u64()] = counts[i] }
+            for p in gone { table[p.to_u64()] -= 1 }
+            let great = 0u64
+            for n in table { if n >= 15 { great += 1 } }
+            small(table, great)
+        }
+        other => other
+    }
+}
+
+/// What's kept of a column's counts: four bits for each place if that's less than a whole table.
+priv fn kept_form(move x: Counts, c: sic.index.Column) -> Counts {
+    let values = c.values.to_u64()
+    match move x {
+        .Each(counts) => {
+            if counts.len() < values || values < 64 { return .Each(move counts) }
+            let great = 0u64
+            for n in counts[..values] { if n >= 15 { great += 1 } }
+            if great * 16 < values { small(counts[..values], great) } else { .Each(move counts) }
+        }
+        other => other
+    }
+}
+
+/// How many different texts were counted, if those are listed.
+priv fn Counts.names(x: Counts, c: sic.index.Column) -> u64 {
+    let (n, last) = (0u64, std.u32.MAX)
+    if x is .Some { places, .. } { for p in places { if c.first(p) != last { n += 1; last = c.first(p) } } }
+    n
+}
+
+priv fn column_of(piece: u64, o: Open, counts: Counts, first: u32) -> FilteredColumn {
+    if first == 0 || first >= o.column.values { return FilteredColumn { piece, id: o.id } }
+    FilteredColumn { piece, id: o.id, first, names: counts.names(o.column) }
+}
+
+/// The facets of a filter whose documents were counted a short while ago, or none if they weren't or if too much has changed since.
+/// `found` must have been made ready for facets, and nothing else may decide what's found.
+pub fn Rules.count_kept(r: Rules, s: sic.index.Snapshot, faceting: Faceting, patterns: [str], found: Finder, kept: Numberings, uid: str) -> Option<Vec<Facet>> needs { std.sys.Fs, std.tasks.Tasks } {
+    r.count_kept_in(s, faceting, patterns, found, kept, uid, Bounds {})
+}
+
+fn Rules.count_kept_in(r: Rules, s: sic.index.Snapshot, faceting: Faceting, patterns: [str], found: Finder, kept: Numberings, uid: str, limits: Bounds) -> Option<Vec<Facet>> needs { std.sys.Fs, std.tasks.Tasks } {
+    let .Some(a) = found.asked else { return .None }
+    let .Some(known) = kept.find_filtered(s, a) else { return .None }
+    let wanted: Vec<Wanted> = r.wanted(s, faceting, patterns) catch { _ => [] }
+    let next = if keepable(s, wanted, limits.batch) { known.bring(s, wanted, faceting.most, found, a, limits) } else { Option<Filtered>.None }
+    Filtered.release(move known)
+    let .Some(now) = move next else { return .None }
+    if now.fresh { kept.keep_filtered(s, now) }
+    let (out, total) = (Vec.with_capacity<Facet>(wanted.len()), now.total())
+    for i in 0..wanted.len() {
+        let columns = columns_of(s, wanted[i].field)
+        out.push(Shared.with(now.fields[i].counts) { counts => facet(s, kept, uid, wanted[i], columns, counts, total, faceting.most, found, limits) })
+    }
+    Filtered.release(move now)
+    .Some(out)
+}
+
+/// What's kept answers by name, and by count where equally frequent values never take another look at all that's found: no column has
+/// several values in a row, and all its places are counted at once.
+fn keepable(s: sic.index.Snapshot, wanted: [Wanted], batch: u64) -> bool {
+    !wanted.is_empty() && wanted.all({ w => w.order == .Alpha || w.order == .Count && one_each(s, w.field, batch) })
+}
+
+priv fn one_each(s: sic.index.Snapshot, field: u16, batch: u64) -> bool {
+    let n = 0u64
+    for o in columns_of(s, field) { if o.column.several() { return false }; n += o.column.values.to_u64() }
+    n <= batch
+}
+
+/// What's kept for this state of the index: first of all the fields wanted. None if it's quicker to count everything.
+priv fn Filtered.bring(x: Filtered, s: sic.index.Snapshot, wanted: [Wanted], most: u64, found: Finder, a: Asked, limits: Bounds) -> Option<Filtered> needs { std.sys.Fs, std.tasks.Tasks } {
+    let unbroken = s.unbroken_since()
+    // Which of the parts each segment is.
+    let at: Vec<Option<u64>> = []
+    let (same, left, later) = (x.parts.len() == s.segments(), 0u64, 0u64)
+    for i in 0..s.segments() {
+        let (piece, removed, _) = s.state_of(i)
+        let ids = a.columns(s, i)
+        let known: Option<u64> = .None
+        if x.parts.find_index({ p => p.piece == piece && p.removed <= removed && p.asked == ids }) is .Some(k) {
+            let p: view FilteredPart = x.parts[k]
+            if p.removed == removed && p.unbroken == unbroken { known = .Some(k) }
+            else if Shared.with(p.rows, { rows => s.segment(i).removed().has_all(rows) }) {
+                known = .Some(k)
+                same = false
+                later += (removed - p.removed).to_u64()
+            }
+        }
+        if known.is_none() { same = false; left += s.segment(i).docs.to_u64() }
+        at.push(known)
+    }
+    if left * 2 > s.len() || later * (wanted.len + a.fields.len()) > limits.at_once { return .None }
+    // The rows removed since that the filter finds.
+    let gone: Vec<Vec<u32>> = []
+    for i in 0..s.segments() {
+        let rows: Vec<u32> = []
+        if at[i] is .Some(k) && x.parts[k].removed < s.state_of(i).1 {
+            Shared.with(x.parts[k].rows) { was => removed_since(s.segment(i), was) { row => rows.push(row) } }
+            found.nodes[i].keep(s.segment(i), mut rows)
+        }
+        gone.push(move rows)
+    }
+    // For each column wanted: what's known of it, where its counts are, and what they are now if that's something else.
+    let (columns, own, less): (Vec<Vec<FilteredColumn>>, Vec<Vec<Option<u64>>>, Vec<Vec<Option<Counts>>>) = ([], [], [])
+    let (counted, missing): (Vec<Vec<bool>>, bool) = ([Vec.filled<bool>(s.segments(), true) for _ in wanted], false)
+    for i in 0..wanted.len {
+        let (mine, places, tables): (Vec<FilteredColumn>, Vec<Option<u64>>, Vec<Option<Counts>>) = ([], [], [])
+        let f = x.fields.find_index({ f => f.field == wanted[i].field })
+        for o in columns_of(s, wanted[i].field) {
+            let piece = s.state_of(o.segment).0
+            let (one, place, table): (FilteredColumn, Option<u64>, Option<Counts>) = (FilteredColumn { piece, id: o.id }, .None, .None)
+            if f is .Some(k) && at[o.segment].is_some() {
+                if x.fields[k].columns.find_index({ c => c.piece == piece && c.id == o.id }) is .Some(j) {
+                    one = x.fields[k].columns[j]
+                    place = .Some(j)
+                    if !gone[o.segment].is_empty() {
+                        let now = Counts.less(Shared.with(x.fields[k].counts, { all => all[j].clone() }), o.column, gone[o.segment])
+                        if one.first > 0 { one.names = now.names(o.column) }
+                        table = .Some(move now)
+                    }
+                    // The page needs more than were counted, and by count all of them.
+                    if one.first > 0 && (one.names < most || wanted[i].order == .Count) { place = .None; table = .None }
+                }
+            }
+            if place.is_none() { counted[i][o.segment] = false; missing = true }
+            mine.push(one)
+            places.push(place)
+            tables.push(move table)
+        }
+        columns.push(move mine)
+        own.push(move places)
+        less.push(move tables)
+    }
+    let t = Tallied { counts: [], firsts: [], each: Vec.filled<u64>(s.segments(), 0) }
+    if missing || left > 0 {
+        s.prefetch_columns([w.field for w in wanted])
+        let rest = Finder { nodes: [if at[i].is_none() || counted.any({ c => !c[i] }) { found.nodes[i].clone() } else { Node.Nothing } for i in 0..s.segments()], few: .None }
+        if missing { t = tallied(s, wanted, most, rest, .Nothing, limits.roomy, limits.batch, counted) } else { t.each = rest.count_each(s, std.u64.MAX).0 }
+    }
+    let (parts, fields): (Vec<FilteredPart>, Vec<FilteredField>) = (Vec.new_linear(), Vec.new_linear())
+    for i in 0..s.segments() {
+        let (piece, removed, _) = s.state_of(i)
+        if at[i] is .Some(k) {
+            let p: view FilteredPart = x.parts[k]
+            let rows = if p.removed == removed { p.rows.share() } else { Shared.new(s.segment(i).removed().to_vec()) }
+            parts.push_linear(FilteredPart { piece, removed, unbroken, asked: p.asked.clone(), found: p.found - gone[i].len(), rows: move rows })
+        } else { parts.push_linear(FilteredPart { piece, removed, unbroken, asked: a.columns(s, i), found: t.each[i], rows: Shared.new(s.segment(i).removed().to_vec()) }) }
+    }
+    let fresh = !same
+    for i in 0..wanted.len {
+        let f = x.fields.find_index({ f => f.field == wanted[i].field })
+        if f is .Some(k) {
+            let still = x.fields[k].columns.len() == own[i].len()
+            for n in 0..own[i].len() { still = still && own[i][n] == .Some(n) && less[i][n].is_none() }
+            if still { fields.push_linear(x.fields[k].share()); continue }
+        }
+        fresh = true
+        let (all, next, opened) = (Vec.with_capacity<Counts>(own[i].len()), 0u64, columns_of(s, wanted[i].field))
+        for n in 0..own[i].len() {
+            if std.mem.take(mut less[i][n]) is .Some(now) { all.push(now); continue }
+            if own[i][n] is .Some(j) && f is .Some(k) { all.push(Shared.with(x.fields[k].counts, { all => all[j].clone() })); continue }
+            let now = std.mem.replace(mut t.counts[i][next], .Each([]))
+            columns[i][n] = column_of(columns[i][n].piece, opened[n], now, t.firsts[i][next])
+            all.push(kept_form(move now, opened[n].column))
+            next += 1
+        }
+        fields.push_linear(FilteredField { field: wanted[i].field, columns: columns[i].clone(), counts: Shared.new(move all) })
+    }
+    // Another page may ask for other fields of the same filter.
+    if same && fresh { for k in 0..x.fields.len() { if !wanted.any({ w => w.field == x.fields[k].field }) { fields.push_linear(x.fields[k].share()) } } }
+    .Some(Filtered { key: a.key.clone(), parts: move parts, fields: move fields, fresh })
+}
+
+/// Keeps what was counted for all documents that a filter finds.
+fn Numberings.keep_counted(k: Numberings, s: sic.index.Snapshot, a: Asked, wanted: [Wanted], move t: Tallied) {
+    let total = 0u64
+    for n in t.each { total += n }
+    if total < WORTH { return }
+    let (parts, fields): (Vec<FilteredPart>, Vec<FilteredField>) = (Vec.new_linear(), Vec.new_linear())
+    for i in 0..s.segments() {
+        let (piece, removed, _) = s.state_of(i)
+        parts.push_linear(FilteredPart { piece, removed, unbroken: s.unbroken_since(), asked: a.columns(s, i), found: t.each[i], rows: Shared.new(s.segment(i).removed().to_vec()) })
+    }
+    for i in 0..wanted.len {
+        let opened = columns_of(s, wanted[i].field)
+        let columns = [column_of(s.state_of(opened[n].segment).0, opened[n], t.counts[i][n], t.firsts[i][n]) for n in 0..opened.len()]
+        let counts = std.mem.take(mut t.counts[i])
+        fields.push_linear(FilteredField { field: wanted[i].field, columns, counts: Shared.new([kept_form(std.mem.replace(mut counts[n], .Each([])), opened[n].column) for n in 0..opened.len()]) })
+    }
+    let x = Filtered { key: a.key.clone(), parts: move parts, fields: move fields, fresh: true }
+    k.keep_filtered(s, x)
+    Filtered.release(move x)
+}
+
+priv fn Numberings.keep_filtered(k: Numberings, s: sic.index.Snapshot, x: Filtered) {
+    let bytes = x.size()
+    if bytes > k.room / SHARE || x.total() < WORTH { return }
+    k.add(Late { dir: s.directory(), key: filtered_of(x.key), used: 0, bytes, made: s.generation(), generation: s.generation(), numbers: .None, filtered: .Some(x.share()) })
+}
+
+priv fn filtered_of(key: [u8]) -> u64 { FILTERED | (std.hash.wyhash(key, 0) & (FILTERED - 1)) }
+
+priv fn Numberings.find_filtered(k: Numberings, s: sic.index.Snapshot, a: Asked) -> Option<Filtered> {
+    let (dir, key) = (s.directory(), filtered_of(a.key))
+    Shared.with_mutex(k.inner) { mut l =>
+        l.clock += 1
+        for i in 0..l.all.len() {
+            if l.all[i].key != key || l.all[i].dir != dir { continue }
+            if l.all[i].filtered is .Some(x) { if x.key == a.key { l.all[i].used = l.clock; return .Some(x.share()) } }
+        }
+        .None
+    }
+}
