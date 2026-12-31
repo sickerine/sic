@@ -5,18 +5,22 @@
 
 Needs the `tokenizers` package (measured with 0.23), which is what models are published for.
 """
+import sys
 import textwrap
 import unicodedata
+from pathlib import Path
 
 from tokenizers.normalizers import NFC, BertNormalizer
 from tokenizers.pre_tokenizers import BertPreTokenizer, ByteLevel
 
+sys.path.insert(0, str(Path(__file__).parent.parent / "text"))
+from sparse import sparse  # noqa: E402
+
 normalizer = BertNormalizer(clean_text=True, handle_chinese_chars=True, strip_accents=None, lowercase=True)
 splitter = BertPreTokenizer()
-BLOCK = 128
 SAME, HANGUL, DROP, SPACE, ALONE, LETTERS = range(6)
 
-texts, blocks, at = b"", {}, []
+texts = b""
 
 
 def place(b):
@@ -52,9 +56,7 @@ def value(c, normalizer=normalizer):
     return kind | len(b) << 3 | place(b) << 8
 
 
-for start in range(0, 0x110000, BLOCK):
-    row = tuple(value(c) for c in range(start, start + BLOCK))
-    at.append(blocks.setdefault(row, len(blocks)))
+rows, at, has, begins, entries = sparse([value(c) for c in range(0x110000)])
 
 
 def show(doc, name, kind, xs):
@@ -63,11 +65,14 @@ def show(doc, name, kind, xs):
 
 
 print("namespace sic.embed\n\n// Written by conformance/embed/tables.py from what the original tokenizer does.")
-show("Per 128 characters, their block in `CHARS`.", "CHARS_AT", "u16", at)
+show("Per 1,024 characters, their row in `CHARS_AT`.", "CHARS_ROWS", "u16", rows)
+show("Rows of 16: per 64 characters, their place in `CHARS_HAS` and `CHARS_FROM`.", "CHARS_AT", "u16", at)
+show("A bit for each of 64 characters that doesn't stay as it is.", "CHARS_HAS", "u64", has)
+show("Where the first of these is in `CHARS`.", "CHARS_FROM", "u16", begins)
 show(
-    "Per character, what becomes of it: bits 0 to 2 are its kind, 3 to 7 the length of what replaces\n"
+    "Per character that doesn't stay, what becomes of it: bits 0 to 2 are its kind, 3 to 7 the length of what replaces\n"
     "/// it and the rest where that starts in `REPLACED`. Length 0 keeps the character as it is.",
-    "CHARS", "u32", [v for row in blocks for v in row],
+    "CHARS", "u32", entries,
 )
 show("The replacements.", "REPLACED", "u8", texts)
 
