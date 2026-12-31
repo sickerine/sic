@@ -37,6 +37,28 @@ for script in ("LATIN", "ARABIC"):
     for lang, chars in out:
         print(f"    ({lang.upper()}, {quote(chars)}),")
     print("]\n")
+    if script == "ARABIC":
+        arabic = out
+
+# Index the three Arabic-script profiles by trigram. Zero marks a missing rank.
+assert [lang.upper() for lang, _ in arabic] == ["ARA", "URD", "PES"]
+keys, ranks = [0] * 1024, [0] * 1024
+for j, (_, chars) in enumerate(arabic):
+    for n in range(300):
+        a, b, c = map(ord, chars[3 * n:3 * n + 3])
+        key = a << 42 | b << 21 | c
+        slot = (key * 0x9E3779B97F4A7C15 >> 54) & 1023
+        while keys[slot] not in (0, key):
+            slot = (slot + 1) & 1023
+        assert key and not (ranks[slot] >> (9 * j))
+        keys[slot] = key
+        ranks[slot] |= (n + 1) << (9 * j)
+for name, kind, data in [("ARABIC_KEYS", "u64", keys), ("ARABIC_RANKS", "u32", ranks)]:
+    print(f"priv const {name}: [{kind}; {len(data)}] = [")
+    for i in range(0, len(data), 8):
+        print("    " + ", ".join(map(str, data[i:i+8])) + ",")
+    print("]\n")
+
 letters = dict(re.findall(r'const (\w+): &str =\s*"([^"]*)"', alphabets))
 assert all(len(set(a)) == len(a) for a in letters.values())
 print("/// The letters of each language, in the order in which whatlang breaks ties.")
