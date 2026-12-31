@@ -10,6 +10,9 @@ priv const STAY: u64 = 1_000_000_000
 /// What a thread knows without asking, as long as `turns` is where it was then.
 linear struct Own {
     priv turns: Shared<std.sync.Atomic<u64>>
+    /// Whether there may be an index. Most threads have none, and this way nobody needs their locks to find that out.
+    /// Each thread writes its own with every answer, so no two may share a cache line.
+    priv full: Shared<std.sync.CachePadded<std.sync.Atomic<bool>>>
     priv index: Option<Resting> = .None
     priv news: Option<News> = .None
 }
@@ -31,7 +34,7 @@ linear struct Owns {
     priv swept: u64 = 0
 }
 
-priv linear struct Seat { number: u64, own: Shared<Mutex<Own>> }
+priv linear struct Seat { number: u64, full: Shared<std.sync.CachePadded<std.sync.Atomic<bool>>>, own: Shared<Mutex<Own>> }
 
 fn turn_of(turns: Shared<std.sync.Atomic<u64>>) -> u64 { Shared.with(turns) { x => x.load(.Acquire) } }
 
@@ -48,15 +51,17 @@ fn Owns.close(move o: Owns) needs { std.sys.Fs } {
 }
 
 priv fn Seat.close(move s: Seat) needs { std.sys.Fs } {
-    let Seat { own, .. } = move s
+    let Seat { own, full, .. } = move s
+    Shared.release(move full)
     Shared.release_mutex_with(move own) { move x => Own.close(move x) }
 }
 
 /// Room for what one more thread knows, and its number.
 fn Owns.sit(mut o: Owns, turns: Shared<std.sync.Atomic<u64>>) -> (Shared<Mutex<Own>>, u64) {
-    let own = Shared.new_mutex(Own { turns: turns.share() })
+    let full: Shared<std.sync.CachePadded<std.sync.Atomic<bool>>> = Shared.new(std.sync.CachePadded.new(std.sync.Atomic.new(false)))
+    let own = Shared.new_mutex(Own { turns: turns.share(), full: full.share() })
     o.next += 1
-    o.all.push_linear(Seat { number: o.next, own: own.share() })
+    o.all.push_linear(Seat { number: o.next, full: move full, own: own.share() })
     (move own, o.next)
 }
 
@@ -66,7 +71,8 @@ fn Owns.stand_up(mut o: Owns, number: u64) needs { std.sys.Fs } {
 }
 
 fn Own.close(move o: Own) needs { std.sys.Fs } {
-    let Own { turns, index, .. } = move o
+    let Own { turns, full, index, .. } = move o
+    Shared.release(move full)
     Shared.release_atomic(move turns)
     if move index is .Some(k) { Resting.close(move k) }
 }
@@ -101,8 +107,11 @@ fn Engine.kept(e: Engine, uid: str, known: Option<u64>, wanted: bool) -> Option<
 /// Keeps an index open for the next reader of this thread, if it's as it was.
 fn keep_open(own: Shared<Mutex<Own>>, move s: sic.index.Snapshot, from: Origin) needs { std.sys.Fs } {
     let k: Option<Resting> = .Some(Resting { snapshot: sic.index.Snapshot.rested(move s), from: from.clone() })
-    // Whoever changes something looks here after that.
-    Shared.with_mutex(own) { mut o => if turn_of(o.turns) == from.turn { std.mem.swap(mut o.index, mut k) } }
+    Shared.with_mutex(own) { mut o =>
+        // Whoever changes something looks at this after that. Either they see it, or the new turn is seen here.
+        let _ = Shared.with(o.full) { x => x.value.swap(true, .AcqRel) }
+        if turn_of(o.turns) == from.turn { std.mem.swap(mut o.index, mut k) }
+    }
     if move k is .Some(old) { Resting.close(move old) }
 }
 
@@ -118,7 +127,15 @@ fn Engine.hand_over(e: Engine, dir: u32) needs { std.sys.Fs } { e.close_kept { f
 
 priv fn Engine.close_kept(e: Engine, wanted: (Origin, u64) -> bool) needs { std.sys.Fs } {
     let out: Vec<Resting> = Vec.new_linear()
-    Shared.with_mutex(e.owns) { mut o => for s in o.all { if move (take_kept(s.own, wanted)) is .Some(k) { out.push_linear(move k) } } }
+    // One at a time: a second one would skip a flag that's down for a moment. And it has to be a swap, not a load, for `keep_open` to
+    // see the new turn if it comes after this.
+    Shared.with_mutex(e.owns) { mut o =>
+        for s in o.all {
+            if !Shared.with(s.full, { x => x.value.swap(false, .AcqRel) }) { continue }
+            if move (take_kept(s.own, wanted)) is .Some(k) { out.push_linear(move k) }
+            Shared.with_mutex(s.own) { mut o => if o.index is .Some(_) { Shared.with(o.full) { x => x.value.store(true, .Release) } } }
+        }
+    }
     out.drain_with { move k => Resting.close(move k) }
 }
 
