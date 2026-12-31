@@ -1,0 +1,215 @@
+namespace sic.index
+
+// The rows by the words of their short fields. A question whose words are distinct and as many as it counts can only be exact in a
+// row with a field of just those words, in whatever order. So such rows are found here at once, and none being here proves that no
+// row is exact. Every searchable field of at most WHOLE_WORDS words is kept, under a key of its words that doesn't depend on their
+// order, on the field or on its number, all of which the writer may not know for good yet:
+//
+//   u32 number of entries, u8 bits of a gap's low part, u8 bits of a row, two zero bytes, then for each block of WHOLE_BLOCK entries its
+//   first key and where its bits begin, as two u32, then the bits, lowest first, and eight zero bytes. A block's first entry has only
+//   its row. Each other has the gap to the key before it, the high part as so many zeros and a one, the low part as it is, and then
+//   its row.
+//
+// Entries go by key and then by row. A key may stand for other words too, and the rows of removed documents stay, so what's found
+// still has to be checked. A segment that was written without any has none, and then rows are found as they were before.
+
+/// The attachment with them.
+pub const WHOLE: str = "\u{0}whole"
+
+/// The most words of a field that's kept.
+pub const WHOLE_WORDS: u64 = 8
+
+priv const WHOLE_BLOCK: u64 = 64
+priv const WHOLE_HEAD: u64 = 8
+
+/// What a word adds to the key of a field.
+pub fn whole_part(word: [u8]) -> u64 { std.hash.wyhash(word, 0x77686f6c65) }
+
+/// The key of a field of `count` words whose parts add up to `sum`. The writer and those who ask both go through here.
+pub fn whole_key(count: u64, sum: u64) -> u32 {
+    let x = (sum ^ count).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    let y = (x ^ (x >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    ((y ^ (y >> 32)) >> 32).to_u32()
+}
+
+priv struct BitWriter {
+    out: std.bytes.Bytes
+    word: u64 = 0
+    used: u64 = 0
+}
+
+priv fn BitWriter.put(mut b: BitWriter, x: u64, n: u64) requires n <= 32 {
+    b.word |= x << b.used
+    b.used += n
+    while b.used >= 8 {
+        b.out.push_u8((b.word & 255).to_u8())
+        b.word >>= 8
+        b.used -= 8
+    }
+}
+
+priv fn BitWriter.unary(mut b: BitWriter, n: u64) {
+    let left = n
+    while left >= 32 { b.put(0, 32); left -= 32 }
+    b.put(1u64 << left, left + 1)
+}
+
+priv fn BitWriter.bits(b: BitWriter, start: u64) -> u64 { (b.out.len() - start) * 8 + b.used }
+
+priv fn bits_for(x: u64) -> u64 {
+    let n = 1u64
+    while n < 32 && x >> n != 0 { n += 1 }
+    n
+}
+
+/// The attachment for these entries, each the key above its row. They're sorted here.
+fn whole_bytes(mut entries: Vec<u64>) -> std.bytes.Bytes {
+    entries.sort()
+    let n = entries.len()
+    let most = 0u64
+    for e in entries { most = std.num.max(most, e & 0xffff_ffff) }
+    let row_bits = bits_for(most)
+    // The gaps are near 2^32 / n, and Rice codes them best with that many low bits, or one fewer.
+    let low = if n < 2 { 31u64 } else { bits_for((1u64 << 32) / n) - 1 }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(n.to_u32())
+    out.push_u8(low.to_u8())
+    out.push_u8(row_bits.to_u8())
+    out.push_u8(0)
+    out.push_u8(0)
+    let blocks = (n + WHOLE_BLOCK - 1) / WHOLE_BLOCK
+    let index = out.len()
+    for _ in 0..blocks { out.push_u64_le(0) }
+    let start = out.len()
+    let b = BitWriter { out: move out }
+    for i in 0..n {
+        let (key, row) = (entries[i] >> 32, entries[i] & 0xffff_ffff)
+        if i % WHOLE_BLOCK == 0 {
+            let at = index + i / WHOLE_BLOCK * 8
+            b.out.put_u64_le(at, key | (b.bits(start) << 32))
+        } else {
+            let gap = key - (entries[i - 1] >> 32)
+            b.unary(gap >> low)
+            b.put(gap & ((1u64 << low) - 1), low)
+        }
+        b.put(row, row_bits)
+    }
+    b.put(0, 7)
+    let out = move b.out
+    out.push_u64_le(0)
+    out
+}
+
+priv fn bits_at(b: [u8], at: u64, n: u64) -> u64 requires n <= 32 {
+    (std.bytes.load_u64_le(b, at >> 3) >> (at & 7)) & ((1u64 << n) - 1)
+}
+
+priv fn zeros_at(b: [u8], mut at: u64) -> u64 {
+    let n = 0u64
+    loop {
+        let w = std.bytes.load_u64_le(b, at >> 3) >> (at & 7)
+        let room = 64 - (at & 7)
+        if w != 0 {
+            let z = w.trailing_zeros()
+            at += z + 1
+            return n + z
+        }
+        n += room
+        at += room
+    }
+}
+
+/// Whether the bytes are such an attachment, as far as can be told quickly.
+fn whole_sound(b: [u8]) -> bool {
+    if b.len() < WHOLE_HEAD + 8 { return false }
+    let n = std.bytes.load_u32_le(b, 0).to_u64()
+    WHOLE_HEAD + (n + WHOLE_BLOCK - 1) / WHOLE_BLOCK * 8 + 8 <= b.len() && b[4] < 32 && b[5] >= 1 && b[5] <= 32
+}
+
+/// Visits the entries of block `k` from its first on, as long as `visit` wants more.
+priv fn whole_block(b: [u8], k: u64, visit: (u32, u32) -> bool) -> bool {
+    let n = std.bytes.load_u32_le(b, 0).to_u64()
+    let (low, row_bits) = (b[4].to_u64(), b[5].to_u64())
+    let blocks = (n + WHOLE_BLOCK - 1) / WHOLE_BLOCK
+    let start = (WHOLE_HEAD + blocks * 8) * 8
+    let key = std.bytes.load_u32_le(b, WHOLE_HEAD + k * 8).to_u64()
+    let at = start + std.bytes.load_u32_le(b, WHOLE_HEAD + k * 8 + 4).to_u64()
+    for i in k * WHOLE_BLOCK..std.num.min(n, (k + 1) * WHOLE_BLOCK) {
+        if i != k * WHOLE_BLOCK {
+            let high = zeros_at(b, at)
+            at += high + 1
+            key += (high << low) | bits_at(b, at, low)
+            at += low
+        }
+        let row = bits_at(b, at, row_bits)
+        at += row_bits
+        if !visit(key.to_u32(), row.to_u32()) { return false }
+    }
+    true
+}
+
+/// Visits every entry, by key and then by row.
+fn whole_entries(b: [u8], visit: (u32, u32) -> ()) {
+    let n = std.bytes.load_u32_le(b, 0).to_u64()
+    for k in 0..(n + WHOLE_BLOCK - 1) / WHOLE_BLOCK { let _ = whole_block(b, k, { key, row => visit(key, row); true }) }
+}
+
+/// Visits the rows under a key.
+fn whole_find(b: [u8], key: u32, visit: (u32) -> ()) {
+    let n = std.bytes.load_u32_le(b, 0).to_u64()
+    let blocks = (n + WHOLE_BLOCK - 1) / WHOLE_BLOCK
+    // The last block that begins below the key; one that begins with it may follow others that end with it.
+    let (a, z) = (0u64, blocks)
+    while a < z {
+        let m = (a + z) / 2
+        if std.bytes.load_u32_le(b, WHOLE_HEAD + m * 8) < key { a = m + 1 } else { z = m }
+    }
+    let k = if a == 0 { 0u64 } else { a - 1 }
+    while k < blocks {
+        let more = whole_block(b, k, { x, row =>
+            if x == key { visit(row) }
+            x <= key
+        })
+        if !more { return }
+        k += 1
+    }
+}
+
+/// The rows that may have a searchable field with exactly these words, in whatever order, by their global numbers from the lowest on.
+/// Removed ones aren't among them. Nothing if a segment can't tell, or if the words are too many or not all different.
+pub fn Snapshot.whole_rows(s: Snapshot, words: [[u8]]) -> Option<Vec<u32>> {
+    if words.len() == 0 || words.len().to_u64() > WHOLE_WORDS { return .None }
+    let sum = 0u64
+    for i in 0..words.len() {
+        for j in 0..i { if std.bytes.eq(words[i], words[j]) { return .None } }
+        sum = sum.wrapping_add(whole_part(words[i]))
+    }
+    let key = whole_key(words.len().to_u64(), sum)
+    let out: Vec<u32> = []
+    for i in 0..s.segments() {
+        let seg = s.segment(i)
+        let b = seg.attachment(WHOLE) ?? return .None
+        if !whole_sound(b) { return .None }
+        whole_find(b, key) { row => if row < seg.docs && seg.alive(row) { out.push(seg.global(row)) } }
+    }
+    out.sort()
+    .Some(out)
+}
+
+/// The entries of the rows that are left, under their new numbers. Empty if one of the segments has none, so the join has none either.
+/// None if interrupted.
+fn join_whole(segments: [Segment], numbers: [NewRows], pending: || -> bool) -> Option<std.bytes.Bytes> {
+    let entries: Vec<u64> = []
+    for i in 0..segments.len() {
+        let s = segments[i]
+        let .Some(b) = s.attachment(WHOLE) else { return .Some(std.bytes.Bytes.new()) }
+        if !whole_sound(b) { return .Some(std.bytes.Bytes.new()) }
+        if pending() { return .None }
+        let rows: view NewRows = numbers[i]
+        whole_entries(b) { key, row =>
+            if row < s.docs && s.alive(row) { entries.push((key.to_u64() << 32) | rows.number(s, row)) }
+        }
+    }
+    if pending() { return .None }
+    .Some(whole_bytes(move entries))
+}
