@@ -3,6 +3,24 @@ only the points that weren't there for the one before, of the others all. A poin
 
 ## What's new
 
+- Half-typed searches need 23% fewer processor instructions since 0.1.0-nightly.32 among 10.3 million papers, and searches as people type them into a library 32% fewer, with the same answers (4,543 searches in all).
+- Usual searches need 16% fewer processor instructions together since 0.1.0-nightly.32, among 10.3 million papers and with the same answers (560 searches, 412 of them over 5% cheaper). Misspelled ones among them need 68% fewer. Products gain 10% (120 searches among 500,000).
+- Long Boolean searches with pairs of common words inside `OR` need half the processor instructions since 0.1.0-nightly.32: 298 of them together 51% fewer among 10.3 million papers, the two longest 87%.
+- `NEAR` between very common words is far cheaper since 0.1.0-nightly.32, because files with much text keep lists of where the commonest words stand near each other: `(the OR of) NEAR/2 (and OR in)` needs 127 million processor instructions instead of 9,302 among 10.3 million papers, and 195 instead of 9,308 with a filter. With `distinct` it stays dear.
+- Searches with typos need 28% fewer processor instructions since 0.1.0-nightly.32, also where words come joined or only some fields are searched (556 searches among 10.3 million papers).
+- Searches with a filter that finds few documents need 26% fewer processor instructions since 0.1.0-nightly.32 among 10.3 million papers.
+- An empty search with a filter stops once it has its page and its total since 0.1.0-nightly.32, and circles (`_geoRadius`) read only the places near their edge: the dearest of them needed 15.3 billion processor instructions among 10.3 million papers and now 0.4.
+- A set of any size can be loaded by several servers at once, also on different computers, and put together without reading the documents again, since 0.1.0-nightly.32: see "Loading with several servers" in `server/README.md`.
+- The program is smaller since 0.1.0-nightly.32: 31.0 MB on x86-64 Linux instead of 34.9, and the download 19.4 MB instead of 20.8.
+- Mended in 0.1.0-nightly.32: since 0.1.0-nightly.18, changes sic had already confirmed could be lost if three things came together: the server was stopped just while it was tidying up in a pause, the disk failed to save at that very moment, and the power went out later. We found it by reading the code and know of no case. sic now only notes that everything is safe once it really is.
+- Small changes no longer wait now and then for the disk since 0.1.0-nightly.32: of 2,400 changes of three whole products among 100,000, at 100 changes a second on a desktop computer, the longest took 24 ms until a search could find it, and 100 ms before.
+- Reading one document by its ID no longer copies the settings of the index each time, since 0.1.0-nightly.32.
+- Searches in an index much larger than the memory ask for fewer pages that are there already, since 0.1.0-nightly.32 (88534d8da, by suzuya1331): `th` among 93 million papers with 16 GB needs 21 million processor instructions instead of 45.
+- Mended in 0.1.0-nightly.32: with several words, chosen fields, a score threshold and `proximity` before `typo` in the ranking rules (or before `exactness` if `typo` is left out), counts of facets and the total beside them could be slightly too low. The hits were right.
+- Mended in 0.1.0-nightly.32: documents that spell the same field both as `a.b` and inside an object ranked differently after a searchable field was taken away or another one came first.
+- Mended in 0.1.0-nightly.32: a sort by distance put places given from beyond a pole first where they belong last or nearest.
+- Lists of common words near each other are written since 0.1.0-nightly.32 for files with at least 32,768 documents and about two million words, when such a file is made or joined. A smaller index finds the same without them.
+- Loading a million papers takes 7% fewer processor instructions since 0.1.0-nightly.32 and 419 MB of memory at most instead of 458, and 500,000 products 2% fewer.
 - The programs are built with a profile since 0.1.0-nightly.32, as `sic --version` says: a program that counted its steps loaded and searched made-up documents first, so the compiler knows what runs often. Tried on ARM64 Linux with the code of 0.1.0-nightly.30 and other documents than those, loads take 5 to 14% fewer processor instructions and nearly all of 146 kinds of searches and changes 1 to 26% fewer. Deleting documents by their ids takes 0.5% more. The answers are the same, and the program is about 1 MB smaller.
 - sic is under the GNU Affero General Public License, version 3, since 0.1.0-nightly.23. Versions up to 0.1.0-nightly.22 stay under the MIT licence.
 - The first release of any kind, for anyone who wants to try sic without building it.
@@ -159,6 +177,9 @@ only the points that weren't there for the one before, of the others all. A poin
 
 ## What got slower
 
+- With very little memory for loading (`MEILI_MAX_INDEXING_MEMORY=16MiB`) half-typed searches such as `discussed re` need up to 3.7 times the work since 0.1.0-nightly.32. With 256 MiB or more they need less than before.
+- An index of a million papers takes 0.7% more room on the disk since 0.1.0-nightly.32, for the lists of common words near each other.
+- A few single searches need more processor instructions among 10.3 million papers since 0.1.0-nightly.32: 16 of about 5,700 over 5% more, 17% at most. `LHD e` went from 408 to 437 million, and `cancer` with counts of all its authors from 214 to 241. It comes from how the program is built: with both versions built the same way, none of the 16 needs over 5% more.
 - Such uploads go through the log first since 0.1.0-nightly.18, and so are written twice: sending the same 5,000 film titles again writes 0.43 MB instead of 0.21. The log can grow to about 19 MB while uploads keep coming, where it stayed under 2 MB. About five seconds after the last upload it's small again.
 - Single searches got dearer with 0.1.0-nightly.22 while most got cheaper: of 600 pasted texts, `openalex.org/subfields/2` needs 9% more processor instructions and `metadata.un.org/sd` 4% more. Of 1,000 everyday searches among 10.3 million papers, four need over 2% more, the worst 2.5%. Of 200 without typo tolerance and prefix search among 50 million, the worst needs 5% more.
 - Searches with a typo need about 6% more processor instructions among 10.3 million papers: 20 of them together 6.2%, the worst 11%. That came between two builds shortly before and after 0.1.0-nightly.21 (5593f3b and 8c4fd4f), and 0.1.0-nightly.22 has it too. Among 50 million papers nothing changed.
@@ -193,7 +214,8 @@ only the points that weren't there for the one before, of the others all. A poin
 - A filter often makes a search dearer instead of cheaper, most of all a rare value together with a short word or a sort, and long lists of values. Among 10.3 million papers 80 of 100 searches needed more processor instructions with a filter than without, and `co` with the papers of one early year 0.9 billion instead of 2 million.
 - A search can give missing or garbled documents without an error if a file was damaged on disk and sic hasn't checked it yet.
 - A nested Boolean `NEAR` can still run out of memory if an inner expression has many matching pairs in one document.
-- If the same field appears both as a dotted name and inside an object, changing the searchable fields can still give different matches or scores from rebuilding the index.
+- If the same field appears both as a dotted name and inside an object, adding stop words, separators or dictionary words can still give different matches or scores from rebuilding the index. Loading those documents again mends it.
+- If the disk refuses an upload just while a snapshot or a dump is made, the copy can contain that upload although its sender got an error.
 - Scores for `typo` and `proximity`, the order and even which hits appear on the page can still differ from Meilisearch when words can be joined or split, with synonyms of several words, or with a different order of the ranking rules.
 - On ext4, a small upload, up to 1 MB, that arrives while a disk is nearly full can fail with `no_space_left_on_device` although it would fit. That happens in the moment, up to a tenth of a second about once a minute, in which sic asks whether there's room to merge.
 - The TLS library is still at an early stage and hasn't been audited. Use a proxy for anything important.

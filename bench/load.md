@@ -5,14 +5,14 @@ What sic, Meilisearch and Elasticsearch take while nobody asks, how long they ta
 1,000,000 Hacker News records, each server on 6 cores with 8 GB of memory and the clients on 2 others, medians of 5 rounds in turns. These are short titles, so the answers a second can't be compared with those of the 10.3 million papers in [elasticsearch.md](elasticsearch.md), searched on 8 cores. *At rest* is a server that has loaded them, answered one search and waits. Its memory is what only it has, without files that the system keeps in memory. Most of Elasticsearch's is the 2 GB heap that it was given, which it takes whole when it starts.
 
 <!-- load -->
-sic c9d9038f, Meilisearch 1.60.1 and Elasticsearch 9.5.5, 2026-12-28. The size of the program is that of sic nightly.30.
+sic c9d9038f, Meilisearch 1.60.1 and Elasticsearch 9.5.5, 2026-12-28. The size of the program is that of sic nightly.32.
 
 | sic takes | than Meilisearch | than Elasticsearch |
 |---|---:|---:|
 | memory at rest | **6.2× less** | **549× less** |
 | memory at rest right after loading 1M records | **1.6× less** | **12× less** |
 | processor time at rest, a minute | **nothing** | **nothing** |
-| size of the program | **7.3× smaller** | **31× smaller** |
+| size of the program | **11× smaller** | **48× smaller** |
 | start to first answer | **12× faster** | **1,329× faster** |
 | the same, nothing in memory | **3.8× faster** | **289× faster** |
 | 4,000 silent connections | **8.3× less** | **5.8× less** |
@@ -35,7 +35,7 @@ sic c9d9038f, Meilisearch 1.60.1 and Elasticsearch 9.5.5, 2026-12-28. The size o
 | memory at rest | 29.5 MB | 2,606 MB | **4.75 MB** |
 | memory at rest right after loading 1M records | 360 MB | 2,780 MB | **224 MB** |
 | processor time at rest, a minute | 73.1 ms | 573 ms | **0.0 ms** |
-| size of the program | 356 MB | 1,503 MB | **49.0 MB** |
+| size of the program | 356 MB | 1,503 MB | **31.0 MB** |
 | start to first answer | 120 ms | 13,294 ms | **10.0 ms** |
 | the same, nothing in memory | 218 ms | 16,487 ms | **57.0 ms** |
 | 4,000 silent connections | 54.7 MB | 38.6 MB | **6.62 MB** |

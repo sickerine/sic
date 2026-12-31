@@ -118,7 +118,8 @@ On later starts, leave out `--import-slices`. If this one is cut short, run it a
 - It answers right away, and joins the slices' many segments in the background.
 - **Equal results** are in the order of the slices, as if one server had got all documents in that order. If several slices have the same document, the one in the last of them counts, and it also takes its place there. In a single load it would keep the place of the first.
 - Settings, API keys and all else come from the first folder. The tasks of the slices are left out.
-- sic refuses folders that don't fit together: with other settings, numbers that overlap, tasks that aren't done, or different new fields that the sample didn't have.
+- sic refuses folders that don't fit together: with other settings, numbers that overlap, or tasks that aren't done. If the sample didn't have the first of the searched fields, it refuses those in which another one comes first.
+- Fields that the sample didn't have can stand in another order in replies than after a single load.
 
 ## Docker
 
@@ -263,6 +264,7 @@ for each processor and at least 10 (`QUICK`), however many clients ask, and up t
 | Remembered counts of filters | 4 MiB | server | `MOST` in [counted.blood](../filter/counted.blood) |
 | Remembered numbers of facet values | 32 MiB | server | `MOST_KEPT` in [numbered.blood](../filter/numbered.blood) |
 | Remembered vectors of questions | none, unless asked for | embedder, 64 of them | `--experimental-embedding-cache-entries`, [recent.blood](recent.blood) |
+| Vectors that a built-in model made again for `retrieveVectors` | 1,024, about 1.7 MB, and none until somebody asks | server | `MOST_KEPT` in [kept.blood](../embedders/kept.blood) |
 | Tasks | about 80 bytes each, and some 200 for each batch, for 1,000,000 tasks | server | `max_tasks` in [tasks.blood](../tasks/tasks.blood) |
 | Log lines that nobody takes | 64 MiB for the error output, 64 MiB for `/logs/stream` | server | `MOST` in [logs.blood](logs.blood) |
 | Webhook requests waiting to be sent | 16 MiB | webhook | `MOST_WAITING` in [calls.blood](../tasks/calls.blood) |
