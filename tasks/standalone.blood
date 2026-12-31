@@ -25,21 +25,32 @@ priv fn starts_at(at: u64, segment: bool) -> u64 {
     at + (BOUNDARY - (at + 512) % BOUNDARY) % BOUNDARY
 }
 
+/// An archive writer can share blocks only on the real disk of a running server.
+service Ranges {
+    fn share(src: std.os.Fd, dst: std.os.Fd, to: u64, size: u64) -> u64 fails { Error }
+}
+
+layer StreamOnly: Ranges {
+    fn share(_src: std.os.Fd, _dst: std.os.Fd, _to: u64, _size: u64) -> u64 fails { Error } { 0 }
+}
+
 /// FICLONERANGE on a pair of actual Linux files. The kernel requires complete filesystem blocks.
 /// An unsupported request or a different filesystem leaves the ordinary copy to do.
-priv fn share_blocks(src: std.os.Fd, dst: std.os.Fd, to: u64, size: u64) -> u64 needs { std.sys.Fs } fails { Error } {
-    if !std.os.linux() || size < BOUNDARY || std.sys.Fs.native_fd(src).is_none() || std.sys.Fs.native_fd(dst).is_none() { return 0 }
-    let length = size - size % BOUNDARY
-    let request = std.os.SockValue { bytes: [0; 128] }
-    std.bytes.store_u64_le_slice(mut request.bytes, 0, src.borrow().raw_fd().to_u64())
-    std.bytes.store_u64_le_slice(mut request.bytes, 16, length)
-    std.bytes.store_u64_le_slice(mut request.bytes, 24, to)
-    let result = provide { std.os.Libc } { try std.os.Libc.ioctl(dst.borrow().raw_fd(), 0x4020940d, mut request) }
-    if result is .Err(x) {
-        if x.code == std.os.EIO || x.code == std.os.ENOSPC { fail from_io(std.sys.IoError { kind: .Other { code: x.code }, path: "snapshot" }) }
-        return 0
+layer DiskRanges: Ranges needs { std.sys.Fs, std.os.Libc } {
+    fn share(src: std.os.Fd, dst: std.os.Fd, to: u64, size: u64) -> u64 fails { Error } {
+        if !std.os.linux() || size < BOUNDARY || std.sys.Fs.native_fd(src).is_none() || std.sys.Fs.native_fd(dst).is_none() { return 0 }
+        let length = size - size % BOUNDARY
+        let request = std.os.SockValue { bytes: [0; 128] }
+        std.bytes.store_u64_le_slice(mut request.bytes, 0, src.borrow().raw_fd().to_u64())
+        std.bytes.store_u64_le_slice(mut request.bytes, 16, length)
+        std.bytes.store_u64_le_slice(mut request.bytes, 24, to)
+        let result = try std.os.Libc.ioctl(dst.borrow().raw_fd(), 0x4020940d, mut request)
+        if result is .Err(x) {
+            if x.code == std.os.EIO || x.code == std.os.ENOSPC { fail from_io(std.sys.IoError { kind: .Other { code: x.code }, path: "snapshot" }) }
+            return 0
+        }
+        length
     }
-    length
 }
 
 priv fn read_part(fd: std.os.Fd, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
@@ -54,11 +65,6 @@ priv fn Saved.transfer(f: Saved, src: std.os.Fd, from: u64, dst: std.os.Fd, to: 
     let bad: Option<u64> = .None
     let h = std.hash.WyHash.new(0)
     if f.segment is .Some(id) {
-        if exporting { at = share_blocks(src, dst, to, f.size)? }
-        if at > 0 {
-            if at < f.size { write_all_at(dst, to + at, read_part(src, at, f.size - at)?)? }
-            return (f.hash, .None)
-        }
         if sic.index.backup_body(f.size) is .Some(body) {
             end = body
             tail = read_part(src, from + end, f.size - end)?
@@ -88,7 +94,7 @@ priv struct Packing {
     files: Vec<Saved> = []
 }
 
-priv fn Packing.add(mut p: Packing, e: Engine, dst: std.os.Fd, dir: str, name: str, uid: str = "", piece: Option<(u64, u64, u64)> = .None) needs { std.sys.Fs } fails { Error } {
+priv fn Packing.add(mut p: Packing, e: Engine, dst: std.os.Fd, dir: str, name: str, uid: str = "", piece: Option<(u64, u64, u64)> = .None) needs { std.sys.Fs, Ranges } fails { Error } {
     let src = std.sys.Fs.open("$dir/$name", .Read) catch { x => fail from_io(x) }
     defer std.sys.Fs.close_quiet(move src)
     let size = std.sys.Fs.size(src) catch { x => fail from_io(x) }
@@ -101,14 +107,19 @@ priv fn Packing.add(mut p: Packing, e: Engine, dst: std.os.Fd, dir: str, name: s
     let start = starts_at(p.at, f.segment.is_some())
     if start > p.at { write_all_at(dst, p.at, header("sic.padding", start - p.at - 512, '0', 0))? }
     write_all_at(dst, start, header(name, size, '0', 0))?
-    let (hash, bad) = f.transfer(src, 0, dst, start + 512, true) { => e.check_backup()? }?
-    if bad is .Some(at) { fail damaged_file("Index `$uid`: ${f.problem(at)} is damaged.") }
-    f.hash = hash
+    let shared = if f.segment.is_some() { Ranges.share(src, dst, start + 512, size)? } else { 0u64 }
+    if shared == 0 {
+        let (hash, bad) = f.transfer(src, 0, dst, start + 512, true) { => e.check_backup()? }?
+        if bad is .Some(at) { fail damaged_file("Index `$uid`: ${f.problem(at)} is damaged.") }
+        f.hash = hash
+    } else if shared < size {
+        write_all_at(dst, start + 512 + shared, read_part(src, shared, size - shared)?)?
+    }
     p.at = start + 512 + size + padding(size)
     p.files.push(move f)
 }
 
-fn Engine.standalone(e: Engine, dir: str, path: str) needs { std.sys.Fs } fails { Error } {
+fn Engine.standalone(e: Engine, dir: str, path: str) needs { std.sys.Fs, Ranges } fails { Error } {
     let (q, c) = replay("$dir/log")?
     defer Queue.close(move q)
     let _ = try std.sys.Fs.remove(path)

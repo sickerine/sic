@@ -298,3 +298,180 @@ test "canceling the backup while uploads run leaves the previous file in place" 
         assert std.sys.Fs.read("/kept/db.snapshot")? == before
     }
 }
+
+test "a snapshot repairs missing and torn late pieces only in the copy and ignores pieces beyond its log" (seed: u64) {
+    for which in 0..3 {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db", snapshots: "/kept" })?
+            defer Engine.close(move e)
+            std.sys.Clock.sleep(std.time.seconds(1))
+            send(e, "films", 1, "old")?
+            while e.step()? { }
+            e.settle_index(0)?
+            let before = names_of("/db/indexes/0")?
+            Shared.with_mutex(e.busy) { mut b => b.saver = true }
+            if which == 2 {
+                let _ = e.enqueue(.Snapshot, .None)?
+                assert e.step()?
+            }
+            send(e, "films", 2, "new-$seed")?
+            while e.step()? { }
+            let late = names_of("/db/indexes/0")?.filter({ n => n.ends_with(".seg") && !before.contains(n) })
+            assert late.len() == 1
+            let name = late[0]
+            let source = "/db/indexes/0/$name"
+            let bytes = std.sys.Fs.read(source)?
+            if which == 2 {
+                // A file was already named but its commit came after the cut.
+                std.sys.Fs.write("${e.backup_dir()}/indexes/0/$name", bytes)?
+            } else {
+                std.sys.Fs.remove(source)?
+                if which == 1 { std.sys.Fs.write(source, bytes[..bytes.len() / 2])? }
+                let _ = e.enqueue(.Snapshot, .None)?
+                assert e.step()?
+            }
+            e.save_next()
+            while e.step()? { }
+            if which == 0 { assert !is_there(source)? }
+            if which == 1 { assert std.sys.Fs.read(source)?.len() == bytes.len() / 2 }
+            let _ = unpack("/kept/db.snapshot", "/out", 64 << 20, { _ => false })?
+            let copy = "/out/indexes/0/$name"
+            if which == 2 { assert !is_there(copy)? } else { assert std.sys.Fs.read(copy)? == bytes }
+            let want: Vec<str> = if which == 2 { ["1"] } else { ["1", "2"] }
+            assert films_in("/kept/db.snapshot", "/restored", true)? == want
+        }
+    }
+}
+
+test "a snapshot checks streamed segments before replacing the old file and restores other indexes after damage" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db", snapshots: "/kept" })?
+        defer Engine.close(move e)
+        send(e, "films", 1, "one")?
+        send(e, "books", 2, "two")?
+        while e.step()? { }
+        e.settle_index(0)?
+        e.settle_index(1)?
+        let name = names_of("/db/indexes/0")?.find({ n => n.ends_with(".seg") }) ?? ""
+        assert name != ""
+        let path = "/db/indexes/0/$name"
+        let piece = std.sys.Fs.read(path)?
+        let _ = e.enqueue(.Snapshot, .None)?
+        while e.step()? { }
+        let saved = std.sys.Fs.read("/kept/db.snapshot")?
+        let first = std.bytes.find(saved, 0, saved.len(), piece)
+        assert first < saved.len() && first % 4096 == 0
+        let offset = seed % piece.len()
+        piece[offset] = piece[offset] ^ 1
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.write(path, piece)?
+        let uid = e.next_uid()
+        let _ = e.enqueue(.Snapshot, .None)?
+        while e.step()? { }
+        let reply = e.task(uid, Access {})?
+        assert reply.contains("\"status\":\"failed\"") && reply.contains("films") && reply.contains("segment") && reply.contains("byte")
+        assert std.sys.Fs.read("/kept/db.snapshot")? == saved
+        for i in [std.num.min(offset, piece.len() - 2), piece.len() - 1] {
+            let changed = saved.clone()
+            changed[first + i] = changed[first + i] ^ 1
+            std.sys.Fs.write("/changed", changed)?
+            let restored = Engine.open(Options { dir: "/new-$i", snapshot: .Some("/changed") })?
+            defer Engine.close(move restored)
+            assert contents(restored, "books")?.map({ x => x.0.clone() }) == ["2"]
+            while restored.look_on() { }
+            assert (try contents(restored, "films")) is .Err(_)
+        }
+    }
+}
+
+test "a damaged record of a forgotten task still allows a dump" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db", dumps: "/kept" })?
+        defer Engine.close(move e)
+        let _ = e.enqueue(.CreateIndex { index: "films", primary: .None }, .Some("an obsolete tag"))?
+        while e.step()? { }
+        let _ = e.forget(Query { uids: .Some([0]) }, "?uids=0", Access {})?
+        while e.step()? { }
+        send(e, "films", 1, "one")?
+        while e.step()? { }
+        let bytes = std.sys.Fs.read("/db/log")?
+        let at = std.bytes.find(bytes, 0, bytes.len(), std.bytes.of_str("an obsolete tag"))
+        assert at < bytes.len()
+        Shared.with_mutex(e.ledger.queue) { mut q => let _ = std.sys.Fs.write_at(q.log.fd, at, [0])? }
+        let uid = e.next_uid()
+        let _ = e.enqueue(.Dump, .None)?
+        while e.step()? { }
+        assert e.task(uid, Access {})?.contains("\"status\":\"succeeded\"")
+        assert films_in("/kept/${names_of("/kept")?[0]}", "/old", false)? == ["1"]
+    }
+}
+
+/// The log fits, but another segment only fits once the old files have been released.
+priv layer NoRoomForUpload: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if std.sys.Fs.exists("/db/scratch/saving/log")? && bytes.len() > 0 {
+            fail std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "" }
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+test "an upload refused for lack of space stops a backup only if it holds files that would be freed" {
+    for retained in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db", snapshots: "/kept" })?
+            defer Engine.close(move e)
+            std.sys.Clock.sleep(std.time.seconds(1))
+            if retained {
+                send(e, "old", 1, "old")?
+                while e.step()? { }
+                e.settle_index(0)?
+            }
+            let backup = e.next_uid()
+            Shared.with_mutex(e.busy) { mut b => b.saver = true }
+            let _ = e.enqueue(.Snapshot, .None)?
+            assert e.step()?
+            if retained {
+                let _ = e.enqueue(.DropIndex { index: "old" }, .None)?
+                while e.step()? { }
+            }
+            let upload = e.next_uid()
+            send(e, "new", 2, "new")?
+            provide { NoRoomForUpload } { assert e.step()? }
+            if !retained { e.save_next() }
+            while e.step()? { }
+            let outcome = e.task(backup, Access {})?
+            let made = e.task(upload, Access {})?
+            if retained {
+                assert outcome.contains("\"status\":\"failed\"") && outcome.contains("upload")
+                assert made.contains("\"status\":\"succeeded\"") && contents(e, "new")?.len() == 1
+            } else {
+                assert made.contains("\"status\":\"failed\"") && made.contains(FULL)
+                assert outcome.contains("\"status\":\"succeeded\"")
+            }
+        }
+    }
+}
+
+test "a dump still gives back the other indexes and counts what could not be read" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db", dumps: "/kept" })?
+        defer Engine.close(move e)
+        send(e, "lost", 1, "one")?
+        send(e, "lost", 2, "two")?
+        send(e, "films", 3, "three")?
+        while e.step()? { }
+        e.settle_index(0)?
+        e.settle_index(1)?
+        e.doubt { mut all => all.push(Doubt { dir: 0, damage: .Some("segment 1 at byte 0") }) }
+        let uid = e.next_uid()
+        let _ = e.enqueue(.Dump, .None)?
+        while e.step()? { }
+        let reply = e.task(uid, Access {})?
+        let files = names_of("/kept")?
+        assert files.len() == 1
+        assert reply.contains("\"status\":\"failed\"") && reply.contains("Missing documents: 2") && reply.contains("segment 1") && reply.contains(files[0])
+        assert films_in("/kept/${files[0]}", "/old", false)? == ["3"]
+    }
+}
