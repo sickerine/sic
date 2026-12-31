@@ -48,7 +48,7 @@ pub fn Engine.work(e: Engine, long: u64 = LONG_REST, room: (u64) -> bool) needs 
         // Also in a pause, which begins no other join before.
         e.end_round()
         e.end_join()
-        let again: bool = match try e.step() {
+        let again: bool = match try e.step_with_room(room) {
             .Ok(did) => did,
             .Err(x) => {
                 // The disk may be full. Nothing is lost by trying again in a while.
@@ -366,9 +366,38 @@ fn Engine.thin_out(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, std.sys.C
         // For small batches the cost of starting a join outweighs the cost of copying records.
         if many { Shared.with_mutex(e.aside) { mut a => a.refused = false } }
         if many || outgrown { e.merge(store, dir, memory, std.sync.WaitFlag.new(), room, .Little, more, if many { .Few } else { .Once })? }
-        // All that a small index has was written with the old model or none, and takes little time to write anew. Not if it couldn't
-        // learn, for then it tries again each minute.
-        if small && !e.puts_learning_off(.Some(dir)) { e.merge(store, dir, memory, std.sync.WaitFlag.new(), room, .Whole, more, .Once)? }
+        // Let a full batch and its tail through before writing these rows again. They already get the new model.
+        if small && !e.puts_learning_off(.Some(dir)) {
+            if !many && e.upload_waits() { Shared.with_mutex(e.busy) { mut b => b.whole = .Some((dir, 2)) } }
+            else { e.merge(store, dir, memory, std.sync.WaitFlag.new(), room, .Whole, more, .Once)? }
+        }
+    }
+}
+
+// Stay within the size for which a whole join is possible, even if all the rows are new.
+priv fn Group.fits_whole(g: Group, e: Engine, dir: u32) -> bool {
+    if g.step != .Write { return false }
+    let .Some(entry) = e.entry(g.index) else { return false }
+    if entry.dir != dir { return false }
+    let docs = entry.documents
+    for j in g.jobs {
+        let .Do { work } = j else { return false }
+        let .Add { count, .. } = work else { return false }
+        docs = docs.saturating_add(count)
+    }
+    docs <= sic.index.IN_ONE
+}
+
+priv fn Engine.join_before(e: Engine, dir: u32, left: u64, next: Option<Group>, room: (u64) -> bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    if left > 0 && next is .Some(g) && g.fits_whole(e, dir) {
+        Shared.with_mutex(e.busy) { mut b => b.whole = .Some((dir, left - 1)) }
+        return
+    }
+    Shared.with_mutex(e.busy) { mut b => b.whole = .None }
+    let held = Shared.with_mutex(e.shelf) { mut s => s.held_store(dir) }
+    if move held is .Some(store) {
+        defer sic.index.Store.close(move store)
+        if (try e.merge(store, dir, e.options.memory, std.sync.WaitFlag.new(), room, .Whole, false, .Once)) is .Err(x) { std.Log.error("Merging segments: ${x.message}") }
     }
 }
 
@@ -666,7 +695,7 @@ priv fn Engine.end(e: Engine, d: Done, mut gone: Vec<u32>, together: bool = fals
 priv fn Engine.is_too_much(e: Engine, x: Error) -> bool { x.code == FULL && (Shared.with_mutex(e.ledger.queue) { mut q => q.ended is .None }) }
 
 /// Does the next batch, if there is one.
-fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+fn Engine.step_with_room(e: Engine, room: (u64) -> bool) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
     e.desk.wipe()
     e.forget_room()
     // The process before this one may have been killed before it made the directory of a new index safe.
@@ -676,12 +705,14 @@ fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, 
         sync_dir("${e.options.dir}/indexes/.")?
         Shared.with_mutex(e.busy) { mut b => b.named = true }
     }
-    let left: Option<Done> = Shared.with_mutex(e.busy) { mut b => std.mem.take(mut b.unfinished) }
+    let (left, whole) = Shared.with_mutex(e.busy) { mut b => (std.mem.take(mut b.unfinished), b.whole) }
     let d: Done = match move left {
         .Some(d) => d,
         .None => {
             e.make_room()?
-            let .Some(g) = e.next_group()? else { return false }
+            let next = e.next_group()?
+            if whole is .Some((dir, left)) { e.join_before(dir, left, next, room) }
+            let .Some(g) = move next else { return false }
             let .Some(d) = e.outcome(g) else { return true }
             d
         },
