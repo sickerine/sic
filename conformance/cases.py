@@ -690,8 +690,20 @@ class Maker:
     # Bad input
 
     def spoil(self, step):
-        """Makes one thing wrong with a request."""
-        step = json.loads(json.dumps(step))
+        """Makes one thing wrong with a request, but never leaves searches too little time: what's found then is up to the machine."""
+        step = self.spoiled(json.loads(json.dumps(step)))
+        try:
+            body = json.loads(step["text"]) if "text" in step else step.get("body")
+        except ValueError:
+            return step
+        alone = step["path"].endswith("/search-cutoff-ms")
+        time = body if alone else body.get("searchCutoffMs") if isinstance(body, dict) else None
+        if isinstance(time, (int, float)) and not isinstance(time, bool) and 0 <= time < 1000:
+            step.pop("text", None)
+            step["body"] = 5000 if alone else {**body, "searchCutoffMs": 5000}
+        return step
+
+    def spoiled(self, step):
         kind = self.random.random()
         if kind < 0.08:
             step["path"] = step["path"].replace("/a", self.pick("/nope", "/a b", "/a,b", "/%C3%A9", "/" + "x" * 600), 1)

@@ -3,6 +3,7 @@
 
     openalex.py OUT WORKS.gz...
     openalex.py --sample RECORDS OUT
+    openalex.py --first RECORDS OUT
 
 Everything is kept. The id loses its address, since keys can't hold a slash, and the abstract becomes text:
 as OpenAlex sends it, every word is a field name. Records are taken from the files in turn, 100,000 to a file.
@@ -10,6 +11,8 @@ as OpenAlex sends it, every word is a field name. Records are taken from the fil
 With --sample it first downloads files of OpenAlex's free snapshot, picked by chance until they have so many records,
 and deals their records out to packed files of about 100,000. 10,000,000 gives the 10,300,310 papers of elasticsearch.md
 and boolean.md: 29 files, 12 GB to download. That's with the snapshot of 14 October 2026; a later one has other files.
+
+--first takes the beginning of one file, so 20,000 records are there in seconds.
 """
 import concurrent.futures, gzip, itertools, json, os, random, sys, urllib.request
 
@@ -98,9 +101,24 @@ def sample(records, out, processes):
             print(f"{i + 1} of {len(files)}", flush=True)
 
 
+def first(records, out):
+    with urllib.request.urlopen(PLACE + "data/jsonl/works/manifest.json") as f:
+        files = [f for f in json.load(f)["files"] if f["meta"]["record_count"] >= records]
+    # If it's gone one day, the next one does as well.
+    url = min(f["url"] for f in files if f["url"] >= "s3://openalex/data/jsonl/works/updated_date=2025-10-10/")
+    with urllib.request.urlopen(url.replace("s3://openalex/", PLACE).replace("=", "%3D")) as packed, gzip.open(packed) as lines:
+        some = [document(line) for line in itertools.islice(lines, records)]
+    os.makedirs(out, exist_ok=True)
+    with open(f"{out}/0000.ndjson", "w", encoding="utf-8") as f:
+        f.writelines(some)
+    print(f"{len(some)} records of {url}")
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "--sample":
         sample(int(sys.argv[2]), sys.argv[3], min(12, os.cpu_count()))
+    elif sys.argv[1] == "--first":
+        first(int(sys.argv[2]), sys.argv[3])
     else:
         os.makedirs(sys.argv[1], exist_ok=True)
         convert(sys.argv[1], sys.argv[2:])

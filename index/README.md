@@ -179,6 +179,7 @@ s.positions(word: str, doc: u32) -> Vec<Position>
 s.starts(word: str, finished: bool = false, visit: (Window, [u64], [u64]) -> bool) -> bool
 s.field_starts(word: str, finished: bool = false) -> Option<FieldStarts>
 FieldStarts.bitmap(s: Snapshot, w: Window, whole: bool = false) -> Vec<u64>
+s.stored_starts(word: str) -> StoredStarts           // For `Fitting.starts`.
 s.replay(docs: [u32], word: str, prefix: bool, budget: u64, emit: (u32, u32, u16, u16, u32) -> ()) -> bool
 
 p.is_empty() -> bool
@@ -196,7 +197,7 @@ p.possible_starts(s: Snapshot, w: Window, field: u16) -> Vec<u64>
 p.starts_in(s: Snapshot, w: Window, field: u16, max: u16 = 0, bits: [u64] = [], length: u32 = 0) -> Vec<u64>
 p.first_two(s: Snapshot, w: Window, field: u16, bits: [u64], length: u32 = 0) -> Vec<u64>
 p.may_fill(s: Snapshot, w: Window, field: Option<u16>, at: u64, count: u64, mut bits: Vec<u64>)
-p.keep_whole(s: Snapshot, w: Window, field: Option<u16>, at: Option<u64>, count: u64, sized: bool, mut bits: Vec<u64>)
+p.keep_whole(s: Snapshot, w: Window, x: Fitting, sized: bool, mut bits: Vec<u64>)
 p.field_bitmap(s: Snapshot, w: Window, field: u16, bits: [u64] = []) -> Vec<u64>
 p.first_bitmap(s: Snapshot, w: Window, field: Option<u16>, single: bool, bits: [u64] = [], last: u16 = 0) -> Vec<u64>
 p.first_in(s: Snapshot, w: Window, field: u16, bits: [u64] = [], emit: (u32, u32, u16) -> ())
@@ -224,19 +225,21 @@ it only requires both words to occur in one field. Counting stops at `limit`.
 
 A short beginning can have so many words that looking into each of their lists takes most of a search. In a segment where those are
 more than 3 MB they're laid out by document once for all searches that run at the moment ([commons.blood](commons.blood)). The first one that
-needs them does it, and the last one lets go of them. All indexes together have an eighth of `--max-indexing-memory` for that, and no more than
-128 MB. Where there's no room each search goes on by itself.
+needs them does it, and the last one lets go of them. All indexes together have an eighth of `--max-indexing-memory` for that,
+and no more than 128 MB. What takes more than a quarter of it is laid out in a compact form ([compact.blood](compact.blood)), where a hit has
+to read a little again. If that's still too much, the lists of up to 256 rows are laid out alone, or of up to 128 and so on, and searches look
+into the others for every window. Where not even the shortest have room each search goes on by itself.
 
 Typo expansion excludes zero edits. Its maximum is 0, 1 or 2 as decided by the caller.
 A change to the first character costs an additional edit. At most 150 one-edit and 50 two-edit
 derivations survive, in byte order across all live words in the snapshot.
 
-`typo_postings` reuses completed words while a user types the next word. The
-current generation keeps up to 32 lookups in 32 KiB, including unused vector
-capacity. Entries hold list offsets and edit costs. Each reader starts its own
-cursors. New entries displace the oldest until they fit, and a lookup too large
-for an empty cache skips it. Publishing a write or merge discards the cache.
-Older snapshots and unfinished prefixes always use their own dictionaries.
+`typo_postings` and `typos` share up to 128 lookups per generation in 252 KiB,
+including unused vector capacity. Each word, prefix flag, edit limit and number
+setting identifies one entry. Readers reuse spellings and list offsets with
+their own cursors. A new entry displaces the oldest until it fits. One too large
+for an empty cache is skipped. Publishing a write or merge discards the cache.
+Older snapshots use their own dictionaries.
 
 `typo_postings` tags lists by edit cost. Clone a cursor and use `select` to keep one
 tag. `is_empty` tests for no live lists and `df` gives the sum of their physical lengths
@@ -284,8 +287,14 @@ field. `may_fill` tells from the first offset of a row and the span of its
 first field that the word can't be at the requested position, in a field of
 that length or in the optional field. It leaves the mask alone for several
 spellings in one piece. `keep_whole` keeps exactly the rows with all of
-these. A different occurrence can supply each one. With `sized` the caller
-says that every row has a field of that length.
+these. A different occurrence can supply each one. It looks at the places
+first and at the word counts last, which are stored apart and are only read
+for the few rows left. In a segment whose rows list their fields the two are
+together, and the word counts come first. They also do in a cold store, where
+only they are asked for early. A `Fitting` says what to look for. Its `starts`,
+from `stored_starts`, also rule out rows without a field that begins with
+another word, in the segments that store that. In a cold store they aren't read.
+With `sized` the caller says that every row has a field of that length.
 
 At 4,096 documents a list has four bytes before the form byte. Subtract
 them before deriving skip widths from the dictionary. The first two
@@ -389,8 +398,8 @@ row counts. It keeps both orders for up to 14 pairs whose product divided by
 the segment's row count is at least 200,000. It stops before the first pair that
 would take more than one byte per row or 64 MiB in all. A join chooses and counts
 again on the rows that survive it. A final join has at most 7/8 of 4 GiB and
-needs at least 39 bytes per input row. At that upper bound of about 96 million
-rows, the 64 MiB limit is the tighter one. Later deletions leave the list and
+needs at least 12 bytes per input row (`Generation.join_memory`), so it can have
+up to about 310 million rows, and from 67 million on the 64 MiB limit is the tighter one. Later deletions leave the list and
 its row count alone. Readers apply the snapshot's mask of live rows.
 
 All numbers are little-endian. The first two u32s are version 1 and the number
@@ -541,7 +550,7 @@ those of each `segment.attachment(name)` stay valid for the snapshot's lifetime.
 
 The writer takes consecutive segments that fit the working memory budget, up to 4 GiB.
 It counts keys, row maps, column ranks, field starts and a spelling cursor per input
-and worker. Stored records stream from their mappings. Large posting lists pass through
+and worker. For a large join it counts each step by itself and takes the one that holds most (`JoinCost` in [merge.blood](merge.blood)). Stored records stream from their mappings. Large posting lists pass through
 three temporary streams. The input mappings have already closed their file descriptors.
 Vectors of clients pass from file to file a megabyte at a time, and aren't counted against the budget. What is counted for
 them are the lists beside them. So with 1 GB of memory, a million vectors of 384 numbers settle in one segment.
