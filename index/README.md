@@ -417,6 +417,11 @@ with zeros past the last row. Then come u64s of unary counts, low bit first,
 one terminal bit per hit and zero padding. For counts 2 and 3, bits 1 and 4
 are set. The segment's block checksums cover the whole attachment.
 
+### The order of fields
+
+A segment has a `\0sent` attachment if some of its documents spell a field in two ways and sent them in another order than they're
+stored in. [sent.blood](sent.blood) has the format. Only indexing again reads it. A join gives the rows their new numbers.
+
 ### Lists of near words
 
 A segment with at least 32,768 rows and 64 times as many words of text may
