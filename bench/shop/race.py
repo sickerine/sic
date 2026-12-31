@@ -220,7 +220,7 @@ class Watch:
         self.engine, self.over, self.high, self.user, self.system = engine, threading.Event(), {}, {}, {}
         self.pss, self.disk, self.loads, self.looks, self.slowest = 0, 0, [], 0, 0
         self.began, self.first, self.mine = now(), self.ticks(), os.times()
-        self.look(True)
+        self.look(True, pages=True)
         self.base = sum(self.user.values()), sum(self.system.values())
         self.thread = threading.Thread(target=self.follow, daemon=True)
         self.thread.start()
@@ -230,7 +230,7 @@ class Watch:
         x = [list(map(int, line.split()[1:9])) for line in open("/proc/stat") if line.startswith("cpu") and line[3].isdigit() and int(line[3:].split()[0]) in CORES]
         return [sum(c[0] + c[1] for c in x), sum(c[2] + c[5] + c[6] for c in x), sum(c[7] for c in x)]
 
-    def look(self, files=False):
+    def look(self, files=False, *, pages=False):
         began, pss, disk = now(), 0, sum(machine.sizes(self.engine.files()).values()) if files else 0
         for pid in self.engine.group.processes():
             try:
@@ -238,7 +238,9 @@ class Watch:
                 self.user[pid], self.system[pid] = int(x[11]), int(x[12])
                 high = [line for line in open(f"/proc/{pid}/status") if line.startswith("VmHWM")]
                 self.high[pid] = int(high[0].split()[1]) << 10 if high else 0
-                pss += next(int(line.split()[1]) << 10 for line in open(f"/proc/{pid}/smaps_rollup") if line.startswith("Pss:"))
+                # Walking the pages holds the engine's mapping lock. Do it only before and after the timed work.
+                if pages:
+                    pss += next(int(line.split()[1]) << 10 for line in open(f"/proc/{pid}/smaps_rollup") if line.startswith("Pss:"))
                 if files:
                     # Files without a name any more take room as well.
                     for f in os.scandir(f"/proc/{pid}/fd"):
@@ -260,7 +262,7 @@ class Watch:
     def result(self):
         self.over.set()
         self.thread.join()
-        self.look(True)
+        self.look(True, pages=True)
         t, mine = os.times(), self.mine
         all = (now() - self.began) * os.sysconf("SC_CLK_TCK") * len(CORES)
         programs, kernel, stolen = (b - a for a, b in zip(self.first, self.ticks()))
