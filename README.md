@@ -2,7 +2,7 @@
 
 [![Checks](https://github.com/sickerine/sic/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/sickerine/sic/actions/workflows/checks.yml?query=branch%3Amain)
 
-A search engine written from scratch in [Blood](https://github.com/anomalyco/blood). It searches by words, by meaning, or by both at once. It speaks [Meilisearch](https://github.com/meilisearch/meilisearch)'s API. Use `--search-mode=meilisearch` to keep its [word search order](server/README.md#word-searches).
+A search engine written from scratch in [Blood](https://github.com/anomalyco/blood). It searches by words, by meaning, or by both at once. It speaks [Meilisearch](https://github.com/meilisearch/meilisearch)'s API, with a [better order for whole questions](server/README.md#word-searches).
 
 **It's an experiment, so don't use it for real work yet.** A new version may ask you to load your documents again.
 

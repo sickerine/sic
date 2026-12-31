@@ -10,11 +10,17 @@ Nothing depends on this package, so it has no interface other than HTTP.
 
 Use `--search-mode=meilisearch` to keep Meilisearch's order throughout the server, or `"matchingStrategy":"last"` for one request. The option also works as `MEILI_SEARCH_MODE=meilisearch` or `search_mode = "meilisearch"` in the configuration file. The default is `sic`.
 
-From five words on, ordinary searches rank documents matching any [question word](../bm25/README.md) by relevance. Hits with every quoted phrase come first. Exclusions apply throughout. The best score is at most one. With phrases, the first group has scores in the upper half and the rest in the lower half.
+sic counts words with the index's tokenizer, including in languages written without spaces. Empty searches and single words keep their order. With two to four words, all results matching every word come first in their usual order, including prefix and typo matches. The other results follow in [question order](../bm25/README.md). Short searches with quotes or exclusions keep their usual meaning and order.
 
-`estimatedTotalHits` and numbered pages’ `totalHits` count the different matching documents after filters up to `maxTotalHits`. Facets describe the same matches before that cap. The order applies to GET, POST and each separate result of multi-search, also with field restrictions.
+From five words on, sic uses question order throughout. Documents matching every quoted phrase come first. Exclusions apply to both groups. A document with any matching question word can follow.
 
-An explicit matching strategy, a custom ranking order, sort, distinct, a score threshold, score details, search rules, personalization, federation, Boolean queries and vector or hybrid queries keep their own order.
+While you type, the last word still works as a prefix for the all-word matches. For question ranking, sic waits until at least one in ten documents containing a word with that beginning has the exact word. It uses the word immediately if you add a space, no word begins that way, or leaving it out would give no results. Four-word questions starting with a question word or containing a question mark use the complete text for the fill.
+
+`estimatedTotalHits` and numbered pages’ `totalHits` count the different matching documents after filters and grouping up to `maxTotalHits`. Facets describe the same matches before that cap. The order applies to GET, POST and each separate result of multi-search, also with field restrictions.
+
+A distinct value is kept just once across both groups. Word matches score in the upper half of the range from zero to one and the fill in the lower half. Question scores use s / (1 + s), scaled to the same two halves when a phrase takes priority. Numbers can change even when every hit keeps its place.
+
+An explicit matching strategy, a custom ranking order, sort, a score threshold, score details, search rules, personalization, federation, Boolean queries and vector or hybrid queries keep their own order.
 
 ## Moving from Meilisearch
 
