@@ -313,6 +313,15 @@ occurrence is stored as a position and the others are gaps. Then come a mask of
 possible field numbers and one of field lengths in words, with bit zero
 for lengths above seven. A zero field mask means the range is unknown.
 
+A group of 128 position steps can reserve its highest codes for large
+steps. Widths 0 through 32 are plain. For a header of 64 or more, the width
+is 3 plus the high three bits. The low four bits give the number of reserved
+codes less one. The four lanes are followed by the excess over the lowest
+reserved code for each large step in order, one byte each or two little-endian
+bytes if bit 4 is set. A reserved code minus the lowest one is the index
+of that excess. Prefix gaps and short groups always have a plain width.
+The writer reserves codes only if the group gets smaller.
+
 On uploads and joins the writer collects the bounds while checking fields
 or packing the steps and marking repeated occurrences. Joins take ranges
 directly from lists that keep all rows. A block across two input lists
@@ -564,6 +573,9 @@ ends within a few hundredths of one when the flag is set. If the process ends me
 again, but after three times in a row none does ([joining.blood](joining.blood)): learning may be what it's killed for. Segments
 are joined all the same.
 The immutable model file belongs to the generation and all its segments.
+Before writing one, the index checks its decoding tables and takes a checksum of the entire file,
+header included. The first reader compares the bytes with that checksum from the manifest or log.
+Thus the checks of the tables survive a restart without the reader walking them again.
 
 A segment has a checksum of each 16 KB of it. The manifest and log keep the checksum of the segment's
 end, including those checksums, so opening the wrong file fails even when its number and size match.

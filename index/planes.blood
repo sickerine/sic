@@ -160,6 +160,26 @@ priv fn squeeze(x: u64, mask: u64) -> u64 {
     out
 }
 
+/// The same for eight numbers and masks at once.
+@inline(always)
+priv fn squeeze_eight(x: simd<u32, 8>, mask: simd<u32, 8>) -> simd<u32, 8> {
+    // Each bit moves down as many places as there are zeros below it, as in [[spread_eight]].
+    let (m, left, out) = (mask, ~mask << std.simd.u32x8.splat(1), x & mask)
+    for i in 0..5 {
+        let odd = left ^ (left << std.simd.u32x8.splat(1))
+        odd = odd ^ (odd << std.simd.u32x8.splat(2))
+        odd = odd ^ (odd << std.simd.u32x8.splat(4))
+        odd = odd ^ (odd << std.simd.u32x8.splat(8))
+        odd = odd ^ (odd << std.simd.u32x8.splat(16))
+        let (by, some) = (std.simd.u32x8.splat(1u32 << i.to_u32()), odd & m)
+        m = (m ^ some) | (some >> by)
+        let moved = out & some
+        out = (out ^ moved) | (moved >> by)
+        left = left & ~odd
+    }
+    out
+}
+
 /// Up to 64 bits from the bit `at` on.
 @inline(always)
 priv fn bits_at(b: [u8], at: u64, n: u64) -> u64 {
@@ -187,6 +207,24 @@ fn Stream.add(mut s: Stream, mut to: [u8], x: u64, k: u64) {
     s.word += 1
     s.held = if s.n == 0 { 0 } else { x >> (64 - s.n) }
     s.n = s.n + k - 64
+}
+
+/// Adds the bits of four words where their masks have ones.
+@inline(always)
+fn Stream.squeeze(mut s: Stream, mut to: [u8], bits: [u64; 4], masks: [u64; 4]) {
+    let (x, m) = ([0u8; 32], [0u8; 32])
+    for i in 0..4 {
+        std.bytes.store_u64_le_slice(mut x, i * 8, bits[i])
+        std.bytes.store_u64_le_slice(mut m, i * 8, masks[i])
+    }
+    let (halves, own) = ([0u32; 8], [0u32; 8])
+    for i in 0..8 { halves[i] = std.bytes.load_u32_le(x, i * 4); own[i] = std.bytes.load_u32_le(m, i * 4) }
+    std.simd.u32x8.store(squeeze_eight(std.simd.u32x8.from_array(halves), std.simd.u32x8.from_array(own)), mut x, 0)
+    for i in 0..4 {
+        let k: u64 = own[i * 2].popcount().to_u64()
+        let (low, high) = (std.bytes.load_u32_le(x, i * 8).to_u64(), std.bytes.load_u32_le(x, i * 8 + 4).to_u64())
+        s.add(mut to, low | (high << k), masks[i].popcount())
+    }
 }
 
 /// Writes the last ones.
@@ -730,13 +768,12 @@ fn Planes.tally(p: Planes, bits: [u8], g: u64, mut counts: Vec<u32>, l: u64 = 0)
     if some == 0 { return }
     // Going through all of them takes the same for any number of documents.
     if some * 24 < bits.len() * 8 {
+        let few: Vec<u64> = Vec.with_capacity<u64>(some)
         for i in 0..bits.len() / 8 {
             let x: u64 = word(bits, i)
-            while x != 0 {
-                counts[p.deeper(l, g * GROUP + i * 64 + x.trailing_zeros()).to_u64()] += 1
-                x &= x - 1
-            }
+            while x != 0 { few.push(g * GROUP + i * 64 + x.trailing_zeros()); x &= x - 1 }
         }
+        p.tally_few(move few, l, mut counts)
         return
     }
     if l == p.last {
@@ -752,14 +789,51 @@ fn Planes.tally(p: Planes, bits: [u8], g: u64, mut counts: Vec<u32>, l: u64 = 0)
     let next: Vec<u8> = Vec.filled<u8>((bits.len() * 8 + 255) / 128 * 16, 0)
     let stream = Stream.from(from & 127)
     let n: u64 = from & 127
-    for i in 0..bits.len() / 8 {
+    let (words, i) = (bits.len() / 8, 0u64)
+    while i + 4 <= words {
+        let (x, m) = ([0u64; 4], [0u64; 4])
+        for j in 0..4 {
+            x[j] = word(bits, i + j)
+            m[j] = p.passed(l, g * 2 + i + j)
+            n += m[j].popcount()
+        }
+        stream.squeeze(mut next, x, m)
+        i += 4
+    }
+    while i < words {
         let m: u64 = p.passed(l, g * 2 + i)
         stream.add(mut next, squeeze(word(bits, i), m), m.popcount())
         n += m.popcount()
+        i += 1
     }
     stream.end(mut next)
     next.truncate((n + 127) / 128 * 16)
     p.tally(next, from >> 7, mut counts, l + 1)
+}
+
+/// The same for a few entries of a layer, in order. Those that are in the next one are in order there too.
+priv fn Planes.tally_few(p: Planes, move few: Vec<u64>, first: u64, mut counts: Vec<u32>) {
+    let l: u64 = first
+    while l < p.last {
+        let y: Layer = p.layers[l]
+        // How many are in the next layer before the word `w`. The ranks say it for every eighth word, and from there it's added up.
+        let (n, w, before) = (0u64, std.u64.MAX, 0u64)
+        for i in 0..few.len() {
+            let e: u64 = few[i]
+            let x: u32 = p.code(l, e)
+            if x != y.top() { counts[y.base.to_u64() + x.to_u64()] += 1; continue }
+            if w >> 3 != e >> 9 {
+                w = (e >> 9) * 8
+                before = std.bytes.load_u32_le(p.bytes, y.ranks + (e >> 9) * 4).to_u64()
+            }
+            while w < e >> 6 { before += p.passed(l, w).popcount(); w += 1 }
+            few[n] = before + (p.passed(l, w) & low_bits(e & 63)).popcount()
+            n += 1
+        }
+        few.truncate(n)
+        l += 1
+    }
+    for e in few { counts[p.code(l, e).to_u64()] += 1 }
 }
 
 // ---- writing ----

@@ -26,6 +26,10 @@ sic.documents.write_lengths(lengths, mut table)
 - `Model.open(bytes: [u8]) -> Model` checks the model and borrows it. For a
   mapping use `Prepared.read(bytes: [u8]) -> Prepared` once, then
   `prepared.model(bytes: [u8]) -> Model` with the same immutable bytes on each read.
+- `checked_sum(bytes: [u8]) -> u64` checks the model and gives a checksum of
+  the entire file. Keep that result in the index's checked manifest. With
+  this sum only, `Prepared.reopen(bytes: [u8], sum: u64) -> Prepared`
+  compares the whole file without walking the same decoding tables again.
 - `model.encode(json: [u8], mut out: std.bytes.Bytes)` appends one record.
   Concatenate workers' bytes and lengths in the same order. Records can move
   between segments unchanged as long as they use the same model.

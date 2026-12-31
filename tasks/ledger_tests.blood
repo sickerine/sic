@@ -115,7 +115,7 @@ priv fn plain_page(all: [Plain], q: Query) -> (Vec<u32>, u64) {
 }
 
 /// All a queue shows, in one text.
-priv fn everything(l: Ledger) -> str needs { std.sys.Fs } fails { Error } {
+fn everything(l: Ledger) -> str needs { std.sys.Fs } fails { Error } {
     Shared.with_mutex(l.queue) { mut q =>
         let all = Query { limit: .Some(100_000) }
         "${q.page_of_tasks(all, Access {})?}\n${q.page_of_batches(all, Access {}, Present {})?}"
@@ -461,12 +461,16 @@ test "what an index committed counts with its own batch only" {
         {
             let l = Ledger.open("/log")?
             defer Ledger.close(move l)
-            // Killed between the commits and the batch.
             Shared.with_mutex(l.queue) { mut q =>
                 q.commits.add(7, [commit.clone()])
-                q.log_commits(false)?
+                let _ = q.begin([], 1, "")
             }
+            l.finish([], Effects {}, 2, object_of([]))?
         }
+        // Killed while the end of the batch was written, of which only the last part is missing.
+        let torn: Vec<u8> = std.sys.Fs.read("/log")?
+        for i in std.bytes.find(torn, 0, torn.len(), commit) + commit.len()..torn.len() { torn[i] = 0 }
+        std.sys.Fs.write("/log", torn)?
         {
             let l = Ledger.open("/log")?
             defer Ledger.close(move l)
@@ -671,11 +675,11 @@ priv layer Gated(gate: Shared<Mutex<Gate>>): std.sys.Fs needs { std.sys.Fs, std.
     ..
 }
 
-priv linear struct Sender { ledger: Ledger, gate: Shared<Mutex<Gate>>, name: str, count: u64 }
+priv linear struct Sender { ledger: Ledger, gate: Shared<Mutex<Gate>>, name: str, count: u64, opens: bool }
 
 /// Adds tasks one after the other, and notes which of them it was told are safe.
 priv fn Sender.run(move s: Sender) needs { std.sys.Fs, std.sys.Clock } {
-    let Sender { ledger, gate, name, count } = move s
+    let Sender { ledger, gate, name, count, .. } = move s
     provide { Gated(gate) } {
         for i in 0..count {
             let task = "<$name-$i>"
@@ -688,9 +692,18 @@ priv fn Sender.run(move s: Sender) needs { std.sys.Fs, std.sys.Clock } {
     Shared.release_mutex(move gate)
 }
 
-/// Starts a sender on a thread of its own.
-priv fn start(l: Ledger, gate: Shared<Mutex<Gate>>, name: str, count: u64, mut all: Vec<std.sys.Thread<()>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
-    let made = std.sys.Thread.spawn(Sender { ledger: l.share(), gate: gate.share(), name: name.clone(), count }, std.sys.Thread.Options {}, { move s => Sender.run(move s) })
+/// Lets the syncs end once the end of a batch is written.
+priv fn Sender.open_after_end(move s: Sender) needs { std.sys.Fs, std.sys.Clock } {
+    let Sender { ledger, gate, .. } = move s
+    while Shared.with_mutex(ledger.queue, { mut q => q.ended is .None }) { std.sys.Clock.sleep(std.time.millis(1)) }
+    Shared.with_mutex(gate) { mut g => g.open = std.u64.MAX }
+    Ledger.close(move ledger)
+    Shared.release_mutex(move gate)
+}
+
+/// Starts a sender on a thread of its own, or what lets the syncs end.
+priv fn start(l: Ledger, gate: Shared<Mutex<Gate>>, name: str, count: u64, mut all: Vec<std.sys.Thread<()>>, opens: bool = false) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let made = std.sys.Thread.spawn(Sender { ledger: l.share(), gate: gate.share(), name: name.clone(), count, opens }, std.sys.Thread.Options {}, { move s => if s.opens { Sender.open_after_end(move s) } else { Sender.run(move s) } })
     match move made {
         .Ok(t) => all.push_linear(move t)
         .Err(e) => {
@@ -793,6 +806,105 @@ test "nobody whose task is safe waits for the sync of others, and one sync is fo
         Shared.with_mutex(gate) { mut g => g.open += 1 }
         assert comes({ => Shared.with_mutex(gate) { mut g => g.safe.len() == 25 } })
         assert Shared.with_mutex(gate) { mut g => g.begun == before + 4 }
+    }
+}
+
+test "a batch that began on a task that isn't safe goes with it if the disk refuses that, whenever it does" {
+    let (first, second) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    first.push_str("a record of an index")
+    second.push_str("another one of a batch")
+    // Before the batch begins, before its end is written, after that, or when the worker itself makes the end safe.
+    for when in 0..4 { for mixed in [false, true] { for goes_on in [false, true] {
+        let gate: Shared<Mutex<Gate>> = Shared.new_mutex(Gate {})
+        defer Shared.release_mutex(move gate)
+        provide { std.sys.MemFs, std.sys.Clock.Test } {
+            provide { Gated(gate) } {
+                let l = Ledger.open("/log")?
+                defer Ledger.close(move l)
+                sync_dir("/log")?
+                Shared.with_mutex(l.queue) { mut q => q.commits.add(7, [first.clone()]) }
+                l.note { _ => [] }?
+                l.settle(written(l))?
+                let uids: Vec<u32> = []
+                if mixed { uids.push(l.add(.Some("<safe>"), []) { _, _ => Job.Do { work: .Dump } }?.0) }
+                let safe: Option<u32> = if mixed { .Some(uids[0]) } else { .None }
+                let (uid, n, _, _) = l.propose(.Some("<refused>"), []) { _, _ => Job.Do { work: .Dump } }?
+                uids.push(uid)
+                assert l.last_ready() == .Some((uid, safe))
+                let endings: Vec<Ending> = [Ending { uid: u, status: .Succeeded } for u in uids]
+                if when > 0 { Shared.with_mutex(l.queue) { mut q => { let _ = q.begin(uids, 1, "") } } }
+                if when > 1 { Shared.with_mutex(l.queue) { mut q => q.commits.add(7, [second.clone()]) } }
+                if when == 2 { Shared.with_mutex(l.queue) { mut q => q.ended = .Some(q.finish(endings, Effects {}, 2, object_of([]))?) } }
+                Shared.with_mutex(gate) { mut g => { g.fails = 1; g.most = 2 } }
+                if when == 3 { assert (try l.finish(endings, Effects {}, 2, object_of([]))) is .Err(_) } else { assert (try l.settle(n)) is .Err(_) }
+                Shared.with_mutex(gate) { mut g => g.fails = 0 }
+                if when == 0 { Shared.with_mutex(l.queue) { mut q => { let _ = q.begin(uids, 1, "") } } }
+                assert l.is_withdrawn() && Shared.with_mutex(l.queue) { mut q => q.log.left } == (when > 1)
+                // The disk is good again, but that doesn't bring the task back.
+                assert (try l.finish(endings, Effects {}, 2, object_of([]))) is .Err(_)
+                Shared.with_mutex(l.queue) { mut q =>
+                    q.commits.new.clear()
+                    q.abandon()
+                }
+                assert !l.is_withdrawn()
+                if goes_on {
+                    assert l.last_safe()? == safe
+                    if mixed {
+                        Shared.with_mutex(l.queue) { mut q => { let _ = q.begin([uids[0]], 3, "") } }
+                        l.finish([endings[0].clone()], Effects {}, 4, object_of([]))?
+                    }
+                    assert l.add(.Some("<next>"), []) { _, _ => Job.Do { work: .Dump } }?.0 > uid
+                }
+            }
+            let l = Ledger.open("/log")?
+            defer Ledger.close(move l)
+            let there: str = everything(l)?
+            assert !there.contains("<refused>") && there.contains("<safe>") == mixed && there.contains("<next>") == goes_on
+            Shared.with_mutex(l.queue) { mut q =>
+                let all: Vec<std.bytes.Bytes> = q.commits_of(7)?
+                assert all.len() == 1 && std.bytes.eq(all[0], first)
+                assert q.batches.len() == (if mixed && goes_on { 1 } else { 0 })
+            }
+        }
+    } } }
+}
+
+test "whoever sent a task that was refused is told only once the batch with it is given up, and holds up nobody until then" {
+    // The disk refuses it while the batch goes on, or once its end is written.
+    for ends in [false, true] {
+        let gate: Shared<Mutex<Gate>> = Shared.new_mutex(Gate {})
+        defer Shared.release_mutex(move gate)
+        provide { std.sys.Host, std.sys.Threads.Live } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move dir) }
+            let l = Ledger.open(dir.join("log"))?
+            defer Ledger.close(move l)
+            let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+            defer Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+            // However this ends, the thread mustn't wait for ever.
+            defer {
+                Shared.with_mutex(gate) { mut g => g.open = std.u64.MAX }
+                Shared.with_mutex(l.queue) { mut q => q.abandon() }
+            }
+            Shared.with_mutex(gate) { mut g => { g.open = g.begun; g.fails = 1; g.most = 2 } }
+            start(l, gate, "one", 1, mut threads)
+            assert comes({ => Shared.with_mutex(gate) { mut g => g.begun == g.open + 1 } })
+            let .Some((uid, safe)) = l.last_ready() else { fail internal("No task is open.") }
+            assert safe is .None
+            Shared.with_mutex(l.queue) { mut q => { let _ = q.begin([uid], 1, "") } }
+            if ends {
+                // The sync that fails is the sender's. The next one is good, but only makes safe that both are gone.
+                start(l, gate, "", 0, mut threads, true)
+                provide { Gated(gate) } { assert (try l.finish([Ending { uid, status: .Succeeded }], Effects {}, 2, object_of([]))) is .Err(x) && x.message == withdrawn().message }
+            } else { Shared.with_mutex(gate) { mut g => g.open = std.u64.MAX } }
+            assert comes({ => l.is_withdrawn() })
+            // Others can make theirs safe meanwhile.
+            let _ = l.add(.Some("<other>"), []) { _, _ => Job.Do { work: .Dump } }?
+            std.sys.Clock.sleep(std.time.millis(20))
+            assert Shared.with_mutex(gate) { mut g => g.refused.is_empty() && g.safe.is_empty() }
+            Shared.with_mutex(l.queue) { mut q => q.abandon() }
+            assert comes({ => Shared.with_mutex(gate) { mut g => g.refused.len() == 1 } })
+        }
     }
 }
 
@@ -1032,11 +1144,12 @@ test "the log refuses counts that cannot fit, even in a whole frame" {
             let b = std.bytes.Bytes.new()
             if kind == 0 {
                 b.push_byte(COMMITS)
-                b.push_byte(1)
+                b.push_u32_le(8)
                 b.push_u32_le(0)
                 b.push_u32_le(std.u32.MAX)
             } else {
                 b.push_byte(BATCH)
+                b.push_u32_le(0)
                 b.push_bytes(Vec.filled<u8>(41, 0))
                 b.push_u32_le(if kind == 1 { std.u32.MAX } else { 0 })
                 push_text(mut b, "{}")
@@ -1085,6 +1198,7 @@ test "a start refuses records, tasks and changes that it doesn't know" {
                 } else { b.push_u32_le(0) }
             } else if kind == 4 || kind >= 6 {
                 b.push_byte(BATCH)
+                b.push_u32_le(0)
                 b.push_bytes(Vec.filled<u8>(41, 0))
                 b.push_u32_le(0)
                 push_text(mut b, if kind == 4 { "{\"changes\":[{\"Later\":{\"uid\":\"x\"}}],\"swaps\":[],\"before\":0,\"forgotten\":[]}" } else { "" })
@@ -1102,9 +1216,11 @@ test "a start refuses records, tasks and changes that it doesn't know" {
                 if kind == 2 { b.push_u32_le(std.u32.MAX) } else { push_text(mut b, if kind == 3 { "{\"Later\":{\"uid\":\"x\"}}" } else { "{\"Drop" }) }
             }
             {
-                let log = Log.open("/log")?
-                defer Log.close(move log)
-                let _ = log.append(b)?
+                let l = Ledger.open("/log")?
+                defer Ledger.close(move l)
+                // Without its task the batch wouldn't be looked at.
+                if kind == 6 { let _ = l.add(.None, []) { _, _ => Job.Do { work: .Dump } }? }
+                Shared.with_mutex(l.queue) { mut q => { let _ = q.append(b)? } }
             }
             match try Ledger.open("/log") {
                 .Ok(l) => { Ledger.close(move l); assert false },

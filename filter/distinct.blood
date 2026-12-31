@@ -116,7 +116,7 @@ priv const A_VALUE: u64 = 150
 /// Numbers all values of the field if there are many seen ones already, so that a document only needs its places. That takes
 /// about as long as looking for this many did, and much less if `kept` has which values are in several segments. Finding that out may
 /// take [[LATE]] longer than there's time, as the next searches have it then. If that isn't enough only a search without an end tries again.
-fn Seen.count_all(mut x: Seen, s: sic.index.Snapshot, f: u16, kept: Option<view Numberings>) {
+fn Seen.count_all(mut x: Seen, s: sic.index.Snapshot, f: u16, kept: Option<view Numberings>, expected: u64 = 0) {
     let columns: Vec<sic.index.Column> = []
     let (ids, segments): (Vec<u64>, Vec<u64>) = ([], [])
     let all = 0u64
@@ -127,7 +127,7 @@ fn Seen.count_all(mut x: Seen, s: sic.index.Snapshot, f: u16, kept: Option<view 
         ids.push(s.column_id(i, f))
         segments.push(i)
     }
-    let worth = x.values.len() * (x.parts.len() + 2) * 10
+    let worth = std.num.max(expected, x.values.len()) * (x.parts.len() + 2) * 10
     if worth < all / 256 { return }
     if x.parts.len() > 1 {
         let (fit, tried) = (false, false)
@@ -213,15 +213,40 @@ fn Value.places(v: Value, c: sic.index.Column) -> (u32, u32) {
     }
 }
 
-/// Whether it's known without a look at each document that no two share a value of a field. That's so for a primary key of whole numbers
-/// that are small enough to be told apart. Texts can differ and still count as the same value.
-pub fn own_values(s: sic.index.Snapshot, field: str) -> bool {
-    if s.primary() != .Some(field.clone()) { return false }
+/// If every document has a single numeric key, different keys cannot be the same written number either.
+/// Fields with missing values, other types or nested paths still need the comparison on the original documents.
+pub fn numeric_groups(s: sic.index.Snapshot, field: str) -> bool {
+    if field.contains(".") { return false }
     let .Some(f) = value_field(s, field) else { return false }
-    let limit = 9007199254740992.0
+    for i in 0..s.segments() {
+        let part = s.segment(i)
+        let .Some(c) = open(part, f) else { return false }
+        if c.numbers != c.values || c.valued() != part.docs.to_u64() { return false }
+    }
+    true
+}
+
+/// Whether no two documents can share a value. Small numeric primary keys stay different even if the ranges of segments overlap.
+/// Otherwise every entry must have its own key and the ranges of successive columns must be disjoint.
+pub fn own_values(s: sic.index.Snapshot, field: str) -> bool {
+    let .Some(f) = value_field(s, field) else { return false }
+    if s.primary() == .Some(field.clone()) {
+        let limit = 9007199254740992.0
+        for i in 0..s.segments() {
+            let .Some(c) = open(s.segment(i), f) else { return false }
+            if c.numbers != c.values || c.past_number(-limit, true) != 0 || c.past_number(limit, false) != c.numbers { return false }
+        }
+        return true
+    }
+    let by = By { name: "", down: false, what: .Field { field: .Some(f) } }
+    let last = Value.none()
     for i in 0..s.segments() {
         let .Some(c) = open(s.segment(i), f) else { return false }
-        if c.numbers != c.values || c.past_number(-limit, true) != 0 || c.past_number(limit, false) != c.numbers { return false }
+        if c.values == 0 { continue }
+        if c.values.to_u64() != c.entries || c.numbers.to_u64() + c.texts() != c.entries { return false }
+        if s.segments() == 1 { return true }
+        if last.kind != .Nothing && by.compare(last, value_at(c, 0, mut sic.index.Reached.new())) != .Less { return false }
+        last = value_at(c, c.values - 1, mut sic.index.Reached.new())
     }
     true
 }
@@ -539,6 +564,84 @@ fn Seen.take_together(mut x: Seen, s: sic.index.Snapshot, field: u16, w: sic.ind
     }
 }
 
+/// Finishes a numbered page whose remaining documents each have one value. The page has already claimed its values.
+/// For facets keep the first other row in document order, so use segment order only where the two agree.
+/// The caller only needs the result from here on, so the later representatives need no list of document numbers.
+pub fn Seen.finish(mut x: Seen, s: sic.index.Snapshot, members: bool, most: u64, numbers: Option<view Numberings>, found: () -> Finder) -> Option<(u64, Option<Finder>)> {
+    let .Some(f) = x.field else { return .None }
+    if s.len() < MANY_DOCUMENTS || most < s.len() && most < x.bound(s) { return .None }
+    let values = 0u64
+    for i in 0..s.segments() {
+        if members && i > 0 && s.range(i - 1).1 >= s.range(i).0 { return .None }
+        let part = s.segment(i)
+        let .Some(c) = open(part, f) else { return .None }
+        if c.valued() != part.docs.to_u64() { return .None }
+        values += c.values.to_u64()
+    }
+    if values < MANY_DOCUMENTS { return .None }
+    let matches = found()
+    if !members && s.segments() == 1 && s.segment(0).removed_rows == 0 && matches.known(s) is .All {
+        let .Some(c) = open(s.segment(0), f) else { return .None }
+        return .Some((c.numbers.to_u64() + c.texts(), .None))
+    }
+    if x.bits.is_empty() {
+        x.count_all(s, f, numbers, matches.estimate(s))
+        if x.bits.is_empty() { return .None }
+    }
+    let (room, run, total) = (Room.new(), Vec.new<u8>(), x.docs.len())
+    let selected: Vec<Vec<u64>> = []
+    for i in 0..s.segments() {
+        let part = s.segment(i)
+        let .Some(c) = open(part, f) else { return .None }
+        let rows = part.docs.to_u64()
+        let winners: Vec<u64> = if members { Vec.filled<u64>((rows + 63) / 64, 0) } else { [] }
+        for block in 0..(rows + 65535) / 65536 {
+            let from = block * 65536
+            let area = Rows { from: from.to_u32(), first: from.to_u32(), end: std.num.min(from + 65536, rows).to_u32() }
+            if matches.run_of(part, i, area, mut room, mut run) == 0 { continue }
+            total += x.first_rows(i, c, from, run, mut winners)
+        }
+        if members { selected.push(move winners) }
+    }
+    if !members { return .Some((total, .None)) }
+    for d in x.docs {
+        if s.row(d) is .Some((i, row)) { selected[i][(row >> 6).to_u64()] |= 1u64 << (row & 63) }
+    }
+    .Some((total, .Some(Finder.marked(move selected))))
+}
+
+/// Read each packed block at most once. A sparse block costs less a row at a time.
+priv fn Seen.first_rows(mut x: Seen, i: u64, c: sic.index.Column, from: u64, run: [u8], mut winners: Vec<u64>) -> u64 {
+    let (places, total) = ([0u32; 128], 0u64)
+    for group in 0..run.len() / 16 {
+        let a = std.bytes.load_u64_le(run, group * 16)
+        let b = std.bytes.load_u64_le(run, group * 16 + 8)
+        if (a | b) == 0 { continue }
+        let base = from + group * 128
+        let dense = a.popcount() + b.popcount() >= 8
+        if dense { c.unpack(base, mut places) }
+        for side in 0..2u64 {
+            let left = if side == 0 { a } else { b }
+            let fresh = 0u64
+            while left != 0 {
+                let at = left.trailing_zeros()
+                left &= left - 1
+                let row = at + side * 64
+                let p = if dense { places[row] } else { c.entry(base + row) }
+                let k = x.id(i, c, p)
+                let mark = 1u64 << (k & 63)
+                let old = x.bits[k >> 6]
+                if old & mark != 0 { continue }
+                x.bits[k >> 6] = old | mark
+                fresh |= 1u64 << at
+            }
+            total += fresh.popcount()
+            if !winners.is_empty() && fresh != 0 { winners[(base >> 6) + side] = fresh }
+        }
+    }
+    total
+}
+
 /// Finds the documents that have any value but the seen ones, of a field in which none has several.
 priv fn Seen.open_values(mut x: Seen, s: sic.index.Snapshot) -> Finder {
     let out = Finder.of(s, [])
@@ -565,6 +668,7 @@ priv const SCATTERED: u64 = 64
 /// already counts too. A look at the first ones finds most values, and only a few documents have one of the others. `total` is how many
 /// are found in all.
 pub fn Seen.count(mut x: Seen, s: sic.index.Snapshot, found: Finder, total: u64, numbers: Option<view Numberings> = .None) -> u64 needs { std.tasks.Tasks } {
+    if (x.finish(s, false, std.u64.MAX, numbers) { => found.clone() }) is .Some((n, _)) { return n }
     let (room, bits, all, kept) = (Room.new(), Vec.new<u64>(), Vec.new<u64>(), Vec.new<u32>())
     // Reading what a few documents have takes less than going through the column.
     if total <= s.len() / SCATTERED {
@@ -608,6 +712,17 @@ fn Sort.unlike(x: Sort, s: sic.index.Snapshot, found: Finder, field: str, w: Pag
     // What's found, how it's asked for later on, whether nothing else is left, and whether time ended it.
     let (all, over, cut) = (found.clone(), false, false)
     if x.rules.is_empty() {
+        // With a clean single column the dictionary alone gives the count. Otherwise keep the first rows for later pages.
+        if w.whole && !w.in_order && w.until == std.u64.MAX && most >= s.len() && s.len() >= MANY_DOCUMENTS &&
+            (w.members || s.segments() != 1 || s.segment(0).removed_rows != 0) && found.known(s) is .All &&
+            numbers is .Some(k) && seen.field is .Some(f) {
+            if k.first_groups(s, f, w) is .Some(answer) { return answer }
+            if (seen.finish(s, true, most, numbers) { => found.clone() }) is .Some((_, .Some(rows))) {
+                let answer = rows.group_page(s, w)
+                k.keep_groups(s, f, move rows)
+                return answer
+            }
+        }
         // Nothing is sorted, and then time doesn't end it.
         seen.take(s, found, 0, if w.in_order { s.len() } else { end }, mut kept, numbers)
     } else {
@@ -624,6 +739,14 @@ fn Sort.unlike(x: Sort, s: sic.index.Snapshot, found: Finder, field: str, w: Pag
     }
     let docs: Vec<u32> = if kept.len() <= offset { [] } else { kept.slice(offset, std.num.min(kept.len(), end)) }
     if !cut && !over && w.whole && !w.in_order && kept.len() < most {
+        // Sorting can change the representatives but not how many of these single-valued groups there are.
+        if w.until == std.u64.MAX && !w.members && !x.rules.is_empty() && found.known(s) is .All && numbers is .Some(k) && seen.field is .Some(f) {
+            let count = Page { rules: [], offset: 0, limit: 0, most, members: false }
+            if k.first_groups(s, f, count) is .Some(answer) { return Listed { docs, nearest: [], total: answer.total, found: .None } }
+        }
+        if w.until == std.u64.MAX && (seen.finish(s, w.members, most, numbers) { => found.clone() }) is .Some((total, which)) {
+            return Listed { docs, nearest: [], total, found: which }
+        }
         let rest = seen.others(s, all).without(Finder.of(s, kept))
         cut = !seen.take_until(s, rest, 0, most, w.until, mut kept, numbers)
     }
