@@ -1,0 +1,137 @@
+"""Compare two builds on one index and collect the rankings from ordinary /search."""
+from contextlib import ExitStack
+import glob, json, os, random, struct, sys, tempfile
+from pathlib import Path
+import numpy as np
+from bench import create, processes, settle, start, stop
+from count import opened
+import ordinary_inputs as o
+import retrieval as r
+import unseen, buyers, judged
+
+out = Path("found")
+out.mkdir(exist_ok=True)
+root = Path(__file__).resolve().parent
+name = sys.argv[1]
+versions = json.loads(Path("programs/versions.json").read_text())
+
+
+def corpus():
+    if name == "papers":
+        o.papers("papers")
+        return sorted(Path("papers").glob("*.ndjson")), o.SETTINGS, o.WANT, None
+    if name == "buyers":
+        people = json.load(open("shop/questions-100000.json"))
+        assert len(people) >= 5000
+        return ["shop/products-100000.ndjson"], o.PLAN["settings"], 100000, people
+    if name == "us":
+        sys.argv[1:] = ["shop", "100000"]
+        buyers.prepare.main(buyers.make)
+        rows = [(key, q, {int(k): {"E": 1, "S": .1, "C": .01, "I": 0}[v] for k, v in g.items()}, [])
+                for key, q, g, _ in json.load(open(out / "us.json"))]
+        return ["shop.ndjson"], {"searchableAttributes": buyers.FIELDS}, buyers.SIZE, rows
+    settings = {"searchableAttributes": ["title", "text"]}
+    if name in unseen.SOURCES:
+        file, size, rows = unseen.inputs(name)
+        settings["pagination"] = {"maxTotalHits": size}
+    else:
+        assert f"{name} {judged.fingerprint(name)}" in (root / "judged.sha256").read_text().splitlines()
+        s = r.load(name)
+        size, file = len(s["ids"]), "feed.ndjson"
+        r.feed(r.Sic("words", "."), name, file)
+        rows = [(k, q, grades, [] if skip is None else [skip]) for k, q, grades, skip in
+                zip(s["qid"], s["query"], s["judged"], s["skip"])]
+    return [file], settings, size, rows
+
+
+def query(c, body, sample=lambda: []):
+    sent = json.dumps(body)
+    before = sample()
+    a = c.ask("POST", "/indexes/docs/search", sent)
+    work = [x-y for x, y in zip(sample(), before)]
+    assert a["processingTimeMs"] < 60000, body
+    ids = [str(h["id"]) for h in a["hits"]]
+    assert len(ids) == len(set(ids))
+    return ids, a.get("estimatedTotalHits", a.get("totalHits")), work
+
+
+def relevance(c, rows):
+    results = []
+    for key, text, grades, skip in rows:
+        requested = 100 + len(skip)
+        ids, total, _ = query(c, {"q": text, "limit": requested, "attributesToRetrieve": ["id"]})
+        assert len(ids) == min(requested, total), (key, len(ids), total)
+        found = [int(i) for i in ids if int(i) not in skip][:100]
+        def dcg(values):
+            import math
+            return sum(x/math.log2(i+2) for i, x in enumerate(values[:10]))
+        ideal = dcg(sorted(grades.values(), reverse=True))
+        score = 100*dcg([grades.get(i, 0) for i in found])/ideal if ideal else 0
+        results.append([str(key), found, total, score])
+    print(name, len(rows), np.mean([a[-1] for a in results]), flush=True)
+    json.dump(dict(versions=versions, rows=results), open(out / f"score-{name}.json", "w"))
+
+
+def ordinary(c, p, data, build, turn):
+    if name == "papers":
+        typed = [dict(q=t) for t in json.load(open(root/"ordinary/typed.json"))]
+        usual = [b for _, b in json.load(open(root/"ordinary/usual.json"))]
+        batches = [("typed", typed), ("usual", usual)]
+    else:
+        batches = [(name, [{"q": x["text"]} for x in data[:5000]])]
+    tasks = [int(os.path.basename(t)) for pid in processes(p) for t in glob.glob(f"/proc/{pid}/task/*")]
+    with ExitStack() as stack:
+        def counter(event, tid):
+            fd = opened(event, True, tid)
+            stack.callback(os.close, fd)
+            return fd
+        fds = [[counter(e, tid) for tid in tasks] for e in (1, 0)]
+        def sample():
+            return [sum(struct.unpack("Q", os.read(fd, 8))[0] for fd in group) for group in fds]
+        for kind, batch in batches:
+            data = [None]*len(batch)
+            order = list(range(len(batch)))
+            random.Random(turn).shuffle(order)
+            for i in order:
+                body = {**batch[i], "attributesToRetrieve": ["id", "title"]}
+                if not body.get('q') or set(body)&{"boolean","matchingStrategy","sort","distinct","hybrid","vector","offset","page","limit"}:
+                    continue
+                plain = {k:v for k,v in body.items() if k!="facets"}
+                cut = query(c,{**plain,"limit":26},sample)
+                if cut[0] or cut[1] not in (997,998):continue
+                stages = {"route":cut, "last":query(c,{**body,"matchingStrategy":"last"},sample)}
+                limits=[21,22,23,24,20]
+                random.Random(turn*1777+i).shuffle(limits)
+                for limit in limits:
+                    stages[str(limit)] = query(c,{**plain,"limit":limit},sample)
+                if "facets" in body: stages["facets"]=query(c,body,sample)
+                data[i]=stages
+            print(build,turn,kind,len(data),sum(x is not None for x in data),flush=True)
+            json.dump(dict(versions=versions,rows=data),open(out/f"{kind}-split-{turn}.json","w"))
+
+
+files, settings, size, rows = corpus()
+with tempfile.TemporaryDirectory() as folder:
+    def launch(build):
+        return start(str(Path("programs", build).resolve()), folder)
+    p, c, _ = launch("new")
+    try:
+        create(c, {**settings, "searchCutoffMs":60000})
+        for file in files:
+            with open(file, "rb") as f:
+                while chunk := f.read(32<<20):
+                    c.wait(c.ask("POST", "/indexes/docs/documents", chunk+f.readline(), "application/x-ndjson")["taskUid"])
+        settle(p, c)
+        assert c.ask("GET","/indexes/docs/stats")["numberOfDocuments"] == size
+        if name not in ("buyers", "papers"):
+            relevance(c, rows)
+    finally:
+        stop(p)
+    if name in ("buyers","papers"):
+        for turn in range(3):
+            p,c,_ = launch("new")
+            try:
+                settle(p,c)
+                ordinary(c,p,rows,"new",turn)
+            finally:
+                stop(p)
