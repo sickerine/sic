@@ -153,6 +153,12 @@ fn Counts.at(x: Counts, c: sic.index.Column, p: u32, mut w: sic.index.Walk) -> u
     }
 }
 
+/// Whether it's in any document. That's known without reading the value if none with it has been removed.
+fn Counts.has(x: Counts, c: sic.index.Column, p: u32, mut w: sic.index.Walk) -> bool {
+    if x is .Whole(removed) { if removed.view().at(c, p, mut w) == 0 { return true } }
+    x.at(c, p, mut w) > 0
+}
+
 /// The same for the value a walk is at.
 fn Counts.of(x: Counts, c: sic.index.Column, w: sic.index.Walk) -> u64 {
     if x is .Whole(removed) { if removed.view() is .Some { places, .. } { if places.is_empty() { return w.count.to_u64() } } }
@@ -331,21 +337,28 @@ fn Rules.count_in<C: Documents + std.Shareable>(r: Rules, s: sic.index.Snapshot,
 }
 
 fn count_wanted<C: Documents + std.Shareable>(s: sic.index.Snapshot, faceting: Faceting, wanted: [Wanted], found: C, known: Known, kept: Numberings, uid: str, limits: Bounds) -> Vec<Facet> needs { std.tasks.Tasks } {
-    let whole = known is .All && !wanted.any({ w => w.order != .Alpha })
-    if whole {
-        let gone: Vec<Gone> = []
-        defer gone.drain_with { move x => Gone.release(move x) }
-        // The first values are enough, so there's no need to count all.
-        if kept.gone(s, uid, [w.field for w in wanted], limits.at_once, mut gone) {
-            return [{
-                let columns = columns_of(s, wanted[i].field)
-                facet(s, kept, uid, wanted[i], columns, gone[i].first_counts(s, columns, if s.len() <= 3000 { std.u64.MAX } else { faceting.most }), s.len(), faceting.most, found, limits)
-            } for i in 0..wanted.len()]
-        }
-    }
+    // The first values are enough, so there's no need to count all. And how frequent each is may be known already.
+    let whole = [known is .All && (w.order == .Alpha || knows_counts(s, kept, uid, w, columns_of(s, w.field), limits)) for w in wanted]
+    let gone: Vec<Gone> = []
+    defer gone.drain_with { move x => Gone.release(move x) }
+    let ready = kept.gone(s, uid, [wanted[i].field for i in 0..wanted.len() if whole[i]], limits.at_once, mut gone)
     // Until it's known what to take off, counting all takes less than reading very many removed rows.
-    let (counts, total) = counted(s, wanted, faceting.most, found, if whole { Known.Nothing } else { known }, limits.roomy, limits.batch)
-    [facet(s, kept, uid, wanted[i], columns_of(s, wanted[i].field), counts[i], total, faceting.most, found, limits) for i in 0..wanted.len()]
+    let others = [wanted[i].clone() for i in 0..wanted.len() if !(whole[i] && ready)]
+    let (counts, some) = counted(s, others, faceting.most, found, if known is .All { Known.Nothing } else { known }, limits.roomy, limits.batch)
+    let total = if known is .All { s.len() } else { some }
+    let (out, next, at) = (Vec.with_capacity<Facet>(wanted.len()), 0u64, 0u64)
+    for i in 0..wanted.len() {
+        let columns = columns_of(s, wanted[i].field)
+        if whole[i] && ready {
+            let most = if wanted[i].order != .Alpha || total <= 3000 { std.u64.MAX } else { faceting.most }
+            out.push(facet(s, kept, uid, wanted[i], columns, gone[at].first_counts(s, columns, most), total, faceting.most, found, limits))
+            at += 1
+            continue
+        }
+        out.push(facet(s, kept, uid, wanted[i], columns, counts[next], total, faceting.most, found, limits))
+        next += 1
+    }
+    out
 }
 
 /// The columns a field has, one for each segment that has it.
@@ -1028,7 +1041,7 @@ fn facet<C: Documents + std.Shareable>(s: sic.index.Snapshot, kept: Numberings, 
         let counted = w.order != .Alpha && !(whole_sample && !numbers)
         let large = counts.is_empty() && !columns.is_empty() && w.order == .Count
         let v = if large { in_batches(s, kept, uid, w, columns, numbers, left, found, limits, mut out.range) }
-            else if counted { frequent_first(s, kept, uid, w, columns, counts, numbers, left, found, limits) } else { gather(columns, counts, numbers, if w.order == .Alpha && !(few && numbers) { left } else { std.u64.MAX }) }
+            else if counted { frequent_first(s, kept, uid, w, columns, counts, numbers, left, found, limits) } else { first_values(s, kept, uid, w, columns, counts, numbers, if w.order == .Alpha && !(few && numbers) { left } else { std.u64.MAX }, limits) }
         if numbers && !large { out.range = range(columns, counts) }
         let named = names(s, columns, numbers, v, found)
         // Here they go by how they're written.
@@ -1088,6 +1101,9 @@ fn names<C: Documents + std.Shareable>(s: sic.index.Snapshot, columns: [Open], n
     out
 }
 
+/// To read more texts of a column than this it's worth getting ready for it, see [[sic.index.Column.hurry]].
+priv const HURRIED: u64 = 400
+
 /// The least and the greatest of the ways in which each value is written in its places.
 fn spellings(columns: [Open], numbers: bool, v: Values) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = [("", "") for _ in v.list]
@@ -1098,15 +1114,19 @@ fn spellings(columns: [Open], numbers: bool, v: Values) -> Vec<(str, str)> {
         for j in f.from..(if numbers { f.from + 1 } else { f.to }) { let (c, p) = v.at[j.to_u64()]; all.push(((c.to_u64() << 32) | p.to_u64(), i.to_u32())) }
     }
     all.sort_unstable()
-    // How many there are of each column.
-    let often = Vec.filled<u64>(columns.len(), 0)
-    for x in all { often[x.0 >> 32] += 1 }
+    // How many texts of each column are read for them, with those that are passed on the way.
+    let (reads, before) = (Vec.filled<u64>(columns.len(), 0), std.u64.MAX)
+    for (at, _) in all {
+        let (c, p) = (at >> 32, at & 0xffff_ffff)
+        if !numbers { reads[c] += std.num.min(columns[c].column.reads_to(p.to_u32()), if before >> 32 == c { p - (before & 0xffff_ffff) } else { std.u64.MAX }) }
+        before = at
+    }
     let (w, last) = (sic.index.Walk.none(), std.u64.MAX)
     for (at, i) in all {
         let (c, i) = (at >> 32, i.to_u64())
         if c != last {
             w = sic.index.Walk.none()
-            if often[c] > 100 { columns[c].column.hurry(mut w) }
+            if reads[c] > HURRIED { columns[c].column.hurry(mut w) }
             last = c
         }
         columns[c].column.go(mut w, (at & 0xffff_ffff).to_u32())
@@ -1125,75 +1145,99 @@ fn spellings(columns: [Open], numbers: bool, v: Values) -> Vec<(str, str)> {
 /// Names those of the values that are written in several ways as the first document found with one has it.
 fn name_varied<C: Documents + std.Shareable>(s: sic.index.Snapshot, columns: [Open], v: Values, varied: [u64], found: C, mut out: Vec<(str, u64)>) {
     if varied.is_empty() { return }
-    let open: Vec<(u64, Found)> = [(i, v.list[i]) for i in varied]
-    // Look for the first documents.
-    let places: Vec<Vec<(u32, u32)>> = [Vec.new<(u32, u32)>() for _ in columns]
-    let whose: std.Map<u64, u64> = std.Map.new()
-    for i in 0..open.len() {
-        for j in open[i].1.from..open[i].1.to {
-            let (c, p) = v.at[j.to_u64()]
-            places[c.to_u64()].push((p, p + 1))
-            whose.insert((c.to_u64() << 32) | p.to_u64(), i)
-        }
-    }
-    let first: Vec<u32> = Vec.filled<u32>(open.len(), std.u32.MAX)
-    let left = open.len()
-    each_row(s, columns, move places, found) { c, row, doc =>
-        let column = columns[c].column
-        let (from, to) = column.of(row)
-        for e in from..to {
-            let p = column.entry(e)
-            let i: Option<u64> = try whose.get((c << 32) | p.to_u64())
-            let .Some(i) = i else { continue }
-            if first[i] == std.u32.MAX { left -= 1 }
-            if doc < first[i] {
-                first[i] = doc
-                out[open[i].0].0 = std.text.from_utf8_lossy(column.walk(p).text)
-            }
-        }
-        left > 0
+    let first = first_spellings(s, columns, [[v.at[j.to_u64()] for j in v.list[i].from..v.list[i].to] for i in varied], found)
+    for i in 0..varied.len() { if first[i] is .Some((c, p)) { out[varied[i]].0 = std.text.from_utf8_lossy(columns[c.to_u64()].column.walk(p).text) } }
+}
+
+/// What's known of the first documents: their numbers and the column and place each has.
+struct Firsts { docs: Vec<u32>, at: Vec<Option<(u32, u32)>> }
+
+/// Looks at the values of a row that are among those in `left`, by place, and puts them into `met`.
+fn Firsts.see(mut x: Firsts, c: sic.index.Column, j: u64, row: u32, doc: u32, left: [(u32, u32)], mut met: Vec<u32>) {
+    let (from, to) = c.of(row)
+    for e in from..to {
+        let p = c.entry(e)
+        let (a, b) = (0u64, left.len())
+        while a < b { let mid = (a + b) / 2; if left[mid].0 < p { a = mid + 1 } else { b = mid } }
+        if a == left.len() || left[a].0 != p { continue }
+        let i = left[a].1
+        if doc < x.docs[i.to_u64()] { x.docs[i.to_u64()] = doc; x.at[i.to_u64()] = .Some((j.to_u32(), p)) }
+        if !met.contains(i) { met.push(i) }
     }
 }
 
-/// Goes through the documents found that have one of the places in a column, by column, row and number.
-/// It stops after a window whose last one was answered with false. If few were found it visits all of them.
-fn each_row<C: Documents + std.Shareable>(s: sic.index.Snapshot, columns: [Open], move places: Vec<Vec<(u32, u32)>>, found: C, visit: (u64, u32, u32) -> bool) {
+/// After so many rows with one of the values, those that were met are no longer looked for in this window. Finding the rows of the others
+/// again takes about as long.
+priv const ROWS: u64 = 256
+
+/// Of each value, which has these columns and places, the one that the first document found with any of them has.
+fn first_spellings<C: Documents + std.Shareable>(s: sic.index.Snapshot, columns: [Open], values: [Vec<(u32, u32)>], found: C) -> Vec<Option<(u32, u32)>> {
+    let x = Firsts { docs: Vec.filled<u32>(values.len(), std.u32.MAX), at: [.None for _ in values] }
+    // The places that are still looked for in each column, with their values.
+    let left: Vec<Vec<(u32, u32)>> = [Vec.new<(u32, u32)>() for _ in columns]
+    for i in 0..values.len() { for (c, p) in values[i] { left[c.to_u64()].push((p, i.to_u32())) } }
+    for j in 0..left.len() { left[j].sort_unstable() }
+    let met: Vec<u32> = []
     if found.known(s) is .Few(all) {
         for j in 0..columns.len() {
-            if places[j].is_empty() { continue }
+            if left[j].is_empty() { continue }
             let segment = s.segment(columns[j].segment)
-            for row in rows_of(s, columns[j].segment, all) { let _ = visit(j, row, segment.global(row)) }
+            for row in rows_of(s, columns[j].segment, all) { x.see(columns[j].column, j, row, segment.global(row), left[j], mut met) }
         }
-        return
+        return x.at
     }
-    let choices: Vec<sic.index.Choice> = []
-    for i in 0..columns.len() { choices.push(columns[i].column.choose(places[i].clone())) }
+    let choices: Vec<Option<sic.index.Choice>> = [.None for _ in columns]
     let room = sic.index.Room.new()
     let (bits, run, some) = (Vec.new<u64>(), Vec.new<u8>(), Vec.new<u8>())
     for i in 0..s.windows() {
         let w = sic.index.Window.new(i)
-        let (asked, more) = (false, true)
+        let (asked, none) = (false, false)
         for j in 0..columns.len() {
+            if none { break }
+            if left[j].is_empty() { continue }
             let .Some(rows) = rows_in(s, columns[j].segment, w) else { continue }
-            let segment = s.segment(columns[j].segment)
-            some.clear()
-            for _ in 0..sic.index.run_size(rows.len()) { some.push(0) }
-            columns[j].column.mark(choices[j], rows.from, rows.len(), mut room, mut some)
-            if is_zero(some) { continue }
-            if !asked && !found.window(s, w, mut bits) { break }
-            asked = true
-            rows.of_documents(segment, bits, w, mut run)
-            for k in 0..run.len() / 8 {
-                let x = std.bytes.load_u64_le(run, k * 8) & std.bytes.load_u64_le(some, k * 8)
-                while x != 0 {
-                    let row = rows.from + (k * 64 + x.trailing_zeros()).to_u32()
-                    more = visit(j, row, segment.global(row))
-                    x &= x - 1
+            let (segment, c) = (s.segment(columns[j].segment), columns[j].column)
+            // Rows before `next` have been looked at.
+            let (next, ready) = (0u64, false)
+            while !left[j].is_empty() {
+                if choices[j] is .None { choices[j] = .Some(c.choose([(p.0, p.0 + 1) for p in left[j]])) }
+                some.clear()
+                for _ in 0..sic.index.run_size(rows.len()) { some.push(0) }
+                if choices[j] is .Some(choice) { c.mark(choice, rows.from, rows.len(), mut room, mut some) }
+                if is_zero(some) { break }
+                if !asked && !found.window(s, w, mut bits) { none = true; break }
+                asked = true
+                if !ready { rows.of_documents(segment, bits, w, mut run); ready = true }
+                met.clear()
+                let (seen, k) = (0u64, next / 64)
+                next = std.u64.MAX
+                while k < run.len() / 8 && next == std.u64.MAX {
+                    let b = std.bytes.load_u64_le(run, k * 8) & std.bytes.load_u64_le(some, k * 8)
+                    while b != 0 {
+                        let row = k * 64 + b.trailing_zeros()
+                        x.see(c, j, rows.from + row.to_u32(), segment.global(rows.from + row.to_u32()), left[j], mut met)
+                        b &= b - 1
+                        seen += 1
+                        if seen >= ROWS && !met.is_empty() { next = row + 1; break }
+                    }
+                    k += 1
                 }
+                // Later rows of a column have later documents.
+                if !met.is_empty() { left[j].retain { p => !met.contains(p.1) }; choices[j] = .None }
+                if next == std.u64.MAX { break }
             }
         }
-        if !more { return }
+        // And so have later windows.
+        let more = false
+        for j in 0..left.len() {
+            let n = left[j].len()
+            left[j].retain { p => x.docs[p.1.to_u64()] == std.u32.MAX }
+            if left[j].len() < n { choices[j] = .None }
+            more = more || !left[j].is_empty()
+        }
+        if !more { break }
     }
+    x.at
 }
 
 // ---- by count ----
@@ -1209,21 +1253,34 @@ fn by_count<C: Documents + std.Shareable>(s: sic.index.Snapshot, columns: [Open]
     let least = least_of([f.count for f in v.list], most)
     let levels = if tree is .Some(t) { levels_of(t.size, numbers) } else { 0 }
     let some = at_least(v, least)
-    if tree is .Some(t) { settle(s, columns, numbers, t, levels, v, mut some, found) }
+    if tree is .Some(t) { settle(s, columns, numbers, t, levels, .Listed(v.list.view_of()), mut some, found) }
+    v.list = [v.list[i.to_u64()] for i in most_by_level(move some, least, levels, most)]
+}
+
+/// The `most` first of some values, of which `least` is the lowest count.
+fn most_by_level(move some: Vec<Tied>, least: u64, levels: u32, most: u64) -> Vec<u32> {
     // Very many can be just as frequent as the last one, so those aren't sorted.
     let more = [x for x in some if x.count > least]
     more.sort_unstable_by { a, b => if a.count != b.count { b.count.cmp(a.count) } else if a.level != b.level { a.level.cmp(b.level) } else { b.value.cmp(a.value) } }
-    let list = [v.list[x.value.to_u64()] for x in more]
+    let list = [x.value for x in more]
     for level in 0..levels + 1 {
         let i = some.len()
         while i > 0 && list.len() < most {
             i -= 1
-            if some[i].count == least && some[i].level == level { list.push(v.list[some[i].value.to_u64()]) }
+            if some[i].count == least && some[i].level == level { list.push(some[i].value) }
         }
     }
     list.truncate(most)
-    v.list = move list
+    list
 }
+
+/// How frequent the values are that were found: a list of them, or a table by their numbers.
+enum Among {
+    Listed([Found])
+    Ranks([u32])
+}
+
+fn Among.rank(x: Among, value: u32) -> u32 { match x { .Listed(list) => list[value.to_u64()].rank, .Ranks(_) => value } }
 
 /// A value, and the highest level at which its group has no other documents.
 @derive(Copy)
@@ -1251,7 +1308,7 @@ fn subtract(c: sic.index.Column, mut counts: Vec<u32>) {
 }
 
 /// Works out the levels of the values that others have the same count as.
-fn settle<C: Documents + std.Shareable>(s: sic.index.Snapshot, columns: [Open], numbers: bool, t: Numbers, levels: u32, v: Values, mut some: Vec<Tied>, found: C) needs { std.tasks.Tasks } {
+fn settle<C: Documents + std.Shareable>(s: sic.index.Snapshot, columns: [Open], numbers: bool, t: Numbers, levels: u32, all: Among, mut some: Vec<Tied>, found: C) needs { std.tasks.Tasks } {
     let several = columns.any({ c => c.column.several() })
     // Those whose groups had no other documents up to the last level.
     let left = tied(some)
@@ -1260,25 +1317,32 @@ fn settle<C: Documents + std.Shareable>(s: sic.index.Snapshot, columns: [Open], 
         let k = level * 2
         // How many values of a group were found, and in how many documents the most frequent one is.
         let (values, great) = (Vec.filled<u32>((t.size >> k) + 1, 0), Vec.filled<u64>((t.size >> k) + 1, 0))
-        for f in v.list {
-            let g = (f.rank >> k).to_u64()
-            values[g] += 1
-            if f.count > great[g] { great[g] = f.count }
+        match all {
+            .Listed(list) => for f in list {
+                let g = (f.rank >> k).to_u64()
+                values[g] += 1
+                if f.count > great[g] { great[g] = f.count }
+            }
+            .Ranks(table) => for i in 0..table.len() {
+                if table[i] == 0 { continue }
+                values[i >> k] += 1
+                if table[i].to_u64() > great[i >> k] { great[i >> k] = table[i].to_u64() }
+            }
         }
         let (alone, maybe) = (Vec.new<u32>(), Vec.new<u32>())
         for i in left {
-            let g = (v.list[some[i.to_u64()].value.to_u64()].rank >> k).to_u64()
+            let g = (all.rank(some[i.to_u64()].value) >> k).to_u64()
             if values[g] == 1 { alone.push(i) } else if several && great[g] == some[i.to_u64()].count { maybe.push(i) }
         }
         if !maybe.is_empty() {
             // The groups to be counted get numbers from 1 on.
             let (groups, n) = (Vec.filled<u32>((t.size >> k) + 1, 0), 0u32)
-            for i in maybe { groups[(v.list[some[i.to_u64()].value.to_u64()].rank >> k).to_u64()] = 1 }
+            for i in maybe { groups[(all.rank(some[i.to_u64()].value) >> k).to_u64()] = 1 }
             for g in mut groups { if g == 1 { n += 1; g = n } }
             let documents = count_groups(s, columns, numbers, t, k, groups, n, found)
             for i in maybe {
                 let x = some[i.to_u64()]
-                if documents[groups[(v.list[x.value.to_u64()].rank >> k).to_u64()].to_u64()].to_u64() == x.count { alone.push(i) }
+                if documents[groups[(all.rank(x.value) >> k).to_u64()].to_u64()].to_u64() == x.count { alone.push(i) }
             }
         }
         for i in alone { some[i.to_u64()].level = level }

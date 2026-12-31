@@ -12,6 +12,11 @@ priv const ROOMY: u64 = 32 << 20
 priv const NUMBERED: u64 = 1 << 20
 priv const AT_ONCE: u64 = 1 << 16
 
+/// The first values of a field are put together by number if this many columns or more have it, and they have at most so many places each on
+/// average. With fewer columns reading them is as fast, and with more places few of them are read.
+priv const JOINED: u64 = 16
+priv const FEW_EACH: u64 = 512
+
 /// A segment is large if it has at least one of so many of all documents.
 priv const LARGE: u64 = 32
 
@@ -78,7 +83,7 @@ fn frequent_first<C: Documents + std.Shareable>(s: sic.index.Snapshot, kept: Num
                 by_count(s, columns, numbers, .None, mut v, most, found)
                 return v
             }
-            keep_numbers(s, kept, key, columns, numbers, number_all(s, columns, numbers, limits.numbered), [])
+            keep_numbers(s, kept, key, columns, numbers, number_all(s, columns, numbers, limits), [])
         }
     }
     defer Numbered.release(move known)
@@ -90,11 +95,176 @@ fn frequent_first<C: Documents + std.Shareable>(s: sic.index.Snapshot, kept: Num
                 return v
             }
             let t = Numbers { base, now, sides: sides_of(s, columns, numbers, base, now), size: now.size }
+            let whole = counts.any({ x => x is .Whole(_) })
+            if whole || more_than(columns, counts, t.size / 8) {
+                return frequent_by_rank(s, columns, counts, numbers, t, if whole { living_by_rank(s, columns, counts, numbers, t) } else { found_by_rank(columns, counts, numbers, t) }, most, found)
+            }
             let v = gather_numbered(columns, counts, numbers, t)
             by_count(s, columns, numbers, .Some(t), mut v, most, found)
             v
         }
     }
+}
+
+/// Whether the numbers of a field's values are there, or soon made from what's there. They know how frequent each value is in all documents.
+fn knows_counts(s: sic.index.Snapshot, kept: Numberings, uid: str, w: Wanted, columns: [Open], limits: Bounds) -> bool {
+    for numbers in [true, false] {
+        if places_in(columns, numbers) == 0 { continue }
+        if !numbers && !w.tree { return false }
+        let known = known_numbers(s, kept, uid, w.field.to_u64() * 2 + (if numbers { 1 } else { 0 }), columns, numbers, limits, { _ => true })
+        let .Some(x) = move known else { return false }
+        let good = Shared.with(x.base) { base => base.many == 0 && Shared.with(x.now) { now => now.size <= limits.numbered } }
+        Numbered.release(move x)
+        if !good { return false }
+    }
+    !columns.is_empty()
+}
+
+/// In how many of all documents each value is, by its number.
+fn living_by_rank(s: sic.index.Snapshot, columns: [Open], counts: [Counts], numbers: bool, t: Numbers) -> Vec<u32> {
+    let out = Vec.filled<u32>(t.size, 0)
+    let gone = taken(s, columns, numbers, t.base)
+    let (w, j) = (Spot {}, 0u64)
+    for i in 0..t.base.living.len() {
+        let n = t.base.living[i].to_u32()
+        if n == 255 { n = t.base.count(i.to_u32()) }
+        if j < gone.len() && gone[j].0.to_u64() == i { n -= gone[j].1; j += 1 }
+        if n > 0 { out[t.now.rank(i.to_u32(), mut w).to_u64()] += n }
+    }
+    for k in 0..columns.len() {
+        let x = t.sides[k]
+        if x.large { continue }
+        let c = columns[k].column
+        let (l, spot, none) = (t.now.links[x.at].counts.view_of(), Spot {}, sic.index.Walk.none())
+        for i in 0..l.len() {
+            let p = x.first + i.to_u32()
+            let n = if l[i] < 255 { l[i].to_u32() } else { c.walk(p).count }
+            if counts[k] is .Whole(removed) { n -= removed.view().at(c, p, mut none) }
+            if n > 0 { out[t.of(k, p, mut spot).to_u64()] += n }
+        }
+    }
+    out
+}
+
+/// In how many of the documents found each value is, by its number.
+fn found_by_rank(columns: [Open], counts: [Counts], numbers: bool, t: Numbers) -> Vec<u32> {
+    let out = Vec.filled<u32>(t.size, 0)
+    for k in 0..columns.len() {
+        let c = columns[k].column
+        let ((first, end), w, spot) = (kind(c, numbers), sic.index.Walk.none(), Spot {})
+        if counts[k] is .Each(all) {
+            for p in first..end { if all[p.to_u64()] > 0 { out[t.of(k, p, mut spot).to_u64()] += all[p.to_u64()] } }
+            continue
+        }
+        let p = counts[k].next(c, first, end, mut w)
+        while p < end {
+            out[t.of(k, p, mut spot).to_u64()] += counts[k].at(c, p, mut w)
+            p = counts[k].next(c, p + 1, end, mut w)
+        }
+    }
+    out
+}
+
+/// The `most` most frequent values, the most frequent first, once it's known how frequent each is. Only these are looked for in the columns.
+fn frequent_by_rank<C: Documents + std.Shareable>(s: sic.index.Snapshot, columns: [Open], counts: [Counts], numbers: bool, t: Numbers, move table: Vec<u32>, most: u64, found: C) -> Values needs { std.tasks.Tasks } {
+    let all = Frequencies.new()
+    for n in table { if n > 0 { all.add(n.to_u64()) } }
+    let least = all.least(most)
+    let some = [Tied { count: table[i].to_u64(), level: 0, value: i.to_u32() } for i in 0..table.len() if table[i] > 0 && table[i].to_u64() >= least]
+    let levels = levels_of(t.size, numbers)
+    settle(s, columns, numbers, t, levels, .Ranks(table.view_of()), mut some, found)
+    let list = most_by_level(move some, least, levels, most)
+    let ranks: Vec<(u32, u32)> = [(list[i], i.to_u32()) for i in 0..list.len()]
+    ranks.sort_unstable()
+    // A value that is gone can have the number after the last.
+    let shown = Vec.filled<u8>(t.size + 1, 0)
+    for rank in list { shown[rank.to_u64()] = 1 }
+    // Which of them, column and place.
+    let at: Vec<(u32, u32, u32)> = []
+    for k in 0..columns.len() {
+        let x = t.sides[k]
+        let c = columns[k].column
+        let ((first, end), w, spot) = (kind(c, numbers), sic.index.Walk.none(), Spot {})
+        if !x.large {
+            // Finding out which values have been removed takes longer than looking at all.
+            let whole = counts[k] is .Whole(_)
+            let p = if whole { first } else { counts[k].next(c, first, end, mut w) }
+            while p < end {
+                let rank = t.of(k, p, mut spot)
+                if shown[rank.to_u64()] == 1 && counts[k].has(c, p, mut w) { at.push((ranks[ranked(ranks, rank)].1, k.to_u32(), p)) }
+                p = if whole { p + 1 } else { counts[k].next(c, p + 1, end, mut w) }
+            }
+            continue
+        }
+        for (rank, i) in ranks {
+            // Values that are gone have the number of the next.
+            let v = t.now.value(rank, t.base.living.len().to_u32())
+            while v.to_u64() < t.base.living.len() && t.now.rank(v, mut spot) == rank {
+                let p = first + t.base.places[x.at].find(v).to_u32()
+                while p < end && t.base.places[x.at].at((p - first).to_u64(), mut spot) == v {
+                    if counts[k].has(c, p, mut w) { at.push((i, k.to_u32(), p)) }
+                    p += 1
+                }
+                v += 1
+            }
+        }
+    }
+    at.sort_unstable()
+    let (v, j) = (Values { list: [], at: [(x.1, x.2) for x in at] }, 0u64)
+    for i in 0..list.len() {
+        let from = j
+        while j < at.len() && at[j].0.to_u64() == i { j += 1 }
+        v.list.push(Found { count: table[list[i].to_u64()].to_u64(), rank: list[i], from: from.to_u32(), to: j.to_u32() })
+    }
+    v
+}
+
+/// Where a number is.
+priv fn ranked(ranks: [(u32, u32)], rank: u32) -> u64 {
+    let (from, to) = (0u64, ranks.len())
+    while from < to { let mid = (from + to) / 2; if ranks[mid].0 < rank { from = mid + 1 } else { to = mid } }
+    from
+}
+
+/// The first `most` values with a count. In many small columns they're put together by the numbers they keep, not by reading each one again.
+fn first_values(s: sic.index.Snapshot, kept: Numberings, uid: str, w: Wanted, columns: [Open], counts: [Counts], numbers: bool, most: u64, limits: Bounds) -> Values {
+    let places = places_in(columns, numbers)
+    if columns.len() < JOINED || counts.is_empty() || most == 0 || places > columns.len() * FEW_EACH || !more_than(columns, counts, places / 8) || counts.any({ x => x is .Whole(_) }) {
+        return gather(columns, counts, numbers, most)
+    }
+    let ready = ordered_numbers(s, kept, uid, w.field.to_u64() * 2 + (if numbers { 1 } else { 0 }), columns, numbers, limits)
+    let known = if (move ready) is .Some(x) { move x } else { return gather(columns, counts, numbers, most) }
+    defer Numbered.release(move known)
+    Shared.with(known.base) { base =>
+        // More values than are numbered have no numbers.
+        if base.many > 0 { return gather(columns, counts, numbers, most) }
+        Shared.with(known.now) { now =>
+            gather_numbered(columns, counts, numbers, Numbers { base, now, sides: sides_of(s, columns, numbers, base, now), size: now.size }, most)
+        }
+    }
+}
+
+/// Numbers that have the values of these columns in order, though maybe not without gaps. None if there's no room for them.
+fn ordered_numbers(s: sic.index.Snapshot, kept: Numberings, uid: str, key: u64, columns: [Open], numbers: bool, limits: Bounds) -> Option<Numbered> {
+    if kept.is_refused(s, key) { return .None }
+    let known = kept.find(s, key)
+    if (move known) is .Some(x) {
+        // Rows removed since then leave gaps, but what's still in a document was in one then, unless a commit was taken back.
+        let good = Shared.with(x.base) { base =>
+            Shared.with(x.now) { now =>
+                base.many == 0 && now.generation <= s.generation() && now.generation >= s.unbroken_since() && !columns.any({ c => base.segment(c.id).is_none() && !now.links.any({ l => l.piece == c.id }) })
+            }
+        }
+        if good { return .Some(move x) }
+        Numbered.release(move x)
+    }
+    // Every removed row of the small segments is looked at for new numbers.
+    let removed = 0u64
+    for c in columns { removed += s.state_of(c.segment).1.to_u64() }
+    if removed > limits.at_once { return .None }
+    let next = known_numbers(s, kept, uid, key, columns, numbers, limits, { _ => true })
+    if (move next) is .Some(x) { return .Some(move x) }
+    .Some(keep_numbers(s, kept, key, columns, numbers, number_all(s, columns, numbers, limits), []))
 }
 
 /// Whether more than so many places are in any document.
@@ -156,7 +326,7 @@ fn Numberings.number_in(k: Numberings, s: sic.index.Snapshot, x: Unnumbered, lim
     let (columns, numbers) = (columns_of(s, (x.key / 2).to_u16()), x.key % 2 == 1)
     // Even the compressed steps take at least one byte per place.
     if places_in(columns, numbers) > k.room { k.no_room(s, x.key); return }
-    Numbered.release(move keep_numbers(s, k, x.key, columns, numbers, number_all(s, columns, numbers, limits.numbered), []))
+    Numbered.release(move keep_numbers(s, k, x.key, columns, numbers, number_all(s, columns, numbers, limits), []))
 }
 
 /// Numbers the values from this base on and keeps both.
@@ -261,11 +431,15 @@ fn removed_of(s: sic.index.Snapshot, columns: [Open], pieces: [u64]) -> Vec<Vec<
 }
 
 /// Numbers the values that any document in the large segments has. What's in others only, or was removed before, has no number.
-fn number_all(s: sic.index.Snapshot, columns: [Open], numbers: bool, most: u64) -> Base {
-    let all = 0u64
+fn number_all(s: sic.index.Snapshot, columns: [Open], numbers: bool, limits: Bounds) -> Base {
+    let (all, small, most) = (0u64, 0u64, limits.numbered)
     for i in 0..s.segments() { all += s.segment(i).docs.to_u64() }
+    for c in columns { let docs = s.segment(c.segment).docs.to_u64(); if docs * LARGE < all { small += docs } }
     // When the links could outgrow the limit, merge every column in order instead. Repeats cost one number.
-    let together = places_in(columns, numbers) > most
+    // Also if small segments have most of the documents: each link has its values in full, and that's several times the room. But then all
+    // is numbered again once two of them are joined, so not what a search does by itself.
+    let places = places_in(columns, numbers)
+    let together = places > most || (small * 2 > all && places > limits.at_once)
     let large: Vec<Open> = [c.clone() for c in columns if together || s.segment(c.segment).docs.to_u64() * LARGE >= all]
     let pieces: Vec<u64> = [c.id for c in large]
     let base = Base { made: s.generation(), pieces: pieces.clone(), removed: removed_of(s, large, pieces), keys: Keys.new() }
@@ -423,10 +597,12 @@ priv fn by_rank(columns: [Open], counts: [Counts], t: Numbers) -> Values {
     Values { list, at }
 }
 
-/// The values with a count, by their numbers, which spares reading them.
-fn gather_numbered(columns: [Open], counts: [Counts], numbers: bool, t: Numbers) -> Values {
+/// The values with a count, at most `most`, by their numbers, which spares reading them.
+fn gather_numbered(columns: [Open], counts: [Counts], numbers: bool, t: Numbers, most: u64 = std.u64.MAX) -> Values {
     if !numbers && columns.len() >= 16 && t.size >= 2 * columns.len() && t.size * 8 >= places_in(columns, false) && more_than(columns, counts, t.size / 4) {
-        return by_rank(columns, counts, t)
+        let v = by_rank(columns, counts, t)
+        v.list.truncate(most)
+        return v
     }
     let v = Values { list: [], at: [] }
     let ends: Vec<u32> = [kind(x.column, numbers).1 for x in columns]
@@ -437,7 +613,7 @@ fn gather_numbered(columns: [Open], counts: [Counts], numbers: bool, t: Numbers)
     loop {
         let rank = std.u32.MAX
         for r in ranks { rank = std.num.min(rank, r) }
-        if rank == std.u32.MAX { return v }
+        if rank == std.u32.MAX || v.list.len() == most { return v }
         let f = Found { count: 0, rank, from: v.at.len().to_u32(), to: 0 }
         for i in 0..columns.len() {
             while ranks[i] == rank {

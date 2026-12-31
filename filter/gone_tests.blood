@@ -94,10 +94,11 @@ test "what removed rows take off is what reading them all again gives, whatever 
     }
 }
 
-/// Compares a page of all documents to their own values, and what's kept for it to all removed rows. How many columns had any.
+/// Compares pages of all documents, by name and by count, to their own values, and what's kept for it to all removed rows. How many columns had any.
 priv fn same_as_all(s: sic.index.Snapshot, kept: Numberings, rows: [Tried], at_once: u64, most: u64) -> u64 needs { std.tasks.Tasks } fails { sic.index.Error, std.json.Bad } {
     let names = ["m", "n", "s"]
     let got = Rules.read("[\"m\",\"n\",\"s\"]")?.count_in(s, Faceting { most }, names, Finder.all(s), kept, "", Bounds { at_once })?
+    let frequent: Vec<Vec<(str, u64)>> = [[] for _ in 0..3]
     for k in 0..3 {
         let (counts, texts): (std.Map<u64, u64>, std.Map<str, u64>) = (std.Map.new(), std.Map.new())
         for x in rows {
@@ -122,6 +123,22 @@ priv fn same_as_all(s: sic.index.Snapshot, kept: Numberings, rows: [Tried], at_o
         for t in words { all.push((t.clone(), texts.get_cloned(t) ?? 0)) }
         if !past { all.truncate(most) }
         assert got[k].values == all
+        for x in counts.keys() { frequent[k].push(("$x", counts.get_cloned(x) ?? 0)) }
+        for x in texts.keys() { frequent[k].push((x.clone(), texts.get_cloned(x) ?? 0)) }
+    }
+    // The most frequent ones, at first without the numbers that are kept for them and then with these. In which order equally frequent
+    // ones come is for other tests to say.
+    for _ in 0..2 {
+        let got = Rules.read("[\"m\",\"n\",\"s\"]")?.count_in(s, Faceting { most, orders: [("n", .Count), ("s", .Count)] }, names, Finder.all(s), kept, "", Bounds { at_once })?
+        for k in 1..3 {
+            let sizes: Vec<u64> = [x.1 for x in frequent[k]]
+            sizes.sort_unstable_by { a, b => b.cmp(a) }
+            sizes.truncate(most)
+            assert [x.1 for x in got[k].values] == sizes
+            let all: std.Map<str, u64> = std.Map.new()
+            for x in frequent[k] { all.insert(x.0.clone(), x.1) }
+            for x in got[k].values { assert all.get_cloned(x.0) == .Some(x.1) }
+        }
     }
     let (gone, seen, fields) = (Vec.new<Gone>(), 0u64, [s.field(x) ?? 0 for x in names])
     defer gone.drain_with { move x => Gone.release(move x) }
@@ -281,4 +298,109 @@ priv fn look_at(store: sic.index.Store, kept: Numberings, field: str) needs { st
     let gone = Vec.new<Gone>()
     defer gone.drain_with { move x => Gone.release(move x) }
     let _ = kept.gone(s, "", [s.field(field) ?? 0], 1 << 16, mut gone)
+}
+
+test "a row removed by a commit that's taken back counts again, and the one removed next doesn't" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open_logged("db", [])?
+        defer sic.index.Store.close(move store)
+        let kept = Numberings.new()
+        defer Numberings.close(move kept)
+        let (rules, log) = (Rules.read("[\"n\"]")?, Vec.new<std.bytes.Bytes>())
+        let first = sic.index.Batch.new()
+        first.settings = .Some(sic.index.Settings { filterable: ["n"], searchable: ["none"] })
+        for i in 0..4000 { first.put("{\"id\":$i,\"n\":${i % 4}}") }
+        let _ = store.write(first, 1 << 28)?
+        store.accept()
+        for x in store.records() { log.push(x.clone()) }
+        store.accept()
+        // Document 1 has a 1, and document 2 a 2. Either way it's one row of the same segment.
+        for (id, refused, wanted) in [(1u64, true, [1000u64, 999, 1000, 1000]), (2, false, [1000, 1000, 999, 1000])] {
+            let batch = sic.index.Batch.new()
+            batch.delete("$id")
+            let _ = store.write(batch, 1 << 28)?
+            let s = store.snapshot()?
+            defer sic.index.Snapshot.close(move s)
+            assert s.segments() == 1 && s.state_of(0).1 == 1
+            assert rules.count(s, Faceting {}, ["n"], Finder.all(s), kept, "")?[0].values == [("$i", wanted[i]) for i in 0..4]
+            if refused {
+                let after = store.marks()
+                let next = sic.index.Store.open_logged("db", log, false, .Some(after))?
+                sic.index.Store.close(std.mem.replace(mut store, move next))
+            }
+        }
+    }
+}
+
+test "values by sampled count leave out the removed rows of a small file, wherever their places are" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let kept = Numberings.new()
+        defer Numberings.close(move kept)
+        let rules = Rules.read("[\"n\",\"m\"]")?
+        let large = sic.index.Batch.new()
+        large.settings = .Some(sic.index.Settings { filterable: ["n", "m"], searchable: ["none"] })
+        for i in 0..7000 { large.put("{\"id\":$i,\"n\":${i % 50},\"m\":${i % 2}}") }
+        let _ = store.write(large, 1 << 28)?
+        // A small file whose most frequent number comes after more than a page takes, and isn't the greatest.
+        let small = sic.index.Batch.new()
+        for i in 0..220u64 { small.put("{\"id\":${7000 + i},\"n\":${if i < 110 { 1000 + i } else if i < 219 { 2000u64 } else { 3000u64 }},\"m\":0}") }
+        let _ = store.write(small, 1 << 28)?
+        let sampled = Faceting { orders: [("n", Order.Sampled)] }
+        let .Some(filter) = Filter.read(std.json.encode<str>("m = 0"), Features {})? else { fail bad_facet("no filter") }
+        for turn in 0..2 {
+            if turn == 1 {
+                let batch = sic.index.Batch.new()
+                for i in 120..180 { batch.delete("${7000 + i}") }
+                let _ = store.write(batch, 1 << 28)?
+            }
+            let s = store.snapshot()?
+            defer sic.index.Snapshot.close(move s)
+            assert s.segments() == 2
+            let _ = rules.count(s, sampled, ["n"], filter.prepare(s, rules)?, kept, "")?
+            let all = rules.count(s, sampled, ["n"], Finder.all(s), kept, "")?
+            assert all[0].values.any({ x => x.0 == "2000" && x.1 == (if turn == 0 { 109u64 } else { 49 }) })
+        }
+    }
+}
+
+test "the numbers of a field's values in many small files hold no value twice after a commit is taken back" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open_logged("db", [])?
+        defer sic.index.Store.close(move store)
+        let kept = Numberings.new()
+        defer Numberings.close(move kept)
+        let (rules, log) = (Rules.read("[\"s\",\"m\"]")?, Vec.new<std.bytes.Bytes>())
+        // So many files that their values are numbered together. Only document 0 has "a".
+        for j in 0..17u64 {
+            let batch = sic.index.Batch.new()
+            if j == 0 { batch.settings = .Some(sic.index.Settings { filterable: ["s", "m"], searchable: ["none"] }) }
+            for i in 0..20u64 { batch.put("{\"id\":${j * 20 + i},\"s\":\"${if j == 0 && i == 0 { "a" } else { "v${j % 3}" }}\",\"m\":${i % 2}}") }
+            let _ = store.write(batch, 1 << 28)?
+            store.accept()
+        }
+        for x in store.records() { log.push(x.clone()) }
+        store.accept()
+        let .Some(filter) = Filter.read(std.json.encode<str>("m = 0"), Features {})? else { fail bad_facet("no filter") }
+        let want: Vec<(str, u64)> = [("a", 1u64), ("v0", 59), ("v1", 60), ("v2", 50)]
+        // The values are numbered for the first time while "a" is gone.
+        for turn in 1..3 {
+            if turn == 1 {
+                let batch = sic.index.Batch.new()
+                batch.delete("0")
+                let _ = store.write(batch, 1 << 28)?
+            }
+            if turn == 2 {
+                let after = store.marks()
+                let next = sic.index.Store.open_logged("db", log, false, .Some(after))?
+                sic.index.Store.close(std.mem.replace(mut store, move next))
+            }
+            let s = store.snapshot()?
+            defer sic.index.Snapshot.close(move s)
+            assert s.segments() == 17
+            let got = rules.count(s, Faceting {}, ["s"], filter.prepare(s, rules)?, kept, "")?
+            assert got[0].values == (if turn == 1 { [want[i].clone() for i in 1..want.len()] } else { want.clone() })
+        }
+    }
 }
