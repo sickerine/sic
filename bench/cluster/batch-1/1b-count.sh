@@ -7,7 +7,7 @@
 #               93: sbatch --mem=32G --time=01:15:00, 80 GB on the node's own disk. At most 8 SU, likely 4
 #   Before      ./fetch.sh NEW BASE, and ./stores.sh to see which stores there are and which is taken. Both builds have to read the format
 #               STORE is a whole path of a folder with data/ and at-rest.json, if it has to be this one. log.txt says which was taken
-#               SEARCHES is a file here or a whole path: a list of [kind, body], or a search a line. Without it, the usual 560
+#               SEARCHES is a file here or a whole path: a list of [kind, body], {"settings": {"pagination": …}, "searches": that list}, or a search a line. Without it, the usual 560
 #   Comes back  result.txt, at most 50 lines, printed too. counts.json, dearer.tsv and, of searches with showRankingScoreDetails, NEW's whole replies in replies.ndjson stay in $SHARE/sic-batch/results/count-NEW-BASE-SIZE-SEARCHES
 #   Ends with   0 all asked, 1 a reply differs, 2 no answer or searches are missing: then the same command goes on
 new=${1:?NEW} base=${2:?BASE} size=${3:?10, 93 or a store} searches=${4:-}; batch=${BATCH:-${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")" && pwd)}}

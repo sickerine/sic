@@ -45,9 +45,10 @@ If a try says anything else, please send its output and start nothing more of th
 1. **2**, before the release of nightly.31: `2-random.sh 258ee76bff151634feb472b985f27b27178cecb1 31`.
 2. **1b, the first count that waits,** if `stores.sh` shows the store in format 8: `sbatch --mem=32G --time=01:15:00 1b-count.sh e8d8a5ca925b9e7ef98841d9548c5d12e1f93cd6 911dbc8c2a58f3d510a3266eb033db9862472c1c 93 searches/hunt-years.json`. Decides whether distinct by year goes into nightly.32 as it is.
 3. **1**, once alone: `1-check.sh 258ee76bff151634feb472b985f27b27178cecb1 7163247a03c0b48276957b0289929139dfa50d16`. It says what the joined state costs against nightly.30, and leaves a store of 10.3 million papers in each format, 6 GB each. NOT GOOD is a likely answer.
-4. **Two more counts that wait,** both for nightly.32:
+4. **Three more counts that wait,** all for nightly.32:
    - `SEARCHES=searches/near.json sbatch 1-check.sh 406de915429f69411543c3410bf584fc7193ef05 3f6d02d7ea314b7155b0a72c0e83a0e442c91074 --load`: whether NEAR between very common words gets lists of its own. Two loads, likely 7 SU. A second result stands below the first.
    - `sbatch 1b-count.sh ed856082d2f711aa7b6884b78b0bfc2438322f3f 258ee76bff151634feb472b985f27b27178cecb1 10 searches/at465.json`, once 3 has left a store in format 9: whether reading stored starts before places goes on. Its `replies.ndjson` is needed too.
+   - What an exact total costs, one program against itself, so `N=258ee76bff151634feb472b985f27b27178cecb1` twice. **Please send `counts.json` of each**, and stop after the first until somebody has read it: `sbatch 1b-count.sh $N $N 10 searches/total-full.json`, at most 3.1 SU, then `… 10 searches/total-capped.json`, at most 3.1, and only then `sbatch --mem=32G --time=01:15:00 1b-count.sh $N $N 93 searches/total-full.json`, at most 8. If the only store of 93 million is in format 8, the last one is for `44de44c3d7e7993a79599e8c16ba972d0262702a` twice.
 5. **1b and 1** for all else, any number side by side. If the lead says that a format changed under its old number, delete its folder in `$SHARE/sic-batch/stores` first.
 6. **3** once the lead names the commit, then **4**. **2** again for each nightly: `… HASH SEED large` and `… random` are the older kinds.
 
