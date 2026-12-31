@@ -85,10 +85,12 @@ priv fn keep_index(from: str, to: str) -> Vec<str> needs { std.sys.Fs } fails { 
 
 pub fn Engine.save_aside(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
     Shared.with_mutex(e.busy) { mut b => b.saver = true }
-    e.backups.with { bell =>
-        while true {
-            bell.recv() ?? return
-            provide { DiskRanges } { e.save_pending() }
+    provide { DiskRanges } {
+        e.backups.with { bell =>
+            while true {
+                bell.recv() ?? return
+                e.save_pending()
+            }
         }
     }
 }
@@ -107,7 +109,10 @@ priv fn Engine.save_pending(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.ta
 }
 
 priv fn Engine.write_backup(e: Engine, g: Group, started: i64, mut r: Result) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Ranges } fails { Error } {
-    defer { let _ = try std.sys.Fs.remove_tree(e.backup_dir()) }
+    defer {
+        Shared.with_mutex(e.busy) { mut b => b.archive = ""; b.shared_blocks = 0 }
+        let _ = try std.sys.Fs.remove_tree(e.backup_dir())
+    }
     e.check_backup(g.step == .Snapshot)?
     if g.step == .Snapshot { e.do_snapshot(g, mut r)? } else { e.do_dump(g, started, mut r)? }
 }
@@ -125,26 +130,53 @@ fn Engine.check_backup(e: Engine, snapshot: bool = true, wait: bool = true) fail
     }
 }
 
-/// Files which would have been removed by now, on the disk the upload writes to. Merely giving
+/// Bytes which would have been removed by now, on the disk the upload writes to. Merely giving
 /// a live file another name doesn't take the space of that file.
-priv fn retained(path: str, disk: u64) -> bool needs { std.sys.Fs } {
-    let .Ok(entries) = try std.sys.Fs.list(path) else { return false }
+priv fn retained(path: str, disk: u64) -> u64 needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(path) else { return 0 }
+    let held = 0u64
     for entry in entries {
         let file = "$path/${entry.name}"
-        if entry.kind is .Dir {
-            if retained(file, disk) { return true }
-        } else if (try std.sys.Fs.stat(file)) is .Ok(s) && s.dev == disk && s.nlink <= 1 && s.len > 0 { return true }
+        if entry.kind is .Dir { held += retained(file, disk) }
+        else if (try std.sys.Fs.stat(file)) is .Ok(s) && s.dev == disk && s.nlink <= 1 { held += s.len }
     }
-    false
+    held
+}
+
+fn Engine.held_back(e: Engine, disk: u64) -> u64 needs { std.sys.Fs } {
+    let dir = e.backup_dir()
+    let held = retained("$dir/indexes", disk) + retained("$dir/files", disk)
+    let path = Shared.with_mutex(e.busy) { mut b => b.archive.clone() }
+    if path != "" && (try std.sys.Fs.stat(path)) is .Ok(s) && s.dev == disk && s.nlink <= 1 {
+        held += s.len.saturating_sub(Shared.with_mutex(e.busy) { mut b => b.shared_blocks })
+    }
+    held
+}
+
+/// Only installed for an upload beside a backup. How large was the write the disk refused?
+layer ShortOf(bytes: Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, data: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.write_at(fd, at, data) catch { x => {
+            if is_full(x) { Shared.with_mutex(bytes) { mut n => n = std.num.max(n, data.len()) } }
+            fail x
+        } }
+    }
+    fn write_all(fd: std.os.Fd, data: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, data) catch { x => {
+            if is_full(x) { Shared.with_mutex(bytes) { mut n => n = std.num.max(n, data.len()) } }
+            fail x
+        } }
+    }
+    ..
 }
 
 /// Asked only after an upload has failed for lack of room. The archive worker gives up at the
 /// next piece and removes its private names before the batch worker tries again.
-fn Engine.release_backup(e: Engine) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+fn Engine.release_backup(e: Engine, bytes: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if !(Shared.with_mutex(e.ledger.queue) { mut q => q.saving.is_some() }) { return false }
     let .Ok(s) = try std.sys.Fs.stat("${e.options.dir}/indexes") else { return false }
-    let dir = e.backup_dir()
-    if !retained("$dir/indexes", s.dev) && !retained("$dir/files", s.dev) { return false }
+    // We can't know how much later writes will need. At least cover what just failed.
+    if e.held_back(s.dev) < std.num.max(bytes, 1) { return false }
     let waiting = Shared.with_mutex(e.busy) { mut b =>
         if b.saved.is_none() { b.yield_space = true }
         b.waiting.is_some()
