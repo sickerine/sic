@@ -118,7 +118,7 @@ On later starts, leave out `--import-slices`. If this one is cut short, run it a
 - It answers right away, and joins the slices' many segments in the background.
 - **Equal results** are in the order of the slices, as if one server had got all documents in that order. If several slices have the same document, the one in the last of them counts, and it also takes its place there. In a single load it would keep the place of the first.
 - Settings, API keys and all else come from the first folder. The tasks of the slices are left out.
-- sic refuses folders that don't fit together: with other settings, numbers that overlap, tasks that aren't done, or different new fields that the sample didn't have and that are searched, filtered or sorted by.
+- sic refuses folders that don't fit together: with other settings, numbers that overlap, or tasks that aren't done. If the sample didn't have the first of the searched fields, it refuses those in which another one comes first.
 - Fields that the sample didn't have can stand in another order in replies than after a single load.
 
 ## Docker
