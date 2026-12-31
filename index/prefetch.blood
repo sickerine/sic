@@ -353,6 +353,10 @@ fn Snapshot.read_ahead(s: Snapshot, words: [ReadWord], page: u64, maximum: u64, 
                 continue
             }
             let seg = s.segment(i)
+            // Where the fields of each 128 rows end, four bytes for them. With it a page waits once less for each part of it.
+            if stage is .Lists && positions && a.cold && r.layout.columns > 2 && seg.docs != 0 {
+                reads.push(Read { piece: i, start: r.layout.ends, end: r.layout.ends + narrow_start(seg.docs.to_u64() - 1) + 4 })
+            }
             let d = seg.dictionary()
             if d.count == 0 { continue }
             if phrases && seg.attachment_range(PAIRS) is .Some((start, end)) {
@@ -535,17 +539,17 @@ priv fn Generation.bring(st: Generation, reads: [Read], mut a: Ahead) needs { st
 
 /// Request what opening these fields' columns in all segments reads, if something of it isn't in memory: where the columns are,
 /// their heads, and then the heads of their places and letters with the first values. They're far apart, and each would be waited for.
-fn Generation.prefetch_openings(st: Generation, fields: [u16], mut a: Ahead) needs { std.sys.Fs } {
+fn Generation.prefetch_openings(st: Generation, fields: [u16], mut a: Ahead, from: u64 = 0, to: u64 = std.u64.MAX) needs { std.sys.Fs } {
     if !std.os.linux() || fields.is_empty() { return }
     let heads: Vec<Read> = []
-    for i in 0..st.files.len() {
+    for i in from..std.num.min(to, st.files.len()) {
         let s = st.segment(i)
         let (start, end) = (s.columns_start(), s.words_start())
         if end > start { heads.push(Read { piece: i, start: std.num.max(start, std.u64.saturating_sub(end, 4096)), end }) }
     }
     st.bring(heads, mut a)
     heads.clear()
-    for i in 0..st.files.len() {
+    for i in from..std.num.min(to, st.files.len()) {
         let s = st.segment(i)
         let base = s.columns_start()
         for f in fields {
@@ -563,11 +567,13 @@ fn Generation.prefetch_openings(st: Generation, fields: [u16], mut a: Ahead) nee
 
 /// Request what filters, sorts and counts read of these fields' columns, if it isn't in memory: the places of all documents,
 /// and the values unless there are very many. Only parts of up to `most` bytes, if there's less to read of the others.
-fn Generation.prefetch_columns(st: Generation, fields: [u16], mut a: Ahead, most: u64 = std.u64.MAX) needs { std.sys.Fs } {
+/// Only in the segments from `from` to before `to`.
+fn Generation.prefetch_columns(st: Generation, fields: [u16], mut a: Ahead, most: u64 = std.u64.MAX, from: u64 = 0, to: u64 = std.u64.MAX) needs { std.sys.Fs } {
     if !std.os.linux() { return }
-    st.prefetch_openings(fields, mut a)
-    for i in 0..st.files.len() {
-        let budget = READ_AHEAD / st.files.len()
+    st.prefetch_openings(fields, mut a, from, to)
+    let share = READ_AHEAD / std.num.max(1, std.num.min(to, st.files.len()).saturating_sub(from))
+    for i in from..std.num.min(to, st.files.len()) {
+        let budget = share
         let own: Vec<(u64, u64)> = []
         for f in fields {
             // New columns were written a moment ago.
@@ -575,16 +581,16 @@ fn Generation.prefetch_columns(st: Generation, fields: [u16], mut a: Ahead, most
             let .Some((start, end)) = st.segment(i).column_span(f) else { continue }
             let bytes = st.segment(i).column_bytes(f) ?? []
             let base = st.files[i].sections.columns + start
-            for (from, to) in Column.read_first(bytes) {
-                if to <= from || to - from > most || !(a.cold || absent(bytes[from..to])) { continue }
+            for (first, last) in Column.read_first(bytes) {
+                if last <= first || last - first > most || !(a.cold || absent(bytes[first..last])) { continue }
                 a.cold = true
-                own.push((base + from, base + to))
+                own.push((base + first, base + last))
             }
         }
         if own.is_empty() { continue }
         let .Ok(fd) = try st.open_piece(i) else { continue }
         defer std.sys.Fs.close_quiet(move fd)
-        for (from, to) in own { suggest(fd, from, to, mut budget) }
+        for (first, last) in own { suggest(fd, first, last, mut budget) }
     }
 }
 
@@ -702,11 +708,27 @@ pub fn Snapshot.prefetch_counts(s: Snapshot, docs: [u32]) needs { std.sys.Fs } {
     s.learn(a)
 }
 
+/// Requests where these words are in these documents, and where the documents' fields end.
+pub fn Snapshot.prefetch_places(s: Snapshot, words: [Postings], docs: [u32]) needs { std.sys.Fs } {
+    let lists: Vec<Listed> = []
+    for p in words { for l in p.lists { if lists.len() < MOST_LISTS { lists.push(l) } } }
+    let a = s.ahead()
+    let rows = s.state.rows_of(docs)
+    s.state.prefetch_rows(mut rows, .Ends, mut a)
+    s.ask_for_lists(Upcoming { dir: s.state.dir.clone(), generation: s.generation(), lists, positions: true, docs: docs.to_vec() }, mut a)
+    s.learn(a)
+}
+
 @derive(Copy)
 struct Read { piece: u64, start: u64, end: u64 }
 
 fn Generation.request(st: Generation, mut reads: Vec<Read>, mut a: Ahead, gap: u64) needs { std.sys.Fs } {
     let budget = a.most
+    st.request_some(mut reads, mut budget, gap)
+}
+
+// The same as one of several requests that share a budget.
+fn Generation.request_some(st: Generation, mut reads: Vec<Read>, mut budget: u64, gap: u64) needs { std.sys.Fs } {
     reads.sort_unstable_by { x, y => if x.piece == y.piece { x.start.cmp(y.start) } else { x.piece.cmp(y.piece) } }
     let at = 0u64
     while at < reads.len() && budget != 0 {
@@ -1038,12 +1060,21 @@ fn add_read(mut reads: Vec<Read>, piece: u64, start: u64, end: u64, gap: u64 = 4
 fn Generation.prefetch_rows(st: Generation, mut rows: Vec<RowHint>, wanted: RowPart, mut a: Ahead, until: u64 = 0, compares: bool = false) needs { std.sys.Fs } {
     let counts = !(wanted is .Records)
     rows.sort_unstable_by { a, b => if a.piece == b.piece { a.local.cmp(b.local) } else { a.piece.cmp(b.piece) } }
+    // Which rows need more than their byte is only known once that's there. A search that waits for the disk reads the rest of all of them with
+    // it, as the table that says where that is comes with the lists of its words.
+    let together = wanted is .Ends && a.cold && until == 0 && !compares && !st.files.any({ f => f.sections.layout.columns <= 2 })
+    if together {
+        let table = st.row_reads(rows, .Header, wanted, false, true)
+        st.step(mut table, mut a, 4096)
+    }
     for part in [RecordPart.Spans, RecordPart.Header, RecordPart.Lengths, RecordPart.Data] {
         if !counts && part is .Spans { continue }
+        if together && !(part is .Spans) { break }
         // A cross-window replay may expire before it gets to the last rows. Don't bridge gaps
         // or read large records on its behalf. Ordinary replay can still ask for them on demand.
         if until != 0 && std.perf.now_ns() >= until { return }
         let reads = st.row_reads(rows, part, wanted, until != 0)
+        if together { reads.append_copy(st.row_reads(rows, .Lengths, wanted, false, true)) }
         if compares { reads = [st.to_compare(x) for x in reads] }
         if until != 0 {
             if std.perf.now_ns() >= until { return }
@@ -1059,8 +1090,8 @@ fn Generation.to_compare(st: Generation, r: Read) -> Read {
     Read { piece: r.piece, start: r.start / SUMMED * SUMMED, end: std.num.min(block_end(r.end), body_end(st.files[r.piece].file.view_of())) }
 }
 
-// What of one layer these rows need, which are in order.
-fn Generation.row_reads(st: Generation, rows: [RowHint], part: RecordPart, wanted: RowPart, sparse: bool = false) -> Vec<Read> {
+// What of one layer these rows need, which are in order. For `all` of them it doesn't look at their bytes, which may not be in memory.
+fn Generation.row_reads(st: Generation, rows: [RowHint], part: RecordPart, wanted: RowPart, sparse: bool = false, all: bool = false) -> Vec<Read> {
     let counts = !(wanted is .Records)
     let reads: Vec<Read> = []
     let at = 0u64
@@ -1096,7 +1127,7 @@ fn Generation.row_reads(st: Generation, rows: [RowHint], part: RecordPart, wante
         let others: Vec<Read> = []
         let base = if part is .Data { if counts { r.words } else { r.records } } else { table }
         for row in rows[first..at] {
-            if counts {
+            if counts && !all {
                 let size = seg.first_span(row.local)
                 if size < 255 && row.last < size && !seg.has_count(row.local) { continue }
                 if columns != 0 && wanted is .Counts {
