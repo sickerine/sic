@@ -39,6 +39,7 @@ priv fn dump_uid(started: i64) -> str {
 
 fn Engine.do_dump(e: Engine, g: Group, started: i64, mut r: Result) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let dir = e.backup_dir()
+    let missed = MissingDocuments {}
     let uid: str = dump_uid(started)
     let details: std.json.Value = object_of([("dumpUid", text(uid))])
     let (q, c) = replay("$dir/log")?
@@ -58,16 +59,18 @@ fn Engine.do_dump(e: Engine, g: Group, started: i64, mut r: Result) needs { std.
         a.add_dir("indexes")?
         for name in c.names() {
             let .Some(x) = c.indexes.get_cloned(name) else { continue }
-            e.check_backup()?
-            e.dump_index(q, x, full_settings(c.settings_of(name)), mut a)?
+            e.check_backup(false)?
+            e.dump_index(q, x, full_settings(c.settings_of(name)), mut a, mut missed)?
         }
         c.dump_rules(mut a)?
         a.finish()?
     }
-    e.check_backup()?
+    e.check_backup(false)?
     std.sys.Fs.rename(part, to) catch { x => fail from_io(x) }
     sync_dir(to)?
-    r.done(g.uids[0], .Some(details))
+    if missed.reason != "" {
+        r.failed(g.uids[0], .Some(details), damaged_file("Kept the incomplete dump `$to`. Missing documents: ${missed.count}. ${missed.reason}"))
+    } else { r.done(g.uids[0], .Some(details)) }
 }
 
 priv fn Key.form(k: Key) -> std.json.Value {
@@ -135,41 +138,84 @@ priv fn Entry.form(x: Entry) -> std.json.Value {
     object_of([("uid", text(x.uid)), ("primaryKey", text_or_null(x.primary)), ("createdAt", moment(x.created)), ("updatedAt", moment(x.updated))])
 }
 
-priv fn Engine.dump_index(e: Engine, q: Queue, x: Entry, settings: std.json.Value, mut a: Archive) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+priv struct MissingDocuments { count: u64 = 0, reason: str = "" }
+
+priv fn MissingDocuments.note(mut m: MissingDocuments, count: u64, why: str) {
+    m.count += count
+    if m.reason == "" { m.reason = why.clone() }
+}
+
+/// A dump can be the only way to save what is readable. An error writing the archive itself is fatal.
+priv fn Engine.dump_index(e: Engine, q: Queue, x: Entry, settings: std.json.Value, mut a: Archive, mut missed: MissingDocuments) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    a.add("indexes/${x.uid}/metadata.json", x.form().encode())?
+    a.begin("indexes/${x.uid}/documents.jsonl")?
+    let mark = e.desk.set(x.dir)
+    defer mark.clear()
+    match move (try e.for_dump(q, x)) {
+        .Err(w) => {
+            if w.code == "aborted" { fail w }
+            missed.note(x.documents, w.message)
+        },
+        .Ok(s) => {
+            defer sic.index.Snapshot.close(move s)
+            let embedders: Vec<(str, bool, bool)> = embedders_of(s.settings().to_owned())
+            let read = 0u64
+            for i in 0..s.windows() {
+                let (numbers, at): (Vec<u32>, u64) = (s.documents(sic.index.Window.new(i)), 0)
+                read += numbers.len()
+                while at < numbers.len() {
+                    e.check_backup(false)?
+                    let (lines, why) = decoded(s, x.uid, numbers, mut at, embedders)
+                    if why is .Some(w) { missed.note(0, w.message) }
+                    missed.count += lines.1
+                    for line in lines.0 { a.add_line(line)? }
+                }
+            }
+            if read != x.documents { missed.note(x.documents.saturating_sub(read), "Index `${x.uid}` has $read documents, expected ${x.documents}.") }
+        },
+    }
+    a.end()?
+    a.add("indexes/${x.uid}/settings.json", settings.encode())?
+}
+
+priv fn Engine.for_dump(e: Engine, q: Queue, x: Entry) -> sic.index.Snapshot needs { std.sys.Fs } fails { Error } {
+    e.pass(x.dir)?
     let dir = "${e.backup_dir()}/indexes/${x.dir}"
     let commits = q.commits_of(x.dir)?
     if x.written && commits.is_empty() && !is_there("$dir/manifest")? { fail x.lost() }
     let store = sic.index.Store.open_logged(dir, commits) catch { w => fail about(x.uid, w) }
     defer sic.index.Store.close(move store)
-    let s = store.snapshot() catch { w => fail about(x.uid, w) }
-    defer sic.index.Snapshot.close(move s)
-    a.add("indexes/${x.uid}/metadata.json", x.form().encode())?
-    a.begin("indexes/${x.uid}/documents.jsonl")?
-    let embedders: Vec<(str, bool, bool)> = embedders_of(s.settings().to_owned())
-    for i in 0..s.windows() {
-        let (numbers, at): (Vec<u32>, u64) = (s.documents(sic.index.Window.new(i)), 0)
-        while at < numbers.len() { for line in e.texts(s, x.uid, numbers, mut at, embedders, true)? { a.add_line(line)? } }
-    }
-    a.end()?
-    a.add("indexes/${x.uid}/settings.json", settings.encode())?
+    store.snapshot() catch { w => fail about(x.uid, w) }
 }
 
 /// How many documents `texts` reads at a time.
 priv const DECODED: u64 = 512
 
 /// The next documents of those with these numbers, from `at` on, as others can read them.
-fn Engine.texts(e: Engine, s: sic.index.Snapshot, uid: str, numbers: [u32], mut at: u64, embedders: [(str, bool, bool)], backup: bool = false) -> Vec<str> needs { std.tasks.Tasks } fails { Error } {
-    if backup { e.check_backup()? } else { e.go_on()? }
+fn Engine.texts(e: Engine, s: sic.index.Snapshot, uid: str, numbers: [u32], mut at: u64, embedders: [(str, bool, bool)]) -> Vec<str> needs { std.tasks.Tasks } fails { Error } {
+    e.go_on()?
+    let (lines, why) = decoded(s, uid, numbers, mut at, embedders)
+    if why is .Some(w) { fail w }
+    lines.0
+}
+
+priv fn decoded(s: sic.index.Snapshot, uid: str, numbers: [u32], mut at: u64, embedders: [(str, bool, bool)]) -> ((Vec<str>, u64), Option<Error>) needs { std.tasks.Tasks } {
+    let start = at
     let end: u64 = std.num.min(at + DECODED, numbers.len())
     let some = std.tasks.par_map_dynamic(numbers[at..end], 8, { n =>
         try { match s.document(n)? { .Some(json) => Option.Some(portable(json, embedders)), .None => Option<str>.None } }
     })
     at = end
     let out: Vec<str> = []
+    let why: Option<Error> = .None
     for x in move some {
-        match move x { .Ok(line) => if line is .Some(l) { out.push(l) }, .Err(w) => fail about(uid, w) }
+        match move x {
+            .Ok(line) => if line is .Some(l) { out.push(l) } else if why.is_none() { why = .Some(damaged_file("Missing document in index `$uid`.")) },
+            .Err(w) => if why.is_none() { why = .Some(about(uid, w)) },
+        }
     }
-    out
+    let missing = end - start - out.len()
+    ((move out, missing), why)
 }
 
 /// Adds the index that the rules are kept in, if there are any.
