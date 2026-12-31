@@ -1190,21 +1190,32 @@ priv fn Engine.opened(e: Engine, g: Group, mut r: Result) -> (Entry, std.json.Va
     (entry, settings, move store)
 }
 
-/// Writes to an index that will have these settings and completes the vectors of its documents.
-fn write_filled(store: sic.index.Store, batch: sic.index.Batch, settings: std.json.Value, lenient: Lenient, asked: Shared<Mutex<sic.embedders.Tally>>, o: Options) -> sic.index.Change needs { sic.index.Files, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { sic.index.Error } {
-    let s = store.snapshot()?
-    let (before, fields): (sic.index.Settings, Vec<(str, u64)>) = (s.settings().to_owned(), s.distribution())
-    sic.index.Snapshot.close(move s)
-    let f = Filler.new(before, batch.settings ?? before, settings, lenient, fields, o.models()) catch { x => fail sic.index.Error { code: x.code, message: x.why } }
-    store.write_with(batch, o.memory, { chunk => try f.fill(chunk, asked) }, f.keeps_vectors())?
+/// Takes what the embedders need before the writer takes over the files.
+fn Filler.for_batch(s: sic.index.Snapshot, batch: sic.index.Batch, settings: std.json.Value, lenient: Lenient, o: Options) -> Filler needs { std.sys.Clock, std.sys.Env } fails { sic.index.Error } {
+    let before = s.settings().to_owned()
+    Filler.new(before, batch.settings ?? before, settings, lenient, s.distribution(), o.models()) catch { x => fail sic.index.Error { code: x.code, message: x.why } }
+}
+
+/// Writes the batch and completes the vectors of its documents.
+fn Filler.write(f: Filler, store: sic.index.Store, batch: sic.index.Batch, asked: Shared<Mutex<sic.embedders.Tally>>, memory: u64) -> sic.index.Change needs { sic.index.Files, std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { sic.index.Error } {
+    store.write_with(batch, memory, { chunk => try f.fill(chunk, asked) }, f.keeps_vectors())?
 }
 
 priv fn Engine.lenient(e: Engine) -> Lenient { if e.features().ignore_embedder_failure { Lenient { texts: true, vectors: true } } else { e.options.lenient } }
 
 /// Writes to an index and notes what's in it now. Documents to load are `logged`, or in files that have so many bytes of them.
-priv fn Engine.commit(e: Engine, store: sic.index.Store, batch: sic.index.Batch, entry: Entry, settings: std.json.Value, mut r: Result, logged: Map<str, u32> = Map.new(), filed: u64 = 0) -> sic.index.Change needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { Error } {
-    e.go_on()?
-    let before: u64 = e.stored_before(entry, store)?
+priv fn Engine.commit(e: Engine, store: sic.index.Store, batch: sic.index.Batch, entry: Entry, settings: std.json.Value, mut r: Result, logged: Map<str, u32> = Map.new(), filed: u64 = 0, move prior: Option<sic.index.Snapshot> = .None) -> sic.index.Change needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { Error } {
+    if (try e.go_on()) is .Err(x) {
+        if move prior is .Some(s) { sic.index.Snapshot.close(move s) }
+        fail x
+    }
+    let (before, filler) = {
+        let s = match move prior { .Some(view) => move view, .None => store.snapshot() catch { x => fail about(entry.uid, x) } }
+        defer sic.index.Snapshot.close(move s)
+        let bytes = e.stored_before(entry, s)?
+        let f = Filler.for_batch(s, batch, settings, e.lenient(), e.options) catch { x => fail about(entry.uid, x) }
+        (bytes, f)
+    }
     let (read, sampled) = (Shared.new_mutex(Stored {}), Shared.new_mutex(Stored {}))
     defer Shared.release_mutex_with(move read) { move _ => () }
     defer Shared.release_mutex_with(move sampled) { move _ => () }
@@ -1216,7 +1227,7 @@ priv fn Engine.commit(e: Engine, store: sic.index.Store, batch: sic.index.Batch,
     defer Shared.release_mutex_with(move ledger) { move l => Ledger.close(move l) }
     let course = Shared.new_mutex(e.desk.course(filed))
     defer Shared.release_mutex(move course)
-    let change = provide { StoredFiles(read, sampled, queue, logged, course, far, ledger) } { write_filled(store, batch, settings, e.lenient(), e.asked, e.options) catch { x => fail about(entry.uid, x) } }
+    let change = provide { StoredFiles(read, sampled, queue, logged, course, far, ledger) } { filler.write(store, batch, e.asked, e.options.memory) catch { x => fail about(entry.uid, x) } }
     let written: u64 = 0
     for o in change.outcomes { written += o.documents }
     let grew: bool = written > 0 && 2 * change.documents.saturating_sub(entry.documents) >= written
@@ -1228,10 +1239,9 @@ priv fn Engine.commit(e: Engine, store: sic.index.Store, batch: sic.index.Batch,
     let new: Entry = entry.clone()
     new.updated = now()
     let counted: Vec<Counted> = Shared.with_mutex(e.shelf) { mut s => s.swap_counted(entry.dir, []) }
-    describe(mut new, store, mut counted)?
+    let after = describe(mut new, store, mut counted)?
     let _ = Shared.with_mutex(e.shelf) { mut s => s.swap_counted(entry.dir, move counted) }
     new.written = true
-    let after: u64 = stored_pages(entry, store)?
     if after != before {
         let (sign, by): (str, u64) = if after > before { ("+", after - before) } else { ("-", before - after) }
         r.stats.push(("internalDatabaseSizes", object_of([("segments", text("${format_size(after)} ($sign${format_size(by)})"))])))
@@ -1242,9 +1252,7 @@ priv fn Engine.commit(e: Engine, store: sic.index.Store, batch: sic.index.Batch,
 
 /// What an index has stored before a batch. Counts its vectors too if nobody has since it was opened, for if that fails nothing
 /// was written yet.
-priv fn Engine.stored_before(e: Engine, entry: Entry, store: sic.index.Store) -> u64 needs { std.sys.Fs } fails { Error } {
-    let s = store.snapshot() catch { x => fail about(entry.uid, x) }
-    defer sic.index.Snapshot.close(move s)
+priv fn Engine.stored_before(e: Engine, entry: Entry, s: sic.index.Snapshot) -> u64 needs { std.sys.Fs } fails { Error } {
     if s.settings().embedders != "{}" {
         let counted: Vec<Counted> = Shared.with_mutex(e.shelf) { mut s => s.swap_counted(entry.dir, []) }
         if counted.is_empty() { let _ = count_vectors(s, mut counted) catch { x => fail about(entry.uid, x) } }
@@ -1254,12 +1262,6 @@ priv fn Engine.stored_before(e: Engine, entry: Entry, store: sic.index.Store) ->
 }
 
 /// The bytes of an index's segments in whole pages, as Meilisearch counts what a batch adds.
-priv fn stored_pages(entry: Entry, store: sic.index.Store) -> u64 needs { std.sys.Fs } fails { Error } {
-    let s = store.snapshot() catch { x => fail about(entry.uid, x) }
-    defer sic.index.Snapshot.close(move s)
-    pages(s)
-}
-
 priv fn pages(s: sic.index.Snapshot) -> u64 { (s.stored() + 4095) / 4096 * 4096 }
 
 fn about(uid: str, e: sic.index.Error) -> Error {
@@ -1267,8 +1269,8 @@ fn about(uid: str, e: sic.index.Error) -> Error {
     Error.new(e.code, "Index `$uid`: ${from_index(e).message}")
 }
 
-/// Puts what the index says about itself into its entry.
-fn describe(mut entry: Entry, store: sic.index.Store, mut counted: Vec<Counted>) needs { std.sys.Fs } fails { Error } {
+/// Updates the entry and counts the bytes in whole pages from the same state.
+fn describe(mut entry: Entry, store: sic.index.Store, mut counted: Vec<Counted>) -> u64 needs { std.sys.Fs } fails { Error } {
     let s = store.snapshot() catch { x => fail about(entry.uid, x) }
     defer sic.index.Snapshot.close(move s)
     entry.primary = s.primary()
@@ -1284,6 +1286,7 @@ fn describe(mut entry: Entry, store: sic.index.Store, mut counted: Vec<Counted>)
         entry.fields.push(name.clone())
         entry.counts.push(count)
     }
+    pages(s)
 }
 
 priv fn Engine.do_update(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
@@ -1389,7 +1392,6 @@ priv fn Engine.do_write(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, 
     defer sic.index.Store.close(move store)
     let b = sic.index.Batch.new()
     let s = store.snapshot() catch { x => fail about(entry.uid, x) }
-    defer sic.index.Snapshot.close(move s)
     // How many operations each task takes, or how many documents it's said to delete.
     let steps: Vec<u64> = []
     let named: Vec<u64> = []
@@ -1423,6 +1425,7 @@ priv fn Engine.do_write(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, 
             .DeleteBy { filter, .. } => {
                 b.keeps_primary = true
                 let found: Option<sic.index.Picked> = e.chosen(s, g.index, settings, filter) catch { x => {
+                    sic.index.Snapshot.close(move s)
                     // Other tasks of the batch don't need what's damaged there.
                     Shared.with_mutex(e.asked) { mut t => t.misasked = true }
                     fail x
@@ -1438,7 +1441,7 @@ priv fn Engine.do_write(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, 
             },
         }
     }
-    let change = e.commit(store, b, entry, settings, mut r, logged, filed)?
+    let change = e.commit(store, b, entry, settings, mut r, logged, filed, .Some(move s))?
     let at: u64 = 0
     let some: bool = false
     // Nothing counts as deleted before it's known what the documents go by.
