@@ -203,10 +203,22 @@ def short():
         _, o, m = large["loads"][name]
         text = {"ready to search": "loading, until all can be searched", "most memory": "most memory while loading"}.get(name, name)
         out.append([text, than(small["sic"][k], small["meilisearch"][k], WORDS[name]), than(m, o, WORDS[name])])
+    crawled = json.load(open(kept("pages")))
+    papers_asked = next(c["rows"] for c in crawled["collections"] if c["plan"]["count"] == 1_000_000)
+
+    def asked_for(kind, engine, cold=False):
+        """The median of the rounds with 64 clients, tuned to find 95% where an engine has such a setting."""
+        rows = [r for r in papers_asked if (r["kind"], r["engine"], r["cold"], r["clients"]) == (kind, engine, cold, 64)]
+        return statistics.median(r["rate"] for r in ([r for r in rows if r["tuned"]] or rows))
+    out.append(["*paper pages a second, 64 clients*", *["*1 million*"] * 2])
+    for name, kind, cold in (("a paper by its ID", "paper", False), ("20 papers by ID", "references", False), ("20 similar papers", "similar", False),
+                             ("all three on one page", "page", False), ("nothing in memory: a paper by its ID", "paper", True), ("nothing in memory: all three", "page", True)):
+        out.append([name, *(than(asked_for(kind, "sic", cold), asked_for(kind, e, cold), ("more", "fewer"), True) for e in engines)])
     return "\n\n".join([
         table(["sic against", *(ENGINES[e] for e in engines)], out),
         f"<sub>[Titles](bench/load.md): {versions(many, 'sic', *engines)}, the size of the program from sic {SIZED}. Papers: {versions(papers, 'sic', 'meilisearch')} ([numbers](bench/meilisearch.md)), "
-        f"{versions({'versions': large['versions']['loads']}, 'sic', 'elasticsearch')} ([numbers](bench/elasticsearch.md#five-runs-in-turns)).</sub>"])
+        f"{versions({'versions': large['versions']['loads']}, 'sic', 'elasticsearch')} ([numbers](bench/elasticsearch.md#five-runs-in-turns)). "
+        f"Paper pages: {versions(crawled, 'sic', *engines)}, the others tuned to find 95% of the similar papers, where sic finds 99.8% ([numbers](bench/pages.md)).</sub>"])
 
 
 def chosen(searches, rows):

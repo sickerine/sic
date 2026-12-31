@@ -655,7 +655,10 @@ def report(folders, held=None):
             if sorted(rounds) != [1, 2, 3, 4, 5]:
                 raise ValueError(f"incomplete {group}: {rounds}")
         collections.append(dict(plan=plan, rows=rows))
-    save(Path(__file__).with_suffix(".json"), dict(versions=versions, start=min(dates), end=max(dates), collections=collections))
+    # A line for each measurement, so that the file stays short and a change to it can be read.
+    head = orjson.dumps(dict(versions=versions, start=min(dates), end=max(dates))).decode()
+    parts = ['{"plan": %s, "rows": [\n%s]}' % (orjson.dumps(c["plan"]).decode(), ",\n".join(orjson.dumps(r).decode() for r in c["rows"])) for c in collections]
+    Path(__file__).with_suffix(".json").write_text(head[:-1] + ', "collections": [\n' + ",\n".join(parts) + "]}\n")
 
 
 def main():
