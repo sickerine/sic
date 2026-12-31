@@ -407,6 +407,8 @@ fn Plan.loose(p: Plan, settings: Settings) -> bool {
 struct Intersections {
     // All documents that lack at most `dropped` words, and how many match in all.
     candidates: Option<Found> = .None
+    // On a restart, only these rows can match more than this many leading words.
+    longer: Option<(u64, Vec<u32>)> = .None
     dropped: u64 = GAP
     total: Option<u64> = .None
     // Documents with all but so many words as typed, enough to fill the page.
@@ -985,7 +987,7 @@ fn Plan.batch(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix
 
 // A long search can have hundreds of paths. Keep the rows that a path can reach up to each word, including
 // the last, when the buckets will need them. A provisional split or a filter checked later can only remove rows.
-fn Plan.batch_with_paths(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix: Suffix, strategy: str, expired: bool, fields: Option<Vec<u16>>, need_next: bool, found: Found, within: [u64], stop: () -> bool, tolerant: Option<Vec<u16>>, keep: bool) -> (Vec<Membership>, Vec<Vec<u64>>) {
+fn Plan.batch_with_paths(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix: Suffix, strategy: str, expired: bool, fields: Option<Vec<u16>>, need_next: bool, found: Found, within: [u64], stop: () -> bool, tolerant: Option<Vec<u16>>, keep: bool, through: u64 = GAP) -> (Vec<Membership>, Vec<Vec<u64>>) {
     let ids = found.ids.view_of()
     let width = mask_width(ids)
     let last = strategy == "last"
@@ -1004,7 +1006,10 @@ fn Plan.batch_with_paths(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window,
             if !any { return ([], []) }
             if expired { break }
         }
-        if ordered && t.first != 0 && open[t.first].is_empty() {
+        // Terms come in order of their first word. Keep the indices of joins that
+        // cross the boundary, since a shorter term can still follow them.
+        if t.first >= through { break }
+        if t.first + t.size > through || ordered && t.first != 0 && open[t.first].is_empty() {
             terms.push(Membership { any: Vec.filled<u64>(width, 0) })
             continue
         }
@@ -1449,6 +1454,7 @@ fn Search.buckets<S: Source>(job: Search, s: S, disk: sic.index.Snapshot, settin
     // Chosen fields and split words both need positions. Filter before reading them.
     let chosen = !(selection is .All) && (q.fields.is_some() || job.plan.count == 1 && job.plan.splits_first())
     let lead = if chosen { job.plan.lead(s, disk, q) } else { Lead { words: false } }
+    let earlier = 0u64
     let next = seen.windows
     // The first window whose lists the disk wasn't asked for yet.
     let asked = 0u64
@@ -1544,9 +1550,16 @@ fn Search.buckets<S: Source>(job: Search, s: S, disk: sic.index.Snapshot, settin
             if facets { emit(w, [], []) }
             continue
         }
+        // A sparse batch can span windows. In a single window the sorted list
+        // left by lookups tells us when the whole suffix can be left unread.
+        let through = job.plan.count
+        if sparse.is_empty() && seen.longer is .Some((limit, ids)) {
+            while earlier < ids.len() && ids[earlier] < w.start { earlier += 1 }
+            if earlier == ids.len() || ids[earlier].to_u64() >= w.end { through = limit }
+        }
         let keep = job.plan.count > 3 && paths.len() > job.plan.terms.len() && (last || q.strategy == "all") && !(count_only && last)
-        let (members, reach) = if closer is .Some(p) { p.batch_with_paths(disk, w, mut suffix, q.strategy, count_only, q.fields, need_next, found, allowed, { => !facets && settings.over(job.start) }, tolerant, keep) }
-                      else { job.plan.batch_with_paths(disk, w, mut suffix, q.strategy, count_only, q.fields, need_next, found, allowed, { => !facets && settings.over(job.start) }, tolerant, keep) }
+        let (members, reach) = if closer is .Some(p) { p.batch_with_paths(disk, w, mut suffix, q.strategy, count_only, q.fields, need_next, found, allowed, { => !facets && settings.over(job.start) }, tolerant, keep, through) }
+                      else { job.plan.batch_with_paths(disk, w, mut suffix, q.strategy, count_only, q.fields, need_next, found, allowed, { => !facets && settings.over(job.start) }, tolerant, keep, through) }
         if members.is_empty() || (sparse.is_empty() && !early && allowed.is_empty() && !(selection is .All) && !Source.allows(s, w, mut allowed)) {
             if facets { emit(w, [], []) }
             continue
@@ -1576,6 +1589,7 @@ fn Search.buckets<S: Source>(job: Search, s: S, disk: sic.index.Snapshot, settin
         for index in 0..paths.len() {
             if count_only && last { break }
             let drop = paths[index].dropped
+            if drop < job.plan.count - through { continue }
             if seen.dropped != GAP && drop > seen.dropped { break }
             if index > 0 && paths[index - 1].dropped < drop {
                 for d in paths[index - 1].dropped..drop {
@@ -1703,6 +1717,7 @@ fn Search.buckets<S: Source>(job: Search, s: S, disk: sic.index.Snapshot, settin
     let known: Vec<u32> = []
     let wide: u64 = GAP
     let complete: u64 = 0
+    let last_bucket = 0u64
     // The most typos that one of the selected has, if it's known.
     let highest: u64 = if leading && choices[0] == 1 { 0 } else { GAP }
     for i in 0..buckets.len() {
@@ -1743,12 +1758,20 @@ fn Search.buckets<S: Source>(job: Search, s: S, disk: sic.index.Snapshot, settin
             if prefer_wide && !one && buckets[i].ids.len() == buckets[i].count { known = buckets[i].ids.clone() }
             break
         }
+        if buckets[i].count != 0 { last_bucket = i }
         for doc in buckets[i].ids { selected.push(doc) }
         if buckets[i].count != 0 && highest != GAP { highest = if i < COSTS { i } else { GAP } }
         if i < COSTS { complete = selected.len() }
     }
     let only: Vec<u64> = if highest == GAP { [] } else { job.plan.spelled_within(highest, !alone) }
-    let .Some(pool) = job.pooled(disk, settings, q, selected, complete, only) else { return .Some(page.late(s, q, job.known(settings, q, buckets, paths, wins, choices, together, seen, unranked))) }
+    let drop = last_bucket / COSTS
+    let count = buckets[last_bucket].ids.len()
+    let loaded = if drop >= 2 && count >= 16 && count * 2 >= selected.len() && job.plan.count >= 5 &&
+        !together && typos_first && q.strategy == "last" && q.fields.is_none() && !settings.by_attribute && !settings.limits(q) {
+        let cost = if leading && choices[drop] == 1 { last_bucket % COSTS } else { GAP }
+        job.shortened(disk, settings, q, selected, complete, selected.len() - count, job.plan.count - drop, cost)
+    } else { job.pooled(disk, settings, q, selected, complete, only) }
+    let .Some(pool) = loaded else { return .Some(page.late(s, q, job.known(settings, q, buckets, paths, wins, choices, together, seen, unranked))) }
     let details: Vec<Detail> = []
     if settings.over(job.start) { return .Some(page.late(s, q, job.known(settings, q, buckets, paths, wins, choices, together, seen, unranked))) }
     // Cut short, ranking tells less about some of these than the walk did.
@@ -1925,14 +1948,30 @@ priv fn filled(rows: [u32]) -> bool {
 }
 
 /// The words that a document with at most so many typos can have, with those that are two words joined or without.
-fn Plan.spelled_within(p: Plan, typos: u64, joined: bool) -> Vec<u64> {
+fn Plan.spelled_within(p: Plan, typos: u64, joined: bool, through: u64 = GAP) -> Vec<u64> {
     let any = Vec.filled<bool>(p.cursors.len(), false)
     for t in p.terms {
-        if t.size != 1 && !joined { continue }
+        if t.first + t.size > through || t.size != 1 && !joined { continue }
         for i in t.places_only { any[i] = true }
         for f in t.forms { if f.edits.to_u64() <= typos { for i in f.words { if i != GAP { any[i] = true } } } }
     }
     [i for i in 0..any.len() if any[i]]
+}
+
+// Only the earlier buckets can use positions beyond the last tie's prefix.
+// Keep all the ways up to it, including any spelling shared with the suffix.
+// The rules still see a single group of rows in document order.
+fn Search.shortened(job: Search, disk: sic.index.Snapshot, settings: Settings, q: Query, ids: [u32], complete: u64, at: u64, through: u64, cost: u64) -> Option<Pool> {
+    let only = job.plan.spelled_within(cost, true, through)
+    let pool = job.pooled(disk, settings, q, ids[at..], 0, only) ?? return .None
+    if at == 0 { return .Some(pool) }
+    let first = job.pooled(disk, settings, q, ids[..at], complete) ?? return .None
+    for i in 0..at { pool.rows.push(Place { row: pool.docs.len() + i }) }
+    pool.docs.append_move(move first.docs)
+    let rows = std.mem.replace(mut pool.rows, [])
+    rows.sort_by { a, b => pool.docs[a.row].id.cmp(pool.docs[b.row].id) }
+    pool.rows = move rows
+    .Some(pool)
 }
 
 fn Plan.these_or_all(p: Plan, only: [u64]) -> Vec<u64> { if only.len == 0 { [i for i in 0..p.cursors.len()] } else { only.to_vec() } }
