@@ -56,6 +56,8 @@ test "Boolean distinct keeps the same scores and facet members as walking all hi
                         let .Some((got, kept)) = cache.distinct(s, clause, finder, field, k, .None, "db/runs", busy, cap) else { std.test.fail_msg("could not sort the runs"); return }
                         let keys: Vec<u32> = []
                         kept.each(s) { _, ids => for d in ids { keys.push(d) } }
+                        let .Some((quick, _)) = cache.distinct(s, clause, finder, field, k, .None, "db/runs", busy, cap, false) else { std.test.fail_msg("could not sort the runs"); return }
+                        assert quick.total == got.total && [(h.doc, h.score.to_bits()) for h in quick.hits] == [(h.doc, h.score.to_bits()) for h in got.hits]
                         assert got.total == docs.len() && keys == docs
                         assert [(h.doc, h.score.to_bits()) for h in got.hits] == page[..std.num.min(k, page.len())].to_vec()
                     }
@@ -101,18 +103,23 @@ test "Boolean distinct keys put the last zero score before an empty slot" {
     assert hit.score.to_bits() == 0 && hit.doc == last.doc
 }
 
+/// Makes a new store whose first document gets this number, as in index/postings_tests. Manifest is private to the index.
+priv fn number_from(first: u32) needs { std.sys.Fs, std.tasks.Tasks } fails { sic.index.Error, std.sys.IoError } {
+    let empty = sic.index.Store.open("db")?
+    sic.index.Store.close(move empty)
+    let file = std.sys.Fs.read("db/manifest")?
+    let body = std.text.from_utf8_lossy(file[0..file.len() - 8])
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(body.replace("\"free\":0", "\"free\":$first"))
+    let sum = std.hash.wyhash(bytes, 0)
+    bytes.push_u64_le(sum)
+    std.sys.Fs.write("db/manifest", bytes.view_of().to_vec())?
+}
+
 test "Boolean distinct keeps the last document for a negative query" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
-        // Leave only the last number free, as in index/postings_tests. Manifest is private to the index.
-        let empty = sic.index.Store.open("db")?
-        sic.index.Store.close(move empty)
-        let file = std.sys.Fs.read("db/manifest")?
-        let body = std.text.from_utf8_lossy(file[0..file.len() - 8])
-        let bytes = std.bytes.Bytes.new()
-        bytes.push_str(body.replace("\"free\":0", "\"free\":4294967295"))
-        let sum = std.hash.wyhash(bytes, 0)
-        bytes.push_u64_le(sum)
-        std.sys.Fs.write("db/manifest", bytes.view_of().to_vec())?
+        // Leave only the last number free.
+        number_from(std.u32.MAX)?
         let store = sic.index.Store.open("db")?
         defer sic.index.Store.close(move store)
         let b = sic.index.Batch.new()
@@ -136,5 +143,63 @@ test "Boolean distinct keeps the last document for a negative query" {
         let docs: Vec<u32> = []
         kept.each(s) { _, ids => for d in ids { docs.push(d) } }
         assert docs == [std.u32.MAX]
+    }
+}
+
+// The best documents often share a value here, so a page has to look further than the first ones.
+test "Boolean distinct counts values and documents without one like a walk through all hits" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(seed)
+        // Numbers are gone through in stretches of 65,536, so the documents should lie in more than one.
+        number_from((1 + rng.below(5)).to_u32() * 65536 - rng.below(500).to_u32())?
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let cache = Cache.new()
+        defer Cache.close(move cache)
+        let busy = std.sync.Atomic.new(1u64)
+        let rules = sic.filter.Rules.read("[\"id\",\"g\",\"even\"]")?
+        let .Some(filter) = sic.filter.Filter.read("\"even = 1\"", sic.filter.Features {})? else { assert false; return }
+        let .Some(few) = sic.filter.Filter.read("\"id < 12\"", sic.filter.Features {})? else { assert false; return }
+        let (stages, size) = (1 + rng.below(4), 100 + rng.below(400))
+        let values = [3u64, 30, 700][rng.below(3)]
+        let blanks = 1 + rng.below(20)
+        for stage in 0..stages {
+            let b = sic.index.Batch.new()
+            if stage == 0 { b.primary = .Some("id"); b.settings = .Some(sic.index.Settings { searchable: ["t"], filterable: ["id", "g", "even"] }) }
+            for i in 0..stage * size { if rng.below(9) == 0 { b.delete("$i") } }
+            for i in stage * size..(stage + 1) * size {
+                let best = rng.below(3) == 0
+                let a = if best { 0 } else { rng.below(values) }
+                let g = if rng.below(blanks) == 0 { [",\"g\":null", ",\"g\":[]", ""][rng.below(3)] } else {
+                    match rng.below(4) { 0 => ",\"g\":\"N$a\"", 1 => ",\"g\":\"n$a\"", 2 => ",\"g\":[\"n$a\"]", _ => ",\"g\":$a" }
+                }
+                let t = if rng.below(150) == 0 { "green" } else if best { "red ".repeat(4 + rng.below(4)) } else if rng.below(6) == 0 { "blue" } else { "red ".repeat(1 + rng.below(3)) }
+                let even = i % 2
+                b.put("{\"id\":$i,\"t\":\"$t\",\"even\":$even$g}")
+            }
+            let _ = store.write(b, 4 << 20)?
+        }
+        let s = store.snapshot()?
+        defer sic.index.Snapshot.close(move s)
+        let red: Clause = .Word { spellings: ["red"], fields: [] }
+        let near: Clause = .Near { left: Box.new(red.clone()), right: Box.new(red.clone()), within: 2, ordered: false }
+        let blue: Clause = .Word { spellings: ["blue"], fields: [] }
+        let (green, absent): (Clause, Clause) = (.Word { spellings: ["green"], fields: [] }, .Word { spellings: ["black"], fields: [] })
+        for clause in [red.clone(), near, .Any { parts: [red, blue.clone()] }, .Not { inner: Box.new(blue) }, green, absent] {
+            let finder: Option<sic.filter.Finder> = match rng.below(3) { 0 => .Some(filter.prepare(s, rules)?), 1 => .Some(few.prepare(s, rules)?), _ => .None }
+            let seen = sic.filter.Seen.new(s, "g")
+            assert !seen.several(s)
+            let page: Vec<(u32, u32)> = []
+            for h in cache.find(s, clause, finder, s.len(), busy).hits {
+                if seen.has(s, h.doc) { continue }
+                let _ = seen.add(s, h.doc)
+                page.push((h.doc, h.score.to_bits()))
+            }
+            for k in [0u64, 1, 20, 1 + rng.below(200), s.len()] {
+                let .Some((got, _)) = cache.distinct(s, clause, finder, "g", k, .None, "db/runs", busy, 1 << 22, false) else { assert false; return }
+                assert got.total == page.len()
+                assert [(h.doc, h.score.to_bits()) for h in got.hits] == page[..std.num.min(k, page.len())].to_vec()
+            }
+        }
     }
 }
