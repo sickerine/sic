@@ -71,6 +71,8 @@ store. A snapshot and its segment views must stay together with any cursors made
   If searchable fields drop out or another one comes first, [refield.blood](refield.blood) writes each segment's words
   once more from its lists, and no document is read. Any other order only matters to searches. With embedders or shapes,
   or too little memory for the words of the largest segment, the writer reindexes.
+  Other separators, stop words, dictionaries and languages that change no word of the index write nothing but the settings.
+  Only for languages it may have to look whether there's Chinese, Japanese or Arabic text. See [resplit.blood](resplit.blood).
   `filterable` has legacy field names, `patterns` has attribute patterns from rules.
   Other settings and validation of settings belong to the caller.
 
