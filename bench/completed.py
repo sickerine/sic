@@ -61,6 +61,8 @@ def main(name):
     with tempfile.TemporaryDirectory() as folder:
         engine = r.Sic("words", folder)
         try:
+            if name not in ("typed", "us", "wands"):
+                r.feed(engine, name, files[0])
             counts = measure(engine, files, size, fields, endings)
             print(name, size, len(counts), "last words", flush=True)
             (OUT / f"counts-{name}.json").write_text(json.dumps(dict(version=engine.version, size=size, counts=counts)))
