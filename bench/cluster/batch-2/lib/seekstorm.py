@@ -25,6 +25,9 @@ KINDS = ["word", "all", "any", "phrase", "common phrase", "not", "their all", "t
 WAYS = {"one asks": 1, "one asks, one core": 1, "16 ask": 16}
 PROGRAM, WORDS, THEIRS = (os.path.abspath(engines.PROGRAMS + x) for x in ("/seekstorm_server", "/words", "/their-questions.txt"))
 
+# Whatever else SeekStorm takes for a space, as JSON has it. In sic's words it's no end: papers have `di\u000berent`, with a tab for a lost `ff`.
+SPACES = re.compile(rb"(?i: |\\[tfr]|\\u00(?:09|0b|0c|0d|85|a0)|\\u(?:1680|200[0-9a]|202[89f]|205f|3000))|\xc2[\x85\xa0]|\xe1\x9a\x80|\xe2\x80[\x80-\x8a\xa8\xa9\xaf]|\xe2\x81\x9f|\xe3\x80\x80")
+
 
 def opened(file):
     unpack = {"gz": ["gzip", "-dc"], "zst": ["zstd", "-dcq"]}.get(file.rsplit(".", 1)[1], ["cat"])
@@ -42,9 +45,9 @@ def split(job):
         for line in p.stdout:
             if not line.startswith(b'{"text":"'):
                 raise RuntimeError(line[:200])
-            text = line[9:line.index(b'","title_words":"')].replace(b" ", b"_").replace(b"\\n", b" ")
+            text = line[9:line.index(b'","title_words":"')].replace(b"\\n", b"\n")
             at = line.index(b'","id":"') + 8
-            f.write(b'{"id":"' + line[at:line.index(b'"', at)] + b'","text":"' + re.sub(rb"(?: \.)+(?= |$)", b" .", text).strip() + b'"}\n')
+            f.write(b'{"id":"' + line[at:line.index(b'"', at)] + b'","text":"' + re.sub(rb"(?: \.)+(?= |$)", b" .", SPACES.sub(b"_", text).replace(b"\n", b" ")).strip() + b'"}\n')
             n += 1
     if p.wait():
         raise RuntimeError(f"the words of {file} failed")
