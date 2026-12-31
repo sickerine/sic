@@ -36,13 +36,20 @@ def files_of(kind,n,every):
         files.append(json.dumps(product(x),ensure_ascii=False).encode())
     return files,probes
 changed={}
+class TimedWatch(Watch):
+    def look(self,files=False):
+        t=time.monotonic_ns()
+        result=super().look(files)
+        with open(out+".watch","a") as f:
+            print(t,time.monotonic_ns(),file=f)
+        return result
 def step(kind, rate, questions):
     n = max(1, SECONDS * rate // SIZE); files, probes = files_of(kind, n, max(1, math.ceil(rate / SIZE / 20)))
     # A separate generator preserves the product sequence.
     jitter=random.Random(124587)
     times_due=[(i+(jitter.random() if os.getenv("UNEVEN")=="1" else 0))*SIZE/rate for i in range(n)]
     for p in probes: p["due"] = times_due[p["file"]]
-    quiet(engine, 60); sent, looked = [], []; watch = Watch(engine); clocks = [both()]
+    quiet(engine, 60); sent, looked = [], []; watch = TimedWatch(engine); clocks = [both()]
     def send(j):
         for u in range(j, n, 64):
             due = times_due[u]; wait_until(origin + due); a = now() - origin
@@ -93,6 +100,8 @@ def step(kind, rate, questions):
             code = 0
         except BaseException as e: print("looker", repr(e), file=sys.stderr, flush=True)
         os._exit(code)
+    from beat_sample import sample_worker
+    stop_sampling=sample_worker(engine.folder,out)
     import beat_usage as usage
     finish_usage=usage.begin(engine.process.pid,out)
     with cf.ThreadPoolExecutor(13) as pool:
@@ -103,6 +112,7 @@ def step(kind, rate, questions):
     for pid, path in kids: assert os.waitpid(pid, 0)[1] == 0, "a sender failed"; sent += pickle.load(open(path, "rb"))
     assert len(sent)==n and len(looked)==n
     while engine.waiting(engine.http) and now() - origin < SECONDS + DRAIN: time.sleep(.02)
+    stop_sampling()
     finish_usage()
     clocks.append(both()); through = now() - origin; left_over = engine.waiting(engine.http); used = watch.result(); a, b = sum(map(len, files)) if kind != "delete" else 0, len(probes) // 3
     took = [p["seen"] - p["due"] for p in probes if "seen" in p]
@@ -173,6 +183,7 @@ def main():
             assert engine.http.ask("GET","/indexes/docs/stats")["numberOfDocuments"]==N
         finally:
             engine.stop()
+            if (dest/"phases").exists(): shutil.copyfile(dest/"phases",Path(out).parent/"phases")
             with open(dest/"log") as log,open(Path(out).parent/"marks","w") as wr:
                 for l in log:
                     if "TRIAL " in l:wr.write(l)
