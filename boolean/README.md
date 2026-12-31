@@ -29,7 +29,7 @@ You can also give `boolean` as a parameter of `GET /indexes/{uid}/search`, in a 
 | `lung(cancer OR tumour)` | The same as with a space before the bracket. Brackets in a word, as in `tumo(u)r` or `child(ren)`, are an error that says what to write. |
 | `"heart failure"` | These words next to each other. |
 | `cardio*` | Words that begin with `cardio`. A `*` needs three letters before it. |
-| `wom?n`, `behavio*r`, `colo$r` | `?` is one letter, `*` any letters or none, `$` one letter or none. |
+| `wom?n`, `behavio*r`, `colo$r` | `?` is one letter, `*` any letters or none, `$` one letter or none. Append `{1}` to mark a wildcard where it could be punctuation or money, as in `title:catheter?{1}` and `title:re${1}`. |
 | `"heart fail*"` | Wildcards work in phrases too. |
 | `heart NEAR/3 lung` | At most three words between the two, in any order. `W/3` is the same, `PRE/3` wants them in this order, and `ADJ3` allows two words between, as in Ovid. `NEAR` alone is `NEAR/15`. |
 | `"heart lung"~3` | The same as `heart NEAR/3 lung`, as it's written in OpenAlex and Elasticsearch. It takes two words. |
@@ -86,7 +86,7 @@ When both `title` and `abstract` are searchable, the reply includes this field.
 | EBSCO | `AND` | a phrase | three words between |
 | ACM Digital Library | `AND` | `OR` | |
 
-[Embase](https://www.elsevier.support/embase/answer/can-i-use-boolean-operators-wildcards-and-proximity-operators-in-embase) counts adjacent words as one apart. In a search read as Embase, `NEAR/1` becomes `NEAR/0` and `NEXT/1` becomes `PRE/0`. The note gives the conversion. Without the signs of another database, `NEAR/1` still allows one word between.
+[Embase](https://www.elsevier.support/embase/answer/can-i-use-boolean-operators-wildcards-and-proximity-operators-in-embase) counts adjacent words as one apart. In a search read as Embase, `NEAR/1` becomes `NEAR/0` and `NEXT/1` becomes `PRE/0`. Use a number from 1 to 65536. The note gives the conversion and warns that a comma or full stop before a space still counts as seven words. Both `sul*ur:ti:ab` and `sul*ur:ti,ab` search the title and abstract. In `catheter?:ti` the final letter is required. In `group$:ti` it is optional. Without the signs of another database, `NEAR/1` still allows one word between.
 
 The ACM Digital Library shows a search as `[[Abstract: heart] OR [All: lung]] AND [Publication Title: care]`. It doesn't say what goes first there, and guides disagree about words side by side, so a note says so where it matters.
 
@@ -126,7 +126,7 @@ It's different from OpenAlex in these ways:
 - **`NEAR/3` works inside a search.** OpenAlex writes `"heart lung"~3`, which only takes words. That works here too, but for two words only: databases count the words between three or more in different ways, so that's refused with a hint. So are a `~` anywhere else, `[heart OR lung]` and `{heart attack}`, rather than searched for as words.
 - **`NEAR` counts a comma, a semicolon or the end of a sentence as seven words.** So `aspirin NEAR/3 ibuprofen` misses "aspirin, paracetamol, ibuprofen", which it should find. It will once the files say where these signs are.
 - **A phrase ends at a comma, a semicolon or the end of a sentence.** `"lung cancer"` doesn't find "lung, cancer", and `"lung, cancer"` finds only that. In OpenAlex either finds both.
-- **A `?` at the end of a word** is only a wildcard if the word is the whole search. Otherwise it's taken for the end of a question.
+- **A `?` at the end of a word** is only a wildcard if the word is the whole search or the sign is written `?{1}`. Otherwise it's taken for the end of a question.
 
 **A `NEAR` within a `NEAR`** leaves two questions that the databases don't answer:
 
