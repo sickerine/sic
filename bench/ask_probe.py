@@ -1,9 +1,18 @@
 #!/usr/bin/env python3
 """One server, the same segments, frequency bands off and on. Use the disposable probe build only.
-Usage: python3 bench/ask_probe.py SERVER STORE OUT.json [--smoke]
+Usage: python3 bench/ask_probe.py SERVER STORE OUT.json [--questions bench/ask_judged.json] [--smoke]
+Without --questions, use the original race and its Australia gate. With it, take
+the slowest ten by the median of the full replies with the proof off.
+
+ask_judged.json uses the judged qids from conformance/embed/sets.py for nfcorpus,
+scidocs, litsearch, trec-covid, fiqa and cqadupstack-gaming. Sort by SHA-256 of
+UTF-8 "sic-ask-36", set name and qid joined by NULs. Take the first 33 per set,
+one more for each of the two lowest hashes without the qid (trec-covid and fiqa),
+then sort the selected 200 by the same question hashes. Keep the original text.
+
 The first pass builds the bytes, the second checks the counts, and neither is timed.
 """
-from statistics import mean, median
+from statistics import median
 import argparse, ctypes, hashlib, json, os, signal, struct, subprocess, sys, tempfile, time
 from contextlib import ExitStack
 from pathlib import Path
@@ -82,7 +91,16 @@ def prepare(stack, server, store, core, smoke, directory):
     return process, client, info, Path(folder) / "band-counts"
 
 
-def groups(questions):
+def groups(data):
+    questions = data["questions"]
+    if "questions_file" in data:
+        runs = [r["counts"]["cycles"] for r in data["rounds"]
+                if r["attempt"] == data["attempt"] and r["kind"] == "full" and r["side"] == "off"]
+        # Break ties by the original draw order. Both shapes and both modes use the same rows.
+        slow = sorted(range(200), key=lambda i: -median(run[i] for run in runs))[:10]
+        data["slowest_indices"] = slow
+        print("Slowest ten by baseline full cycles (zero based)", slow)
+        return dict(all=range(200), slowest=slow, other=[i for i in range(200) if i not in slow])
     eight = [i for i, q in enumerate(questions) if "australia" in q.lower()]
     if len(eight) != 8 or len(questions) != 200:
         sys.exit("Need the eight Australia questions and the other 192")
@@ -90,22 +108,26 @@ def groups(questions):
 
 
 def summarize(data):
+    subsets = groups(data)
+    full_cycles = {}
     results = {}
     for kind in ("full", "bare"):
         data_for = [r for r in data["rounds"] if r["kind"] == kind and r["attempt"] == data["attempt"]]
         results[kind] = {}
-        for label, idx in groups(data["questions"]).items():
+        for label, idx in subsets.items():
             row = {}
             for key in CORE:
                 costs = []
                 for side in ("off", "on"):
                     runs = [r["counts"][key] for r in data_for if r["side"] == side]
-                    costs.append(mean(median(run[i] for run in runs) for i in idx))
-                row[key] = dict(off=costs[0], on=costs[1], pct=100 * (costs[1] / costs[0] - 1))
+                    costs.append(sum(median(run[i] for run in runs) for i in idx))
+                if kind == "full" and key == "cycles":
+                    full_cycles[label] = costs
+                row[key] = dict(off=costs[0] / len(idx), on=costs[1] / len(idx), pct=100 * (costs[1] / costs[0] - 1))
             results[kind][label] = row
             print(kind, label, {key: (round(d["off"]), round(d["on"]), round(d["pct"], 3)) for key, d in row.items()})
     blocks = {}
-    for label, idx in groups(data["questions"]).items():
+    for label, idx in subsets.items():
         row = {side: {key: sum(data["proof"][side][i][key] for i in idx) for key in data["proof"][side][0]}
                for side in ("off", "on")}
         row["reads_saved"] = row["off"]["loaded"] - row["on"]["loaded"]
@@ -115,8 +137,15 @@ def summarize(data):
     full = results["full"]
     valid = not data["smoke"] and data["drift"] <= 0.05 and not any(
         r["faults"] for r in data["rounds"] if r["attempt"] == data["attempt"])
-    data["decision"] = ("pass" if full["all"]["cycles"]["pct"] <= -5 and
-                        full["other"]["cycles"]["pct"] <= 0.5 else "fail") if valid else "unmeasured"
+    def within(label, percent):
+        before, after = full_cycles[label]
+        return 100 * after <= percent * before
+
+    if "slowest" in full:
+        passed = (within("all", 97) or within("slowest", 80)) and within("other", 101)
+    else:
+        passed = within("all", 95) and within("other", 100.5)
+    data["decision"] = ("pass" if passed else "fail") if valid else "unmeasured"
     print("Decision", data["decision"], "max drift", data["drift"], flush=True)
 
 
@@ -131,13 +160,20 @@ def measure(args, store, stack):
     cpu = next(line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines() if line.startswith("model name"))
     if os.uname().machine != "x86_64" or not args.smoke and "EPYC" not in cpu:
         sys.exit("Expected x86-64 EPYC")
-    questions = json.loads(Path(__file__).with_name("ask_questions.json").read_text())
-    groups(questions)
+    source = args.questions or Path(__file__).with_name("ask_questions.json")
+    questions = json.loads(source.read_text(encoding="utf-8"))
+    if not isinstance(questions, list) or len(questions) != 200 or not all(isinstance(q, str) and q for q in questions):
+        sys.exit("Expected a JSON array of 200 questions")
     directory = args.out.resolve().parent if args.smoke else store.parent
     proc, client, info, path = prepare(stack, args.server, store, cpus[0], args.smoke, directory)
     os.sched_setaffinity(0, {cpus[-1]})
     data = dict(processor=cpu, server_cpu=cpus[0], client_cpu=cpus[-1], program=info,
                 questions=questions, rounds=[], proof={}, reference={}, smoke=args.smoke)
+    if args.questions:
+        data["questions_file"] = source.name
+        data["questions_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+    else:
+        groups(data)
     shapes = dict(full={}, bare=dict(attributesToRetrieve=[]), scores=dict(showRankingScore=True))
 
     def bodies(kind, mode):
@@ -225,6 +261,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("server", "store", "out"):
         parser.add_argument(arg, type=Path)
+    parser.add_argument("--questions", type=Path, help="Use the judged sample gate and report the slowest twentieth")
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
     store = args.store.resolve()
