@@ -26,6 +26,7 @@ Each folder is a package of the workspace, and each may use only those above it.
 | `dictionaries` | The words of languages that don't put spaces between them. |
 | `text` | Splits text into words the way charabia does: normalizing, scripts and languages, separators, dictionaries, stop words. Also finds words again in the original text, for highlighting and cropping. |
 | `packed` | Four interleaved lanes of integers in 128-value blocks, for the lists of `index`. |
+| `spellings` | The words of an index as a tree: finding one, going through them in order, and all that are like a misspelled one. |
 | `geo` | Shapes on Earth: what GeoJSON says, which of them meet an area, and the part of a segment that finds them. |
 | `documents` | Stored documents: a model learned from a sample, and each document as one short string of bits that can be read alone. |
 | `vector` | Vector storage, quantization and nearest neighbours. |
@@ -54,7 +55,7 @@ Each folder is a package of the workspace, and each may use only those above it.
 
 An index is a few immutable files, plus a manifest that says which of them count. A write makes a small segment; merging keeps their number low. What a segment has:
 
-- **Dictionary**: each block of 32 spellings starts with a whole word. The others keep only the suffix that changed. Within a block the lengths and letters of all spellings come before what is known of their lists, so a search for typos reads only the former. Exact lookup compares suffixes in place. The first word of every 128th block stays in memory so a lookup can go straight to a small group on disk. Each block records the letters and range of word lengths it covers. A typo search skips a block only when no spelling in it can match. This keeps the dictionary order that decides which spellings survive the cutoff.
+- **Dictionary**: a tree of what the words begin with. A node has the bytes that can follow and what's below each: a node again, or the rest of a word if it's the only one. Nodes also say which letters are below them, so a search for typos goes only where enough of the query's letters are. The nodes with much below them stay in memory and tell which of the small ones a search needs, so it can ask the disk for all of them at once. Words are numbered in their order. What's known of their lists stands between the nodes, by these numbers, 1,024 words at a time.
 - **Postings**: each block of up to 128 documents stores packed gaps or a bitmap, whichever takes less room. A skip gives the last row and the offsets of the block and its positions. The two list lengths tell the reader whether the offsets need two, four or eight bytes each. A count or an intersection can leave positions unread.
 - **Positions**: fields lie end to end, starting with the first searchable field. Lengths include holes left by punctuation, stop words and arrays, so the index keeps the word count separately when it differs. With several searchable fields a byte per row gives the first field's length or marks a longer value in the row. A search can then check the highest priority field with just the first occurrence, even if a word appears many times.
 - **Columns**: per filterable or sortable field, the distinct values in order and which documents have them.

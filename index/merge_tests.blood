@@ -576,18 +576,134 @@ test "segments of which five don't fit are joined as far as memory goes, each do
 }
 
 test "the room for columns only counts in a join where the columns take the most" {
+    let eight = JoinRoom { columns: 8 }
     let small = JoinCost { always: 10, keys: 13, column: 1, words: 35 }
-    assert small.most(8) == 45
+    assert small.most(eight) == 45
     let large = JoinCost { always: 10, keys: 13, column: 30, words: 35 }
-    assert large.most(8) == 48
+    assert large.most(eight) == 48
     let both = small
     both.add(large)
     // Not more than the one at the time when each takes the most.
-    assert both.most(8) == 20 + 70
-    assert JoinCost { always: 1, keys: 50, column: 2, words: 3 }.most(8) == 51
+    assert both.most(eight) == 20 + 70
+    assert JoinCost { always: 1, keys: 50, column: 2, words: 3 }.most(eight) == 51
     let lists = JoinCost { always: 1, keys: 5, column: 2, words: 3, lists: 60 }
     lists.add(JoinCost { lists: 61 })
-    assert lists.most(8) == 122
+    assert lists.most(eight) == 122
+}
+
+test "a join counts what each step holds, and the largest one decides" {
+    let c = JoinCost { always: 5, records: 20, words: 30, starts: 7, packed: 3, letters: 11, counts: 2, texts: 100 }
+    let room = JoinRoom { columns: 1, records: 4, lists: 50, writer: 9, texts: 99 }
+    // The side file has the lists. With one byte more of room they would all be in memory, four times.
+    assert c.most(room) == 5 + 30 + 7 + 11 + 50
+    room.texts = 100
+    assert c.most(room) == 5 + 30 + 7 + 11 + 400
+    // The counts come after the lists, which are still there if they're in memory.
+    c.counts = 12
+    assert c.most(room) == 5 + 30 + 7 + 12 + 400
+    c.texts = 101
+    c.counts = 53
+    assert c.most(room) == 5 + 30 + 7 + 53 + 9
+    c.texts = 0
+    c.counts = 12
+    assert c.most(room) == 5 + 30 + 7 + 12
+    c.records = 60
+    assert c.most(room) == 5 + 60 + 4
+    // A table too large to be plain is packed.
+    c.records = 0
+    c.starts = PLAIN
+    assert c.most(room) == 5 + 30 + PLAIN + 12
+    c.starts = PLAIN + 1
+    assert c.most(room) == 5 + 30 + 3 + 12
+    // And copied before there are any lists.
+    c.packed = 13
+    assert c.most(room) == 5 + 30 + 13 + 13
+    // The first words of groups stay, and are written from a buffer when the counts are gone.
+    c.packed = 3
+    c.heads = 40
+    assert c.most(room) == 5 + 30 + 3 + 40 + 40
+    // Each worker has the entries of a range twice. There are two ranges for each of them, and one for each MiB.
+    c.heads = 0
+    c.texts = 4 << 20
+    c.entries = 1000
+    room.workers = 3
+    assert c.most(room) == 5 + 30 + 3 + 11 + 50 + 2 * 3 * 100
+}
+
+test "keys of several kinds or beginnings are all counted as text" {
+    let (text, one, other) = (JoinCost { keys: 1, written: 50, begin: TEXT_KEYS, rows: 2 }, JoinCost { keys: 12, written: 60, begin: 6, rows: 2 }, JoinCost { keys: 12, written: 70, begin: 7, rows: 2 })
+    for (a, b, room) in [(text, text, 2u64), (one, one, 24), (text, one, 110), (one, text, 110), (one, other, 130)] {
+        let both = JoinCost {}
+        both.add(a)
+        both.add(b)
+        assert both.key_room() == room && both.most(JoinRoom {}) == room
+        // That stays so whatever comes next.
+        both.add(a)
+        assert both.key_room() == room + if room > 24 { a.written } else { a.keys }
+    }
+    // So many numbers are written as text as well.
+    let many = one
+    many.rows = MOST_NUMBERS + 1
+    assert many.key_room() == 60
+    many.begin = TEXT_KEYS
+    assert many.key_room() == 12
+}
+
+test "a join holds no more for its rows than was counted" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    // Where all rows have the same fields their counts are columns, which tell nothing about how long the numbers are.
+    for gaps in [false, true] {
+        provide { std.sys.MemFs, std.tasks.PoolTasks } {
+            // In every group of rows some have long fields, so lengths take more than a byte.
+            let many = 9 + r.below(4)
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            let n = 0u64
+            for part in 0..3 {
+                let b = Batch.new()
+                if part == 0 { b.settings = .Some(Settings { searchable: ["f$i" for i in 0..many] }) }
+                if part > 0 { for _ in 0..30 { b.delete("${r.below(n)}") } }
+                for _ in 0..300 + r.below(300) {
+                    let text = std.bytes.Bytes.new()
+                    for i in 0..many {
+                        if gaps && r.below(3) == 0 { continue }
+                        let words: Vec<str> = ["w${r.below(500)}" for _ in 0..1 + r.below(if r.below(20) == 0 { 1500 } else { 9 })]
+                        text.push_bytes(",\"f$i\":\"${std.text.join(words, " ")}\"")
+                    }
+                    b.put("{\"id\":$n${text.view_of().to_str() ?? ""}}")
+                    n += 1
+                }
+                let _ = store.write(b, 256 << 20)?
+            }
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            let st: view Generation = s.state
+            let end = st.info.pieces.len()
+            let mixed = crossed(st.info.pieces)
+            let (numbers, runs): (Vec<NewRows>, Vec<Stretch>) = ([], [])
+            assert st.number_rows(0, mixed, mut numbers, mut runs, { => false })?
+            let rows = row_count(runs)
+            let cost = JoinCost {}
+            for i in 0..end { cost.add(st.join_memory(i, mixed[i], [])) }
+            let segments: Vec<Segment> = [st.segment(i) for i in 0..end]
+            let from = JoinedCounts { start: 0, blocks: [CountBlock {} for _ in 0..end] }
+            let w = WordWriter.new()
+            let plan = w.plan_rows(st.info.settings, st.info.names, rows, false, { i, mut row => joined_counts(segments, runs, mut from, i, mut row, { => false }) }, 1) { _ => 119u32 }
+            assert plan.stats.norms.len() + plan.singles.len() + w.spans.bytes.len() + w.spans.bits.len() <= cost.words
+            assert 4 * plan.fields.numbers.len() == cost.starts
+            assert 24 * runs.len() <= cost.always
+            // The same rows as in a join that's too large for a plain table.
+            let packed = RowFields.new(rows, many, 0)
+            from = JoinedCounts { start: 0, blocks: [CountBlock {} for _ in 0..end] }
+            let row: Vec<Count> = []
+            for i in 0..rows {
+                assert joined_counts(segments, runs, mut from, i, mut row, { => false })
+                packed.add(row, plan.field)
+            }
+            packed.close()
+            assert packed.data.len() + packed.widths.len() + 4 * packed.offsets.len() + 24 * packed.groups.len() <= cost.packed + 64
+        }
+    }
 }
 
 test "columns made at the same time never take more than the largest one may" (seed: u64) {
@@ -679,7 +795,7 @@ test "columns of fields that hardly any row has are counted with all rows of the
         for i in 0..end { cost.add(st.join_memory(i, mixed[i], [])) }
         for room in [1u64 << 16, 1 << 20, 1 << 24] {
             let most = most_for(columns, room)
-            assert most <= cost.column + room && cost.column + room <= cost.most(room)
+            assert most <= cost.column + room && cost.column + room <= cost.most(JoinRoom { columns: room })
             let next = 0u64
             while next < columns.len() {
                 let (k, large) = beside(columns[next..], room, most)

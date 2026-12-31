@@ -257,7 +257,18 @@ After enough matches to saturate the count and fill the page with literal
 starts, later windows only need the possible whole-field matches. Check
 their actual fields, positions and lengths before accepting them.
 
-For a broad pair, first try documents with both words in the best field
+For common words with the usual rules, the ranges of all their spellings
+can rule out a perfect score. Two words that share no field cost three
+for proximity. Otherwise try every distance that costs less and that
+their position ranges allow. Add up the cheapest field and position for
+each word separately. A whole field still needs the literal positions,
+a common field and the right length. Each test can use a different row,
+so the result can only be too optimistic. Among the first 8,192 document numbers
+try the first 128 matches in order, or 1,024 when the first two words
+are the same. If the last hit on a full page attains all these bounds,
+later ties lose on document number. Otherwise continue as usual.
+
+For a broad pair, try documents with both words in the best field
 and the first word near position zero. A full page with perfect proximity
 and field rank gives an upper bound on position cost. If that bound is
 higher than the initial allowance, repeat with the larger bound. Without

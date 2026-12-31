@@ -849,6 +849,8 @@ class Search:
                 if name := known(small, last[0]):
                     with self.lock:
                         self.known[name] = self.known.get(name, 0) + 1
+                        if not maybe:
+                            self.forget(kind)
                     continue
                 note, kept = contradicts(pair, small)
                 if kept:
@@ -864,13 +866,17 @@ class Search:
             self.seen[kind] = self.seen.get(kind, 0) + 1
             return self.seen[kind] <= self.options.each
 
+    def forget(self, kind):
+        """Takes back what `wants` counted, for it's a known difference after all."""
+        self.seen[kind] -= 1
+        if not self.seen[kind]:
+            del self.seen[kind]
+
     def keep(self, seed, kind, steps, counted):
         """Counts a difference as Meilisearch's, and writes the first one to a file."""
         with self.lock:
             if not counted:
-                self.seen[kind] -= 1
-                if not self.seen[kind]:
-                    del self.seen[kind]
+                self.forget(kind)
             self.known[KEPT] = self.known.get(KEPT, 0) + 1
             if self.known[KEPT] == 1:
                 path = self.options.out / f"kept-{seed.replace(':', '-')}.json"
