@@ -141,6 +141,11 @@ def together(c, records):
     def filtered(least):
         return {"filter": f"year >= {least}"} if least else {}
 
+    # Some more segments, and records that are gone.
+    for start in 900, 960, 1020:
+        c.write("POST", path + "/documents", [dict(d, id=start + i, _vectors={"v": [1, 1]}) for i, d in enumerate(r.sample(records, 60))])
+        c.write("POST", path + "/documents/delete-batch", list(range(start, start + 60)))
+        c.write("POST", path + "/documents", [dict(d, _vectors={"v": [1, d["id"] % 19]}) for d in r.sample(records, 40)])
     # The index's own distinct values count for a Boolean search alone, but not beside a question.
     c.write("PATCH", path + "/settings", {"distinctAttribute": None})
     alone = {(text, least): [h["id"] for h in ask(boolean=text, limit=300, **filtered(least))["hits"]] for text, _ in BOOLEANS for least in (None, 2004)}
@@ -177,8 +182,10 @@ def together(c, records):
     for h in a["hits"]:
         words = h["text"].split()
         assert h["_formatted"]["text"].split() == [f"<em>{w}</em>" if w in FORMS["plant"] + ["roots"] else w for w in words], h
-    # Without words in `q` it's the Boolean search alone.
+    # What's blank says nothing beside the other.
     for blank in "", "  ":
+        a, b = ask(q="plants", boolean=blank, showRankingScore=True), ask(q="plants", showRankingScore=True)
+        assert a["hits"] == b["hits"] and a["estimatedTotalHits"] == b["estimatedTotalHits"]
         assert ask(q=blank, boolean="roots", showRankingScore=True)["hits"] == ask(boolean="roots", showRankingScore=True)["hits"]
     a = ask(q="plants", boolean="1. plant*.mp.\n2. root$.mp.\n3. 1 or 2")
     assert a["booleanRead"]["from"] == "Ovid" and a["hits"], a

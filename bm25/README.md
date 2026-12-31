@@ -38,7 +38,9 @@ A question and a [Boolean search](../boolean/README.md) for the same thing find 
 }
 ```
 
-The hits are in the order of the fusion above with a ratio of 0.5, where the Boolean search takes the place of the vectors. `estimatedTotalHits`, `totalHits` and `facets` count every record that either of the two finds. The number is exact and, as for every Boolean search, not cut at `maxTotalHits`. `filter` applies to both. `matchingStrategy` and `matchingShare` apply to the question only. Without `wordForms` the question finds other forms of its words and the Boolean search doesn't. If it's given, it applies to both. With `sort`, that alone decides the order. Words of both are highlighted. `hybrid`, `vector`, `distinct` and `attributesToSearchOn` can't be added, and the index's `distinctAttribute` doesn't apply. Without words in `q` it's the Boolean search alone.
+The hits are in the order of the fusion above with a ratio of 0.5, where the Boolean search takes the place of the vectors. `estimatedTotalHits`, `totalHits` and `facets` count every record that either of the two finds. The number is exact and, as for every Boolean search, not cut at `maxTotalHits`. `filter` applies to both. `matchingStrategy` and `matchingShare` apply to the question only. Without `wordForms` the question finds other forms of its words and the Boolean search doesn't. If it's given, it applies to both. With `sort`, that alone decides the order. Words of both are highlighted. `hybrid`, `vector`, `distinct` and `attributesToSearchOn` can't be added, and the index's `distinctAttribute` doesn't apply. Without words in `q` it's the Boolean search alone, and with a blank `boolean` the question alone.
+
+A `boolean` that only says `NOT heart` doesn't narrow the question. It adds every other record, and since those have no order of their own, up to 100 of them come in by their internal document number, or more on a later page. To narrow a question, use `filter`.
 
 ## How it works
 
