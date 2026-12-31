@@ -1,11 +1,19 @@
 namespace sic.index
 
-// Separators, stop words, a dictionary and languages decide how texts are split into words. Many a change of them leaves every
-// word of an index as it is: a separator that was one before, a rule for a field that nobody searches, or a language that has no
-// ways of its own. Then nothing is written but the settings.
+// Separators, stop words, a dictionary and languages decide how texts are split into words. Most changes of them leave most
+// documents as they are, and many leave all: a separator that was one before, a rule for a field that nobody searches, or a language
+// that has no ways of its own. So all texts are read once to find those that get other words. Only these rows are written
+// again, with the numbers they have, as an update would do it.
 
 /// How many rows are read at once by a worker.
 priv const READ_AT_ONCE: u32 = 1024
+
+/// If more than one in so many rows changes, the words of all are looked for again, see reread.blood. The old rows would be in the
+/// way of searches until the next join.
+const FEW_CHANGE: u64 = 4
+
+/// After so many rows it's clear whether they're too many.
+priv const ENOUGH_READ: u64 = 65536
 
 /// Takes over what decides how texts are split.
 fn Settings.split_like(mut s: Settings, other: Settings) {
@@ -16,28 +24,44 @@ fn Settings.split_like(mut s: Settings, other: Settings) {
     s.localized = other.localized.clone()
 }
 
-/// Whether all texts in the fields that are searched before and after a change of settings have the same words with both. Reads them
-/// only if that depends on whether some are Chinese, Japanese or Arabic.
-fn Writer.splits_alike(w: Writer, st: Generation, store: Store, now: Settings) -> bool needs { std.tasks.Tasks } fails { Error } {
-    let old: view Settings = st.info.settings
+/// What to look for in a document when texts are split in another way.
+priv struct Resplit {
+    /// The settings that are to come, and the same with the ways of splitting there are now.
+    now: Settings
+    old: Settings
+    /// Nothing if only languages change.
+    touched: Option<sic.text.Touched>
+    /// Whether the languages of a field change, and whether one of them is Swedish, which has letters that others spell with accents.
+    languages: bool
+    swedish: bool
+    /// The outer fields that can have such texts.
+    tops: Vec<str>
+}
+
+/// The rows whose words change with these settings, by segment. If they're too many, the fields that change instead. Only fields that
+/// stay searched count.
+fn Writer.other_rows(w: Writer, st: Generation, store: Store, now: Settings) -> (Vec<(u64, u32)>, Vec<u16>) needs { std.tasks.Tasks } fails { Error } {
     let names: view Vec<str> = st.info.names
-    if !old.splitting().splits_like(now.splitting()) { return false }
-    let fields: Vec<str> = []
-    if old.localized != now.localized {
-        for name in names {
-            if old.priority(name) == std.u64.MAX || now.priority(name) == std.u64.MAX { continue }
-            let (a, b) = (old.languages(name), now.languages(name))
-            if a == b { continue }
-            if !a.alike(b) { return false }
-            fields.push(name.clone())
+    let x = Resplit { now: now.clone(), old: now.clone(), touched: st.info.settings.splitting().touched(now.splitting()), languages: false, swedish: false, tops: [] }
+    x.old.split_like(st.info.settings)
+    let (fields, ids): (Vec<str>, Vec<u16>) = ([], [])
+    for k in 0..names.len() {
+        let name: view str = names[k]
+        if st.info.settings.priority(name) == std.u64.MAX || now.priority(name) == std.u64.MAX { continue }
+        let (a, b) = (x.old.languages(name), now.languages(name))
+        if a != b {
+            x.languages = true
+            if !a.alike(b) { x.swedish = true }
         }
+        if a != b || x.touched.is_some() { fields.push(names[k].clone()); ids.push(k.to_u16()) }
     }
-    if fields.is_empty() { return true }
-    // The top fields that can have their values in them.
-    let tops = [n.clone() for n in names if fields.any({ f => matches_field(f, n) })]
-    let width = 4 * std.tasks.Tasks.width()
+    let out: Vec<(u64, u32)> = []
+    if fields.is_empty() { return (out, []) }
+    x.tops = [n.clone() for n in names if fields.any({ f => matches_field(f, n) })]
+    let (width, seen) = (4 * std.tasks.Tasks.width(), 0u64)
     for i in 0..st.info.pieces.len() {
         let (from, docs) = (0u32, st.info.pieces[i].docs)
+        let sent = rows_sent(st.sound_sent(i)?)
         while from < docs {
             store.check(w.stops)?
             let starts: Vec<u32> = []
@@ -45,40 +69,79 @@ fn Writer.splits_alike(w: Writer, st: Generation, store: Store, now: Settings) -
                 starts.push(from)
                 from += std.num.min(READ_AT_ONCE, docs - from)
             }
-            let found = std.tasks.par_map_dynamic(starts, 1, { at => try st.has_language(i, at, at + std.num.min(READ_AT_ONCE, docs - at), tops) })
-            for answer in move found { if answer? { return false } }
+            let found = std.tasks.par_map_dynamic(starts, 1, { at => try st.resplit_rows(i, at, at + std.num.min(READ_AT_ONCE, docs - at), x, sent) })
+            for answer in move found {
+                let (rows, alive) = answer?
+                seen += alive
+                for local in rows { out.push((i, local)) }
+            }
+            if seen >= ENOUGH_READ && out.len() * FEW_CHANGE > seen { return ([], ids) }
         }
     }
-    true
+    if out.len() * FEW_CHANGE > seen { ([], ids) } else { (out, []) }
 }
 
-/// Whether a text in these fields of some rows has letters whose words depend on the language.
-priv fn Generation.has_language(st: Generation, i: u64, from: u32, to: u32, tops: [str]) -> bool fails { Error } {
-    let s = st.segment(i)
-    let model = st.model_for(i)?
-    let pick = sic.documents.Selection.new(tops)
-    let (json, doc) = (std.bytes.Bytes.new(), std.json.Doc.new())
+/// Which of some rows get other words, and how many of them there are at all. Of those in `sent` the order of the texts isn't the stored
+/// one, which can matter in a field with too many words, so they count as soon as they may.
+priv fn Generation.resplit_rows(st: Generation, i: u64, from: u32, to: u32, r: Resplit, sent: view Vec<u32>) -> (Vec<u32>, u64) fails { Error } {
+    let (s, model) = (st.segment(i), st.model_for(i)?)
+    let pick = sic.documents.Selection.new(r.tops)
+    let (json, doc, scratch) = (std.bytes.Bytes.new(), std.json.Doc.new(), std.bytes.Bytes.new())
+    let (out, alive): (Vec<u32>, u64) = ([], 0)
+    let both: Vec<SplitReader> = []
     for local in from..to {
         if !s.alive(local) { continue }
+        alive += 1
         let (decoder, record) = s.stored(local, model)?
         try { decoder.fields(record, mut pick, mut json)? } catch { _ => fail damaged("document record") }
         if json.len() == 2 { continue }
+        if s.is_renewed() && s.is_changed(local) { s.renew(local, 0, mut json)? }
         parse_object(mut doc, json)?
-        if has_language_in(doc.root()) { return true }
+        if !r.may_change(doc.root(), mut scratch) { continue }
+        if (try sent.binary_search(local)) is .Ok(_) { out.push(local); continue }
+        // Making these takes a while, and most changes need none.
+        if both.is_empty() {
+            both.push(SplitReader.new(st.info, r.old)?)
+            both.push(SplitReader.new(st.info, r.now)?)
+        }
+        for k in 0..2 { both[k].read(local, doc.root())? }
+        if !both[0].x.inverted.found_same(both[1].x.inverted) { out.push(local) }
+        for k in 0..2 { both[k].x.inverted.forget() }
     }
-    false
+    (out, alive)
 }
 
-priv fn has_language_in(v: std.json.DocNode) -> bool {
+/// Finds the words of documents with some settings.
+priv struct SplitReader { x: Extract, m: Manifest, fields: Fields }
+
+priv fn SplitReader.new(info: Manifest, s: Settings) -> SplitReader fails { Error } {
+    let m = Manifest.new()
+    m.settings = s.clone()
+    m.names = info.names.clone()
+    m.counts = Vec.filled<u64>(m.names.len(), 0)
+    SplitReader { x: Extract.new(s, true)?, fields: Fields.new(m.names), m }
+}
+
+priv fn SplitReader.read(mut r: SplitReader, row: u32, root: std.json.DocNode) fails { Error } {
+    if !r.x.words(mut r.fields, mut r.m, row, root)? { fail damaged("field name") }
+}
+
+/// Whether a text or number in it may be split in another way.
+priv fn Resplit.may_change(r: Resplit, v: std.json.DocNode, mut scratch: std.bytes.Bytes) -> bool {
     if v.is_array() {
         let items = v.elems()
-        while items.next(v) is .Some(item) { if has_language_in(item) { return true } }
+        while items.next(v) is .Some(item) { if r.may_change(item, mut scratch) { return true } }
         return false
     }
     if v.is_object() {
         let it = v.fields()
-        while it.next(v) is .Some(f) { if has_language_in(f.value) { return true } }
+        while it.next(v) is .Some(f) { if r.may_change(f.value, mut scratch) { return true } }
         return false
     }
-    v.as_str_bytes() is .Some(text) && sic.text.has_language(text)
+    if v.as_str_bytes() is .Some(text) {
+        if r.languages && (sic.text.has_language(text) || r.swedish && text.any({ b => b >= 128 })) { return true }
+        return r.touched is .Some(t) && t.may_touch(text, mut scratch)
+    }
+    // Numbers can be written in another way than they were sent, so any but plain ones are looked at.
+    r.touched is .Some(t) && (v.is_number() && !v.raw_bytes().all({ b => b >= '0' && b <= '9' }) || t.may_touch(v.raw_bytes(), mut scratch))
 }

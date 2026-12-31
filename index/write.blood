@@ -46,6 +46,8 @@ linear struct Writer {
     fill: bool = false
     // Without embedders, only documents that have vectors are completed.
     sparse: bool = false
+    // New settings leave the vectors of all documents as they are.
+    keeps_vectors: bool = false
     abort: bool = false
     validators: Vec<sic.vector.Writer> = []
     // The operation it's at, and whether that has begun to write.
@@ -1652,7 +1654,9 @@ priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch, 
     w.sparse = false
     let reindex = b.tables().len() != 0
     let before: Option<Settings> = .None
-    let moved = false
+    let moved: Option<Vec<u16>> = .None
+    // The rows whose words or changed numbers the new settings make different, if they are few.
+    let others: Vec<(u64, u32)> = []
     let retired: Vec<str> = []
     for table in b.tables() {
         if st.info.assets.any({ x => x.owner.is_some() && x.name == .Some(table.name.clone()) }) {
@@ -1662,25 +1666,46 @@ priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch, 
     }
     w.fill = false
     if b.settings is .Some(settings) && settings != st.info.settings {
-        if !reindex && w.splits_alike(st, store, settings)? { st.info.settings.split_like(settings) }
+        let again: Vec<u16> = []
+        if !reindex {
+            let (rows, fields) = w.other_rows(st, store, settings)?
+            others = move rows
+            again = move fields
+            st.info.settings.split_like(settings)
+        }
         // What a template makes of a document by default follows the searchable fields.
-        w.fill = filling && (st.info.settings.embedders != settings.embedders || settings.embedders != "{}" && st.info.settings.searchable != settings.searchable)
+        w.fill = filling && !w.keeps_vectors && (st.info.settings.embedders != settings.embedders || settings.embedders != "{}" && st.info.settings.searchable != settings.searchable)
         retired = other_models(st.info.settings.embedders, settings.embedders)
         // Positions start with the first field we have. If the first name never occurred,
         // even a change farther down the list can put another field there.
         let (old, _) = st.info.settings.search_order(st.info.names)
         let (next, _) = settings.search_order(st.info.names)
         let turned = !old.is_empty() && !next.is_empty() && old[0] != next[0]
-        if turned || !settings.fits(st.info.settings) {
-            moved = turned || !settings.fits_words(st.info.settings)
-            if (!moved || st.info.has_words_of(settings) && st.has_room_to_move(memory)) && !st.loses_columns(settings) { before = .Some(st.info.settings.clone()) } else { reindex = true }
+        if turned || !again.is_empty() || !settings.fits(st.info.settings) {
+            if turned || !again.is_empty() || !settings.fits_words(st.info.settings) {
+                let unread = st.info.unread(settings, again)
+                if w.fill || !st.info.settings.differs_in_words(settings) || !st.has_room_to_move(settings, memory, !unread.is_empty()) { reindex = true }
+                moved = .Some(move unread)
+            }
+            if !reindex {
+                let lost = st.lost_rows(settings)?
+                if lost.len() * FEW_CHANGE > st.info.docs { reindex = true }
+                others.append_move(move lost)
+                others.sort()
+                others.dedup()
+            }
+            before = .Some(st.info.settings.clone())
         }
         st.info.settings = settings.clone()
     }
     if reindex && st.info.docs != 0 {
         w.rebuild(mut st, store, retired, complete)?
         fields_before = st.info.names.len()
-    } else if before is .Some(old) && st.info.docs != 0 { w.recolumn(mut st, store, old, memory, moved)? }
+    } else {
+        if before is .Some(old) && st.info.docs != 0 { w.recolumn(mut st, store, old, memory, moved)? }
+        w.put_again(mut st, store, others, complete)?
+        if before is .Some(_) { st.leave_lost(store.dir, memory, store.holding)? }
+    }
     w.fill = filling && st.info.settings.embedders != "{}"
     w.sparse = filling && !w.fill
     if !w.fill { w.validators = st.info.settings.vector_writers()? }
@@ -1764,7 +1789,7 @@ fn run_budget(memory: u64) -> u64 { std.num.clamp(working_memory(memory) / 8, 1,
 
 // Whether records were missing in memory for the last batch is left for this one. Each small batch would have to wait for a
 // few of them to find out by itself.
-priv fn Store.commit(s: Store, batch: Batch, memory: u64, fill: bool, mut last: Carried,
+priv fn Store.commit(s: Store, batch: Batch, memory: u64, fill: bool, keeps_vectors: bool, mut last: Carried,
     complete: [Pending] -> Result<Vec<Option<str>>, Error>) -> Change needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let stops = s.stopped()
     let st = s.acquire()?
@@ -1776,7 +1801,7 @@ priv fn Store.commit(s: Store, batch: Batch, memory: u64, fill: bool, mut last: 
     // An empty index has no records to wait for.
     let cold = last.cold && !st.info.pieces.is_empty()
     let w = Writer {
-        fill
+        fill, keeps_vectors
         fields: Fields.new(st.info.names), pending: Run.new(sic.documents.Written.new())
         change: Change { generation: 0, documents: 0, outcomes: [] }
         budget: run_budget(memory), stops, renews: s.logged, spent: st.with_joins(last), renewing: Renewing { room: join_limit(memory) / 2 }
@@ -1808,15 +1833,16 @@ pub fn Store.write(s: Store, batch: Batch, memory: u64) -> Change needs { std.sy
 
 /// Complete blocks of merged documents before indexing when embedders are configured.
 /// Return one JSON object of vectors per input, or None to remove the field.
-/// An error leaves the current generation unchanged. What the batch loads is read from `Files`.
-pub fn Store.write_with(s: Store, batch: Batch, memory: u64, complete: [Pending] -> Result<Vec<Option<str>>, Error>)
+/// An error leaves the current generation unchanged. What the batch loads is read from `Files`. If new settings leave the vectors of all documents
+/// as they are, say so with `keeps_vectors`, and nobody is asked for them.
+pub fn Store.write_with(s: Store, batch: Batch, memory: u64, complete: [Pending] -> Result<Vec<Option<str>>, Error>, keeps_vectors: bool = false)
     -> Change needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    s.transaction(batch, memory, true, complete)?
+    s.transaction(batch, memory, true, complete, keeps_vectors)?
 }
 
 priv fn Store.transaction(s: Store, batch: Batch, memory: u64, fill: bool,
-    complete: [Pending] -> Result<Vec<Option<str>>, Error>) -> Change needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    let result = Shared.with_mutex(s.writer) { mut last => try s.commit(batch, memory, fill, mut last, complete) }
+    complete: [Pending] -> Result<Vec<Option<str>>, Error>, keeps_vectors: bool = false) -> Change needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let result = Shared.with_mutex(s.writer) { mut last => try s.commit(batch, memory, fill, keeps_vectors, mut last, complete) }
     result?
 }
 
@@ -1828,6 +1854,44 @@ priv fn other_models(before: str, after: str) -> Vec<str> {
 }
 
 priv fn model_in(all: std.json.Value, name: str) -> std.json.Value { (all.get(name) ?? .Null).get("model") ?? .Null }
+
+// Puts a stored row among those to be written, with the number it has. `sent` is the order of its fields if that's another, see sent.blood.
+priv fn Writer.take_again(mut w: Writer, st: Generation, p: Place, sent: [u32], retired: view Vec<str>) fails { Error } {
+    st.trust_record(p)?
+    let s = st.segment(p.piece)
+    let (json, key) = (s.record(p.local, st.model_for(p.piece)?)?, s.key(p.local))
+    let order: Vec<u16> = if sent.is_empty() { [] } else { w.fields.at_places(json, sent)? }
+    w.pending.size += json.len() + key.len() + 160
+    let previous: Option<str> = if w.fill { .Some(json.clone()) } else { Option<str>.None }
+    let saved = st.save_vectors(p.piece, s.global(p.local))?
+    saved.retain { x => !retired.contains(x.name) }
+    w.pending.rows.push(Row { number: s.global(p.local), key, text: sic.documents.Text.new(move json), previous, saved, order })
+}
+
+// Writes some rows once more, as an update would, for the settings that hold now. They come before what else the batch does.
+priv fn Writer.put_again(mut w: Writer, mut st: Generation, store: Store, rows: [(u64, u32)],
+    complete: [Pending] -> Result<Vec<Option<str>>, Error>) needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let none: Vec<str> = []
+    // The orders of the rows of one segment, which `first` is the first of.
+    let (sent, first): (Vec<Vec<u32>>, u64) = ([], 0)
+    for k in 0..rows.len {
+        let (piece, local) = rows[k]
+        if k == 0 || rows[first].0 != piece {
+            first = k
+            sent.clear()
+            let all = st.sound_sent(piece)?
+            let orders = Orders.new(all)
+            for i in k..rows.len { if rows[i].0 != piece { break }; sent.push(orders.take(all, rows[i].1)) }
+        }
+        let p = Place { piece, local }
+        w.take_again(st, p, sent[k - first], none)?
+        let counted = (try st.trust_counts(p)) is .Ok(_)
+        let names = st.names(p, w.fields)?
+        st.retire(p, .Some(names), counted)
+        if w.full() { w.flush(mut st, store, [], complete)? }
+    }
+    w.flush(mut st, store, [], complete)?
+}
 
 priv fn Writer.rebuild(mut w: Writer, mut st: Generation, store: Store, retired: Vec<str>,
     complete: [Pending] -> Result<Vec<Option<str>>, Error>) needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
@@ -1848,16 +1912,7 @@ priv fn Writer.rebuild(mut w: Writer, mut st: Generation, store: Store, retired:
         for local in 0..s.docs {
             if local % 256 == 0 { store.check(w.stops)? }
             if !s.alive(local) { continue }
-            st.trust_record(Place { piece: i, local })?
-            let json = s.record(local, st.model_for(i)?)?
-            let key = s.key(local)
-            let places = orders.take(sent, local)
-            let order: Vec<u16> = if places.is_empty() { [] } else { w.fields.at_places(json, places)? }
-            w.pending.size += json.len() + key.len() + 160
-            let previous: Option<str> = if w.fill { .Some(json.clone()) } else { Option<str>.None }
-            let saved = st.save_vectors(i, s.global(local))?
-            saved.retain { x => !retired.contains(x.name) }
-            w.pending.rows.push(Row { number: s.global(local), key, text: sic.documents.Text.new(move json), previous, saved, order })
+            w.take_again(st, Place { piece: i, local }, orders.take(sent, local), retired)?
             if w.full() { w.flush(mut dest, store, [], complete)? }
         }
     }

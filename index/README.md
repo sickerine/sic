@@ -68,11 +68,13 @@ store. A snapshot and its segment views must stay together with any cursors made
   `b.settings` replaces all indexing settings if supplied. The writer reindexes as needed. If only columns are to come
   or go, it writes each segment once more with the same keys, documents, words and vectors, and reads the documents
   only for the new columns. See [recolumn.blood](recolumn.blood).
-  If searchable fields drop out or another one comes first, [refield.blood](refield.blood) writes each segment's words
-  once more from its lists, and no document is read. Any other order only matters to searches. With embedders or shapes,
-  or too little memory for the words of the largest segment, the writer reindexes.
-  Other separators, stop words, dictionaries and languages that change no word of the index write nothing but the settings.
-  Only for languages it may have to look whether there's Chinese, Japanese or Arabic text. See [resplit.blood](resplit.blood).
+  If there are other searchable fields or another one comes first, [refield.blood](refield.blood) writes each segment's words
+  once more from its lists. Documents are only read for the words of new fields, see [reread.blood](reread.blood). Any other
+  order only matters to searches. If embedders may see the difference and `write_with`
+  isn't told that they don't, or there's too little memory for the words of the largest segment, the writer reindexes.
+  For other separators, stop words, dictionaries or languages it reads the texts once, and writes only those rows again that get
+  other words. If these are more than a quarter, the texts are read again as those of new fields are. See [resplit.blood](resplit.blood).
+  Numbers that changed without their documents go into these the same way once their field has no column any more, see [renewed.blood](renewed.blood).
   `filterable` has legacy field names, `patterns` has attribute patterns from rules.
   Other settings and validation of settings belong to the caller.
 
