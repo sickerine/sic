@@ -249,8 +249,10 @@ struct JoinCost {
     heads: u64 = 0
     /// What the dictionaries have for all words.
     entries: u64 = 0
-    /// Only while the workers join lists: the rows that they collect for letters and short words.
+    /// Only while the workers join lists: the rows that they collect for letters and short words. It's `few` where no worker has any
+    /// for letters, of which a large join only lets some have them at a time, see `letter_workers`.
     letters: u64 = 0
+    few: u64 = 0
     /// Only once the lists are done: the lengths of the rows' counts, or the second table of narrow ones.
     counts: u64 = 0
     /// The bytes of the words' sections.
@@ -275,6 +277,8 @@ struct JoinRoom {
     texts: u64 = 0
     /// A plain table of where fields start that takes more isn't made if that can be read from the inputs.
     plain: u64 = std.u64.MAX
+    /// So much may the rows for letters take whatever the number of workers.
+    letters: u64 = std.u64.MAX
 }
 
 fn join_room(memory: u64) -> JoinRoom needs { std.tasks.Tasks } {
@@ -284,7 +288,7 @@ fn join_room(memory: u64) -> JoinRoom needs { std.tasks.Tasks } {
         lists: 6 * std.tasks.Tasks.width() * chunk_size(memory)
         // Three more go on to the file. Each takes what a worker had left when it's nearly full itself. The counts and what's
         // read of the side file go through one more each.
-        writer: 16 * chunk_size(memory), workers: std.tasks.Tasks.width(), texts: words_in_memory(memory), plain: plain_room(memory)
+        writer: 16 * chunk_size(memory), workers: std.tasks.Tasks.width(), texts: words_in_memory(memory), plain: plain_room(memory), letters: letter_room(memory)
     }
 }
 
@@ -305,6 +309,7 @@ fn JoinCost.add(mut c: JoinCost, o: JoinCost) {
     c.heads += o.heads
     c.entries += o.entries
     c.letters += o.letters
+    c.few += o.few
     c.counts += o.counts
     c.texts += o.texts
     c.lists += o.lists
@@ -328,7 +333,8 @@ fn JoinCost.word_room(c: JoinCost, room: JoinRoom) -> u64 {
     let (lists, writer) = if c.texts > room.texts { (room.lists + round, room.writer) } else { (4 * c.texts, 4 * c.texts) }
     // A packed table is copied once when it's done.
     let (starts, copy) = if !c.apart && c.texts > room.texts && c.starts > room.plain { (0u64, 0u64) } else if c.starts > PLAIN { (c.tables + c.packed, c.packed) } else { (c.tables + c.starts, 0u64) }
-    c.words + starts + c.heads + std.num.max(copy, std.num.max(c.letters + lists, std.num.max(c.counts, c.heads) + writer))
+    let letters = if c.texts > room.texts { std.num.max(c.few, std.num.min(c.letters, std.num.max(LETTER_WORKERS * letter_bytes(c.rows), room.letters))) } else { c.letters }
+    c.words + starts + c.heads + std.num.max(copy, std.num.max(letters + lists, std.num.max(c.counts, c.heads) + writer))
 }
 
 /// The most at any time.
@@ -368,7 +374,8 @@ fn Generation.join_memory(st: Generation, i: u64, mixed: bool, passed: [str]) ->
     // Two letters a worker, with three bits a row. Where rows aren't mixed the inputs may have them all, as finished bits, and the
     // workers only need two bits a row for a short word. But not after the first field has changed, or if an input lacks some.
     let workers = std.tasks.Tasks.width()
-    let letters = if mixed { workers * rows } else { std.num.max(workers * rows / 4 + 2 * rows, workers * rows * 3 / 4) }
+    let few = if mixed { workers * rows } else { workers * rows / 4 + 2 * rows }
+    let letters = std.num.max(few, workers * letter_bytes(rows))
     let (fields, _) = st.info.settings.search_order(st.info.names)
     let d = s.dictionary()
     let begin = if s.key_begin() is .Some(b) { std.hash.wyhash(b, 0) | 2 } else { TEXT_KEYS }
@@ -384,7 +391,7 @@ fn Generation.join_memory(st: Generation, i: u64, mixed: bool, passed: [str]) ->
         // Whether that's a plain table goes by the rows that are left.
         starts: 4 * (rows - p.removed.to_u64()) * (fields.len() + 1), packed: s.packed_starts(fields.len(), mixed)
         heads: d.top_bytes(), entries: d.waiting_bytes()
-        letters, counts: std.num.max(4 * rows, 2 * s.count_bytes()) + beginning_room(rows), texts: s.words().len(), lists
+        letters, few, counts: std.num.max(4 * rows, 2 * s.count_bytes()) + beginning_room(rows), texts: s.words().len(), lists
     }
 }
 
@@ -538,6 +545,17 @@ fn Generation.at_fault(st: Generation, joined: Vec<u64>) -> (Vec<u64>, Option<Er
 
 /// How large a table of where fields start may get in a join that could read that from its inputs instead, which is slower.
 priv fn plain_room(memory: u64) -> u64 { std.num.min(PLAIN, memory / 32) }
+
+/// So many workers may always collect the rows of letters at the same time.
+priv const LETTER_WORKERS: u64 = 4
+
+/// What a worker has for the first and the last letter of its range: three bits a row for each.
+priv fn letter_bytes(rows: u64) -> u64 { rows * 3 / 4 }
+
+priv fn letter_room(memory: u64) -> u64 { memory / 32 }
+
+/// How many workers may collect the rows of letters at the same time in a large join.
+priv fn letter_workers(rows: u64, memory: u64) -> u64 { std.num.max(LETTER_WORKERS, letter_room(memory) / (letter_bytes(rows) + 1)) }
 
 fn spill_words(bytes: u64, memory: u64) -> bool { bytes > words_in_memory(memory) }
 priv fn words_in_memory(memory: u64) -> u64 { working_memory(memory) / 10 }
@@ -968,10 +986,22 @@ fn Generation.combine_words(st: Generation, start: u64, runs: [Stretch], numbers
     let entries = std.sys.AtomicFile.create(path, 420) catch { e => fail io(e) }
     defer files.finish(move entries, bell)
     let first = 0u64
+    let most = letter_workers(rows, memory)
     let released = 0u64
     while first < cuts.len() {
         if pending() { return .None }
-        let count = std.num.min(cuts.len() - first, width)
+        // Few ranges have words with one of the letters that some input has no rows for. In a join of rows that lie between each other
+        // it's all of them, and then nothing would be left to do beside them.
+        let (count, collecting) = (0u64, 0u64)
+        while count < width && first + count < cuts.len() {
+            let next = first + count + 1
+            let upper: [u8] = if next < cuts.len() { cuts[next].view_of() } else { [] }
+            if ordered && plan.collects(cuts[next - 1], upper) {
+                if collecting == most { break }
+                collecting += 1
+            }
+            count += 1
+        }
         let done = std.tasks.run_workers(count) { i =>
             try st.combine_range(start, numbers, cuts, first + i, plan, ordered, bell, side, moved, told)
         }
