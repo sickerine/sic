@@ -91,7 +91,7 @@ The next step goes out only if the one before ended with 0 and its `proof.txt` h
 - `sic 4bab3db5b, … papers, 2 slices, …` at the top with some 200,000 papers (10,300,310 and 6 slices in the second step), and a line for each slice.
 - `put together in … s: … papers` with the same number: no paper is missing or there twice.
 - `the slices' … segments were linked, not copied`. If it says copied, the proof still counts, but please say so and wait: then putting all of OpenAlex together takes a copy of the whole index.
-- `at-once, … segments: … searches, 0 answered otherwise` and the same for `at-rest`. At once there are at least as many segments as slices, as the servers get too little memory to join any.
+- `at-once, … segments: … searches, 0 answered otherwise` and the same for `at-rest`. At once there are at least as many segments as slices, as `apart.sh` keeps the servers from joining any, with their usual memory.
 - With `--all` also `at-once, near vectors: …`. Those searches may be answered otherwise before the joins: among many papers sic doesn't compare all vectors, and finds a little fewer of the nearest in several segments than in one. The line says how many each found, and `WRONG` follows if it's over 2 points fewer. `differ.json` has these replies with the nearest papers beside them; please send it back too.
 - The last line `RIGHT: the same replies as one load`.
 
@@ -100,7 +100,7 @@ The sizes and times of the first step say nothing: so few papers are packed wors
 ## All 464.8 million papers, right after 2: from the separate 1,000
 `5-first465.sh` asks 200 searches of a copy on the node, so it needs the store's size and 10 GB more there, some 300 GB. The copy should take some 13 minutes, reckoned from the 395 MB/s of your downloads. After one minute the job knows, and ends if it would take over 55. It never starts sic on the store itself.
 
-**The servers have sic's usual memory for indexing, and still join nothing.** A folder `data/room` in the copy stands where sic asks the disk for room before each join, so it takes the disk for full. A file `joining` keeps it from learning a model anew each minute, in vain. Until 31 December the job held joins back with 16 MiB of memory for them instead. Searches share an eighth of that, so some half-typed ones took three to four times as long as with the usual 1 GiB. Results of `5-first465.sh` from before that say too much for those.
+**The servers have sic's usual memory for indexing, and still join nothing**, by [apart.sh](apart.sh). A folder `data/room` in the copy stands where sic asks the disk for room before each join, so it takes the disk for full. A file `joining` keeps it from learning a model anew each minute, in vain. Until 31 December the job held joins back with 16 MiB of memory for them instead. Searches share an eighth of that, so some half-typed ones took three to four times as long as with the usual 1 GiB. Results of `5-first465.sh` from before that say too much for those.
 
     H=93407ca11f19ccf2ff94b6ec8b6c067c847f41c1 B=7163247a03c0b48276957b0289929139dfa50d16; ./fetch.sh $H $B
     W=$SHARE/sic-oa/load-…                   # the load's folder. When the load has ended and nothing runs on it:

@@ -6,7 +6,7 @@
 #               and again after the background joins, whose time it takes. With --all: a million papers with every field searchable, vectors, places and shapes
 #   Needs       8 cores, 24 GB, 80 minutes, 60 GB on the node's own disk. At most 9.5 SU, likely 5. With --all likely 2. TRY=yes: 200,000 papers in 2 slices, likely 1,
 #               and 1 more for whichever comes first, as it builds the program
-#   Before      ./fetch.sh HASH, and slices_proof.py beside this file. OPENALEX is the folder with 0000.ndjson.gz to 0102.ndjson.gz, only read
+#   Before      ./fetch.sh HASH, and slices_proof.py and apart.sh beside this file. OPENALEX is the folder with 0000.ndjson.gz to 0102.ndjson.gz, only read
 #   Comes back  proof.txt, at most 40 lines, printed too, and differ.json with the replies that differ, a few MB at most. They lie in $SHARE/sic-batch/results/slices-HASH-alike, for a try in slices-HASH-try-alike
 #   Ends with   0 RIGHT, 1 WRONG, 2 no answer
 hash=${1:?HASH}; shift; batch=${BATCH:-${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")" && pwd)}}; . "$batch/node.sh" "slices-${hash:0:8}${1:-}${TRY:+-try}"

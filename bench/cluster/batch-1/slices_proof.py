@@ -11,7 +11,7 @@ Among more than 65,536 papers sic doesn't compare the vectors of all, and finds 
 about. So before the joins those searches needn't find the same papers. Instead, what both find has to be told alike, each score has to be the true one, and of
 the 50 nearest at most BEHIND fewer may be found than by the one load. With a filter that leaves few papers, all are compared and the replies have to be the same.
 WORK/proof.txt says RIGHT, or WRONG and where. WORK/differ.json has the replies that differ, with the nearest papers beside them."""
-import argparse, collections, concurrent.futures, glob, gzip, heapq, json, math, multiprocessing, operator, os, random, struct, subprocess, sys, threading, time
+import argparse, collections, concurrent.futures, glob, gzip, heapq, json, math, multiprocessing, operator, os, random, shutil, struct, subprocess, sys, threading, time
 from pathlib import Path
 
 p = argparse.ArgumentParser()
@@ -24,8 +24,6 @@ import bench
 from bench import disk, settle, to_merge
 from grow import numbered, write
 
-# With so little memory a server joins nothing, and what it says is about the slices as they are.
-APART = ["--max-indexing-memory", "1MiB"]
 WIDTH, SHARE, NEAREST, BEHIND = 32, 100, 50, .02
 work = a.work.resolve()
 plan = {**large.OPENALEX}
@@ -49,6 +47,11 @@ def stop(process):
 
 
 guards = {}
+
+
+def keep_apart(store, *end):
+    """Keeps a server that isn't running yet from joining segments, so that what it says is about the slices as they are."""
+    subprocess.run([Path(__file__).with_name("apart.sh"), f"{store}/data", *end], check=True)
 
 
 def ended(folders):
@@ -141,7 +144,7 @@ def nearest(given):
 
 def begin(folder, *flags):
     """Starts a server on a folder once, so that it has what the flags say, and tells how long that took."""
-    folder.mkdir(parents=True)
+    folder.mkdir(parents=True, exist_ok=True)
     process, client, seconds = start(a.sic, str(folder), *flags)
     return process, client, seconds
 
@@ -213,7 +216,10 @@ def main():
     store = work / "joined/store"
     ended(folders)
     given = set().union(*map(files_of, folders))
-    process, client, seconds = begin(store, "--import-slices", ",".join(folders), *APART)
+    keep_apart(store)
+    # sic takes a folder with something in it only if this file says that it's sic's own.
+    shutil.copy(f"{folders[0]}/VERSION", f"{store}/data")
+    process, client, seconds = begin(store, "--import-slices", ",".join(folders))
     shared = len(given & files_of(f"{store}/data"))
     segments = lambda: len(glob.glob(f"{store}/data/indexes/*/*.seg"))
     has = client.ask("GET", "/indexes/docs/stats")
@@ -281,7 +287,7 @@ def main():
 
     def compare(name):
         nonlocal wrong
-        both, had = [start(a.sic, str(place), *(APART if name == "at-once" else [])) for place in (work / "one/store", store)], segments()
+        both, had = [start(a.sic, str(place)) for place in (work / "one/store", store)], segments()
         took, other, some = [0.0, 0.0], [], []
         for n, (kind, body) in enumerate(asked):
             replies = []
@@ -309,7 +315,12 @@ def main():
         if some:
             compare_nearest(name, some)
 
+    # The one load has nothing left to join, but both should run alike.
+    for place in (work / "one/store", store):
+        keep_apart(place)
     compare("at-once")
+    for place in (work / "one/store", store):
+        keep_apart(place, "end")
     # Its own joins, in the background as they'd be, with searches meanwhile.
     process, client, _ = start(a.sic, str(store), "--max-indexing-memory", "4GiB", "--max-indexing-threads", str(a.cores))
     began, slow, n = time.time(), [], 0
