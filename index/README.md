@@ -130,6 +130,7 @@ search itself, so these are for that case only:
 ```blood
 s.prefetch_spellings(words: [ReadWord], pairs: bool)  // What looking up edits and splits reads.
 s.prefetch_counts(docs: [u32])                        // The word counts of a few documents.
+s.prefetch_places(words: [Postings], docs: [u32])     // Where words are in a few documents, and their word counts.
 s.prefetch_all_counts()                               // Those of all documents, in fewer, longer reads.
 s.prefetch_documents(docs: [u32])                     // The stored records of a page.
 ```
