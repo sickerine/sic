@@ -1,0 +1,148 @@
+namespace sic.filter
+
+/// A primary key at the top level is one scalar. For a common prefix and canonical decimal suffixes
+/// the number index gives its row directly. Any other spelling can match differently as a facet.
+fn primary_numbers(s: sic.index.Snapshot, name: str, field: u16, values: Members) -> Option<Ask> {
+    let count = match values { .Integers(xs) | .Codes { numbers: xs, .. } => xs.len(), .Words(words) => words.len() }
+    if count < 128 || s.segments() == 0 || std.text.contains(name, ".") || name.starts_with("_") { return .None }
+    let .Some(key) = s.primary() else { return .None }
+    if key != name { return .None }
+    let .Some(prefix) = s.segment(0).number_prefix() else { return .None }
+    let (text, numeric) = (false, false)
+    for i in 0..s.segments() {
+        let piece = s.segment(i)
+        let .Some(bytes) = piece.column_bytes(field) else { return .None }
+        let c = sic.index.Column.open(bytes)
+        if c.values != piece.docs || c.entries != piece.docs.to_u64() || c.consecutive().is_some() { return .None }
+        if i > 0 {
+            let .Some(other) = piece.number_prefix() else { return .None }
+            if other != prefix { return .None }
+        }
+        if c.numbers > 0 { numeric = true }
+        if c.numbers < c.values { text = true }
+    }
+    let numbers: Vec<u64> = []
+    match values {
+        .Integers(xs) => {
+            if prefix != "" { return .None }
+            numbers = xs.clone()
+        }
+        .Codes { prefix: wanted, numbers: xs } => {
+            if numeric || !std.bytes.eq(facet_key(prefix), facet_key(wanted)) { return .None }
+            numbers = xs.clone()
+        }
+        .Words(words) => {
+            // A spelling like 01 can match the number 1 but not the string "1".
+            if numeric && (text || prefix != "") { return .None }
+            let start = facet_key(prefix)
+            for w in words {
+                if numeric {
+                    if w.number() is .Some(x) && x >= 0.0 && x <= 9999999999.0 && x.to_u64().to_f64().to_bits() == x.to_bits() {
+                        numbers.push(x.to_u64())
+                    }
+                } else if sic.index.suffix(facet_key(w.text), start) is .Some(n) { numbers.push(n) }
+            }
+        }
+    }
+    numbers.sort_unstable()
+    numbers.dedup()
+    .Some(.Ids { field, numbers: move numbers })
+}
+
+test "long primary lists agree with the current documents after deletions, replacements and a merge" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let rules = Rules.read("[\"id\",\"tag\"]")?
+        let denied = Rules.read("[\"tag\"]")?
+        for prefix in ["", "W", "Catalog"] {
+            let store = sic.index.Store.open("db$prefix")?
+            defer sic.index.Store.close(move store)
+            let numbers: Vec<u64> = [1000000000 + (2654435761 * i) % 4000000000 for i in 0..700]
+            r.shuffle(mut numbers)
+            let chosen: Vec<u64> = [0, 1, 2, 3, 2, 512, 513, 660]
+            for _ in 0..240 { chosen.push(r.below(700)) }
+            let spellings: Vec<str> = [if prefix == "" { "${numbers[j]}" } else { "\"$prefix${numbers[j]}\"" } for j in chosen]
+            let list = std.text.join(spellings, ",")
+            for round in 0..3 {
+                if round != 2 {
+                    let b = sic.index.Batch.new()
+                    if round == 0 { b.settings = .Some(sic.index.Settings { filterable: ["id", "tag"], searchable: ["tag"] }) }
+                    let added: Vec<u64> = if round == 0 { [j for j in 0..512] } else { [1, 2, 512, 513] }
+                    if round == 1 { b.delete("$prefix${numbers[0]}") }
+                    for j in added {
+                        let id = if prefix == "" { "${numbers[j]}" } else { "\"$prefix${numbers[j]}\"" }
+                        b.put("{\"id\":$id,\"tag\":${(j + round) % 3}}")
+                    }
+                    let _ = store.write(b, 1 << 24)?
+                } else { let _ = store.merge(1 << 24)? }
+                let s = store.snapshot()?
+                defer sic.index.Snapshot.close(move s)
+                let included: Set<u64> = Set.new()
+                for j in chosen { included.insert(j) }
+                let live: Vec<(u64, u32)> = []
+                for j in 0..514 {
+                    if s.number("$prefix${numbers[j]}") is .Some(d) { live.push((j, d)) }
+                }
+                for (i, text) in [
+                    (0u64, "id IN [$list]"), (1u64, "id NOT IN [$list]"), (2u64, "tag = 1 AND id IN [$list]"),
+                    (3u64, "id IN [$list] OR tag = 1"), (4u64, "id IN [$list,other,\"${numbers[660]}\"]")
+                ] {
+                    let .Some(f) = Filter.read(std.json.encode<str>(text), Features {})? else { fail invalid("missing list") }
+                    if i == 0 {
+                        assert f.check(s, rules, true)? is .Ids { .. }
+                        assert f.check(s, rules)? is .Field { .. }
+                        assert (try f.prepare_cold(s, denied)) is .Err(_)
+                    }
+                    let want: Vec<u32> = []
+                    for (j, d) in live {
+                        let tag = (j + (if round > 0 && (j == 1 || j == 2 || j >= 512) { 1 } else { 0 })) % 3 == 1
+                        let seen = included.contains(j)
+                        if match i { 1 => !seen, 2 => seen && tag, 3 => seen || tag, _ => seen } { want.push(d) }
+                    }
+                    want.sort_unstable()
+                    let found = f.prepare_cold(s, rules)?
+                    let got: Vec<u32> = []
+                    found.each(s) { _, docs => for d in docs { got.push(d) } }
+                    assert got == want
+                }
+            }
+        }
+    }
+}
+
+test "primary lists keep the filter spelling rules even with a mixture of keys" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let rules = Rules.read("[\"id\"]")?
+        let denied = Rules.read("[{\"attributePatterns\":[\"id\"],\"features\":{\"filter\":{\"equality\":false,\"comparison\":true}}}]")?
+        for kind in 0..4 {
+            let store = sic.index.Store.open("db$kind")?
+            defer sic.index.Store.close(move store)
+            let b = sic.index.Batch.new()
+            b.settings = .Some(sic.index.Settings { filterable: ["id"], searchable: ["other"] })
+            for j in 0..500 {
+                let x = j * 3
+                let id = match kind {
+                    0 => "\"Book-$x\""
+                    1 => if j == 0 { "\"book-00\"" } else { "\"Book-$x\"" }
+                    2 => if j % 2 == 0 { "\"$x\"" } else { "$x" }
+                    _ => "$x"
+                }
+                b.put("{\"id\":$id}")
+            }
+            let _ = store.write(b, 1 << 24)?
+            let s = store.snapshot()?
+            defer sic.index.Snapshot.close(move s)
+            let list = std.text.join(["unknown" for _ in 0..160], ",")
+            let more = "book-0,BOOK-03,' BOOK-6 ',book-00,'003',6.0,9,12,9,99999999999"
+            let .Some(f) = Filter.read(std.json.encode<str>("id IN [$list,$more]"), Features {})? else { fail invalid("missing list") }
+            let old = f.prepare(s, rules)?
+            let fresh = f.prepare_cold(s, rules)?
+            assert (try f.prepare_cold(s, denied)) is .Err(_)
+            assert (f.check(s, rules, true)? is .Ids { .. }) == (kind == 0 || kind == 3)
+            let (was, now) = (Vec.new<u32>(), Vec.new<u32>())
+            old.each(s) { _, docs => for d in docs { was.push(d) } }
+            fresh.each(s) { _, docs => for d in docs { now.push(d) } }
+            assert was == now && !was.is_empty()
+        }
+    }
+}
