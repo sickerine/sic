@@ -27,6 +27,90 @@ test "retraining waits for a larger sample within budget, however much the store
     assert m.sample(128 << 20) == 0
 }
 
+test "an index that knows how many documents are expected learns once for all of them, and otherwise as ever" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let memory = 1u64 << 30
+    let m = Manifest.new()
+    m.mean_bytes = 500
+    m.training_rows = 4000 + r.below(1000)
+    m.trained_for = 10_000 + r.below(90_000)
+    for (expected, rows) in [(1_000_000u64, 50_000u64), (2_000_000, 100_000), (19_999_999, 100_000), (20_000_000, 200_000), (464_800_000, 200_000)] {
+        let enough = std.num.min(4 * rows, 400_000u64)
+        m.docs = enough - 1 - r.below(rows)
+        assert m.sample(memory, false, expected) == 0
+        // Without any model it can't wait for so many.
+        assert m.sample(memory, true, expected) > 0
+        // More than expected don't stop it.
+        for docs in [enough, enough + r.below(10_000_000)] {
+            m.docs = docs
+            assert m.sample(memory, false, expected) == rows
+        }
+        let after = m.clone()
+        after.training_rows = rows
+        after.trained_for = std.num.max(after.docs, expected)
+        after.docs = after.trained_for * 9 - 1 - r.below(after.trained_for * 8)
+        assert after.sample(memory, false, expected) == 0
+    }
+    // With little memory there are fewer rows, but never fewer than are worth it.
+    m.docs = 300_000
+    let n = m.sample(80 << 20, false, 1_000_000)
+    assert n == 0 || n >= 4 * m.training_rows && n < 50_000
+    // So few that the first model is as good, and so few that none is worth it.
+    for expected in [0u64, 1, 19_999, 20_000 + r.below(200_000)] {
+        m.docs = 1 + r.below(5_000_000)
+        assert m.sample(memory, false, expected) == m.sample(memory)
+    }
+}
+
+test "what an index learned for the expected documents lasts in the slices that begin with it" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let (few, n, expected) = (1100 + r.below(200), 24_000 + r.below(1000), 110_000 + r.below(10_000))
+        // The first write is just large enough for a model.
+        let text = std.text.repeat("word ", 100)
+        let kept: Vec<str> = []
+        for i in 0..n { kept.push("{\"id\":$i,\"name\":\"${r.below(3000)} ${r.below(3000)}\",\"text\":\"$text\"}") }
+        {
+            let store = Store.open("/db")?
+            defer Store.close(move store)
+            store.expected = expected
+            // The second time it has enough for a new model, but not for one that is made for all.
+            for (from, to) in [(0u64, few), (few, 21_000u64), (21_000, n)] {
+                let b = Batch.new()
+                if from == 0 { b.settings = .Some(Settings { searchable: [] }) }
+                for i in from..to { b.put(kept[i]) }
+                let _ = store.write(b, 1 << 30)?
+                let steps = 0u64
+                while store.merge(1 << 30)? { steps += 1; assert steps < 50 }
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                assert s.state.info.trained_for == if to == n { expected } else { few }
+            }
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.state.info.training_rows == sic.documents.rows_to_learn(expected)
+            for _ in 0..50 {
+                let i = r.below(n)
+                assert s.document(s.find("$i") ?? fail damaged("lost key"))? == .Some(kept[i].clone())
+            }
+        }
+        begin_slice("/db", 0)?
+        let store = Store.open("/db")?
+        defer Store.close(move store)
+        let first = store.snapshot()?
+        let model = first.state.info.latest_model()
+        Snapshot.close(move first)
+        assert model != 0
+        let b = Batch.new()
+        for line in kept { b.put(line) }
+        let _ = store.write(b, 1 << 30)?
+        while store.merge(1 << 30)? {}
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.len() == n && s.state.info.latest_model() == model && s.state.info.pieces.all({ p => p.model == model })
+    }
+}
+
 test "a store learns again once it could sample four times as many rows" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed)
@@ -863,4 +947,48 @@ test "a damaged record is an error, whichever copy of its model reads it" (seed:
         }
         assert refused > 0
     }
+}
+
+// Few long documents that are gone still count for how long the records are, until their segment is joined.
+priv fn ends_learning(seed: u64, expected: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let r = std.rand.seeded(seed)
+    let store = Store.open("/$expected")?
+    defer Store.close(move store)
+    store.expected = expected
+    let long = Batch.new()
+    long.settings = .Some(Settings { searchable: [] })
+    for i in 0u64..1100 {
+        let text = ""
+        for _ in 0..2200 { text.push("${100_000_000_000_000_000 + r.below(900_000_000_000_000_000)}") }
+        long.put("{\"id\":$i,\"text\":\"$text\"}")
+    }
+    let _ = store.write(long, 1 << 30)?
+    let short = Batch.new()
+    for i in 20u64..89_000 { short.put("{\"id\":$i,\"n\":${i % 7}}") }
+    let _ = store.write(short, 1 << 30)?
+    let steps = 0u64
+    while store.merge(1 << 30)? {
+        steps += 1
+        let st = store.acquire()?
+        let said = "step $steps, expected $expected: trained for ${st.info.trained_for}, rows ${st.info.training_rows}, mean ${st.info.mean_bytes}, record ${st.mean_record()}, models ${st.info.assets.len()}, segments ${st.info.pieces.len()}"
+        store.discard(move st)
+        if steps == 12 { fail Error { code: "endless", message: said } }
+    }
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    assert s.len() == 89_000
+}
+
+test "learning ends without a number of expected documents once long ones are replaced by short ones" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { ends_learning(seed, 0)? }
+}
+
+test "learning ends with a number of expected documents once long ones are replaced by short ones" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { ends_learning(seed, 440_000)? }
+}
+
+test "a manifest can say that it learned for any number of documents" {
+    let m = Manifest.new()
+    m.trained_for = std.u64.MAX
+    assert std.json.decode_bytes<Manifest>(std.bytes.of_str(std.json.encode(m)))?.trained_for == std.u64.MAX
 }

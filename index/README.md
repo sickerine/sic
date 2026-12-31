@@ -45,6 +45,9 @@ store. A snapshot and its segment views must stay together with any cursors made
   After ninefold growth, training samples live rows across every segment
   once the new sample fits at least four times as many rows as the last one.
   A sample has at most 200,000 rows, so after one of more than 50,000 only large merges learn again.
+  With `store.expected`, the number of documents that are going to come here or into slices that begin with this index, it learns once
+  for so many, as soon as it has four times as many as `rows_for_announced` says, or 400,000, and not again before there are nine times as many as expected.
+  If the memory only allows fewer, it learns again once it can from at least four times as many.
   Each segment keeps its model until a merge rewrites its records.
 - A merge of 1.5 million documents or more first learns from up to 56,500 of them, from all over. It takes the new model if that
   makes a thousand of them at least 20% smaller. To find out cheaply, it learns from a tenth of these first, and stops there
@@ -637,7 +640,9 @@ The next open removes any temporary files left by a process exit.
 
 The largest segment in a group must cost at most four times the rest of the group
 together. A few edits can therefore merge with one another while leaving a large
-segment alone. A bulk load that fits can settle in one pass even with dozens of runs.
+segment alone. Between small batches, if all the remaining segments fit, the writer first looks for
+a group at the end with at least twice as many bytes as its largest segment. If there
+is none, the original group still joins. A bulk load that fits can settle in one pass even with dozens of runs.
 
 Segments also stay apart if a joined one would need more than 32 bits for some of its numbers: 4 GB of keys as text or of
 counts per field, or 4,294,967,295 values in a column ([together.blood](together.blood)). They're searched together as they are.

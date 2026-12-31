@@ -193,3 +193,5 @@ than 50,000 rows only merges of 1.5 million documents or more learn again, from
 what they merge. If a large collection arrives sorted, it still helps to send
 documents from all over it first and let the merges finish: at least 1.2 million,
 of which 125,000 in the first write, as its size decides when it learns again.
+An index that's told how many documents are expected learns for all of them once it has four
+times the rows it takes, or 400,000. `rows_for_announced(rows)` tells how many: as above, but 200,000 from 20 million documents on.

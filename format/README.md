@@ -15,6 +15,10 @@ f.document(splitter, names, doc, { name => languages of the field }, mut out)
 - **`document`** appends `"_formatted":{..}`, `"_matchesPosition":{..}`, both or nothing, with a comma between them, and says whether it was anything.
 - The languages are the query's if it has some, else those of the field, as for indexing.
 
+For long Latin texts, the first letters of the query words and their alternatives tell which stretches need splitting. The first crop and a crop on either side of every possible match keep the original punctuation and byte offsets. When the stretches take up much of the text, or a word depends on its surroundings, the usual reader takes over.
+
+For Japanese fields with an explicit language, searches whose words begin with ideographs can skip whole stretches of ordinary Kana and ideographs. Each retained stretch starts and ends at a separator or the end of the field. The dictionary sees each complete piece, including the characters before a possible match that can change where a word starts.
+
 A text is read as far as the crop needs: if all matches are for the same words of the query, up to the first that stands alone, for none after it can be better.
 
 Things that look odd are Meilisearch's: numbers become strings in `_formatted`, of several values of a field only the last with matches has places, and if every match is a phrase longer than the window the whole text can be shown.

@@ -270,3 +270,124 @@ test "every document with a letter is counted after its best documents fill the 
         assert answer.total == 801
     }
 }
+
+test "a stored prefix can win late in the first field or only in the second" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"] })
+        let words = ["red", "dry", "new"]
+        let count = 320 + r.below(64)
+        let late = 257 + r.below(count - 258)
+        for group in 0..words.len() {
+            let word = words[group]
+            for i in 0..count {
+                let id = group * count + i
+                // Every first pair ties. The first page gets adjacency from the body,
+                // but only a later row has the last word in the right place.
+                let title = "$word fox"
+                if group != 0 && (i < 32 || i == late) {
+                    let end = if group == 1 || i != late { "ant" } else { "a" }
+                    title = "$title far $end"
+                }
+                let body = if i == late { "old fox ant" } else { "fox ant" }
+                batch.put("{\"id\":$id,\"title\":\"$title\",\"body\":\"$body\"}")
+            }
+        }
+        let _ = store.write(batch, 16 << 20)?
+        let disk = store.snapshot()?
+        defer sic.index.Snapshot.close(move disk)
+        let settings = Settings.of(disk)
+        let s: Reader<Plain> = Reader { snapshot: disk, tokenizer: settings.splitter(), columns: Plain {} }
+        for group in 0..words.len() {
+            let q = Query { q: "${words[group]} fox a", limit: 1 + r.below(10) }
+            let expected = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
+            assert expected.hits[0].doc.to_u64() == group * count + late
+            // Ask the bounded walk directly. Falling back would hide a premature exit.
+            let p = prepared(s, settings, parse(s.tokenizer, q, settings), Plan {}, true)
+            p.complete(disk)
+            assert p.extension() != GAP && p.cursors[p.extension()].summarized()
+            let job = from_plan(s, settings, q, 4096, move p, settings.begin())
+            let ids: Vec<u32> = [(group * count + i).to_u32() for i in 0..count]
+            let max = job.initial.maximum(job.plan, settings, "typo")
+            let top = job.wide(s, disk, settings, q, 0, 0, max, [], q.limit, ids, nobody, .None, false, true)
+            top.count = ids.len()
+            let answer = top.answer(job, settings, Page.new(s, q, settings.maximum))
+            assert std.json.encode(answer) == std.json.encode(expected)
+        }
+    }
+}
+
+test "a prefix bound needs one path and all the spellings that can win" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        let changes = sic.index.Batch.new()
+        for piece in 0..3 {
+            let batch = sic.index.Batch.new()
+            if piece == 0 { batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"], sortable: ["n"] }) }
+            for i in 0..128 {
+                let id = piece * 128 + i
+                let title = if i == 0 { "red fox ant redfox a" } else { ["red fox", "redfox", "fox red", "red fox antlers"][r.below(4)] }
+                let body = if i == 0 { "red fox antler angler" } else { ["fox ant", "red fox antler", "a fox", "fox angler"][r.below(4)] }
+                batch.put("{\"id\":$id,\"title\":\"$title\",\"body\":\"$body\",\"n\":${r.below(16)}}")
+                if i == 1 || i > 1 && r.below(13) == 0 { changes.delete("$id") }
+            }
+            let _ = store.write(batch, 8 << 20)?
+        }
+        let _ = store.write(changes, 8 << 20)?
+        let disk = store.snapshot()?
+        defer sic.index.Snapshot.close(move disk)
+        assert disk.segments() > 1 && disk.len() < 384
+        let settings = Settings.of(disk)
+        settings.maximum = 96
+        // Sorting after position leaves the first three rules eligible on their own.
+        settings.rules = ["words", "typo", "proximity", "attributeRank", "wordPosition", "sort", "exactness"]
+        for text in ["red fox an", "red fox a", "red fox antler", "red fox antlar", "red fox a missing"] {
+            for kind in 0..5 {
+                let q = Query { q: text.clone(), limit: 1 + r.below(10), offset: r.below(5) }
+                if kind == 1 { q.fields = .Some([settings.fields[1]]) }
+                if kind >= 3 { q.sort = [if kind == 3 { "n:asc" } else { "n:desc" }] }
+                settings.weights = if kind == 2 { [0, 0] } else { [0, 1] }
+                let columns = Table { sort: sic.filter.Sort.prepare(disk, q.sort) }
+                let s: Reader<Table> = Reader { snapshot: disk, tokenizer: settings.splitter(), columns }
+                let expected = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
+                assert std.json.encode(run(s, settings, q, 4096)) == std.json.encode(expected)
+                if text == "red fox antlar" || text == "red fox a missing" { continue }
+                let plan = prepared(s, settings, parse(s.tokenizer, q, settings), Plan {}, true)
+                plan.complete(disk)
+                let job = from_plan(s, settings, q, 4096, move plan, settings.begin())
+                // Keep the typo form as well, even when the first class fills the page.
+                let p = job.plan.spellings(3, .None, true)
+                let path = Path {}
+                for i in 0..3 { path.terms[i] = (i + 1).to_u8() }
+                let graph = Graph { paths: [path] }
+                let tail = p.extension()
+                assert tail != GAP
+                let eligible = job.title_bound(settings, q, 2, p, graph.literal(p), tail)
+                assert eligible == (kind == 0 && text == "red fox a")
+                if text != "red fox a" { continue }
+                graph.paths[0].terms[2] = 0
+                graph.paths[0].dropped = 1
+                assert !job.title_bound(settings, q, 2, p, graph.literal(p), tail)
+                // The tiny store doesn't meet the list-size threshold. Exercise
+                // the caller too, with a live document that fits both paths.
+                let max = job.initial.maximum(job.plan, settings, "typo")
+                if kind >= 3 {
+                    assert job.wide(s, disk, settings, q, 0, 0, max, [], 1, [0], nobody, .None, false, true).best.is_empty()
+                } else if kind == 0 {
+                    let joined = false
+                    for way in job.initial.paths {
+                        if way.dropped != 0 || !job.plan.joined(way) || way.terms[2] == 0 { continue }
+                        joined = true
+                        assert job.wide(s, disk, settings, q, 0, 0, max, [], 1, [0], nobody, .Some(way), false, true).best.is_empty()
+                    }
+                    assert joined
+                }
+            }
+        }
+    }
+}

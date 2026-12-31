@@ -100,7 +100,11 @@ The default limit is **100 MB (100,000,000 bytes) per request after unpacking**.
 
 A very large set can be loaded in slices, each by a server of its own, also on other computers. In the end one server starts from their folders. It doesn't read the documents again and needs no more room on the disk.
 
-First load a small sample with the settings you want, and [make a snapshot](https://www.meilisearch.com/docs/reference/api/snapshots). Take the sample from the whole set, so that it has every field and sic learns from all kinds of documents how to pack them. With a built-in embedder its vectors also decide how all others are found, so take 100,000 documents or more. sic refuses a sample that has none. Each server then starts from that snapshot, without the sample's documents:
+First load a small sample with the settings you want, and [make a snapshot](https://www.meilisearch.com/docs/reference/api/snapshots). Take the sample from the whole set, so that it has every field and sic learns from all kinds of documents how to pack them. With a built-in embedder its vectors also decide how all others are found, so take 100,000 documents or more. sic refuses a sample that has none.
+
+Start the sample's server with `--expected-documents` and the number of all documents that the slices will have together, and give it 400,000 or more. Once it has them it learns for that many how to pack them. Wait until it's idle before you make the snapshot. Then no slice has to learn again and pack all it has a second time.
+
+Each server then starts from that snapshot, without the sample's documents:
 
 ```sh
 ./sic --db-path slice0 --import-snapshot sample.snapshot --slice-from 0
@@ -163,7 +167,11 @@ messages and the exit codes. `--help` lists what each option does. These are dif
 | `--s3-…`, `--experimental-s3-…` | aren't there yet, and sic refuses to start with them |
 | `ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` | do nothing yet: sic asks other servers directly, such as those of embedders and webhooks |
 
-`--slice-from` and `--import-slices` are sic's own, see [above](#loading-with-several-servers).
+`--slice-from` and `--import-slices` are sic's own, see [above](#loading-with-several-servers). So is `--expected-documents`, the number of documents
+that an index is going to have. sic learns from the first documents how to pack all, and usually again once it has many more, for which it writes
+those it has a second time. If it knows how many come, it learns once, from at most 100,000, or 200,000 if 20 million or more come, as soon as it has four times as many, or 400,000.
+That's worth it from about 400,000 documents on. A wrong number only costs time or room: with one that's far too large, up to 400,000 documents stay as the first small sample taught to pack them.
+While small uploads keep coming, or with little memory, it can only learn from fewer. Then it may learn a few times, each time from at least four times as many as before.
 
 What does nothing is named at the start if it was given, except `--no-analytics`, and so is every variable that begins with
 `MEILI_` and isn't known. [options.blood](options.blood) has them all,
@@ -265,7 +273,7 @@ for each processor and at least 10 (`QUICK`), however many clients ask, and up t
 
 | What | At most | For each | Set by |
 | --- | --- | --- | --- |
-| Indexing and joins | 1 GiB, a budget and no hard limit: the peak can be higher, see below | server | `--max-indexing-memory`, `working_memory` in [write.blood](../index/write.blood), `join_limit` in [merge.blood](../index/merge.blood) |
+| Indexing and joins | 1 GiB, or a quarter of the memory there is if that's less: the machine's or the least limit of its groups (cgroup v1 or v2). Each time the system ends sic because memory ran out, it's started again with half of that, but at least 16 MiB, and the next start after a week without such an end gets twice as much again; a running server keeps what it has. Joins beside batches and small ones always take 16 MiB and aren't made smaller. If its group has `memory.oom.group`, the system ends the keeper too, and the next start has all of it again. A budget and no hard limit: the peak can be higher, see below | server | `--max-indexing-memory`, `usual_memory` in [tasks.blood](../tasks/tasks.blood), `working_memory` in [write.blood](../index/write.blood), `join_limit` in [merge.blood](../index/merge.blood) |
 | An upload of documents | its longest document and some MB, the rest is a file | upload | `PIECE`, `STEP` and `WINDOW` in [upload.blood](upload.blood) and [source.blood](source.blood) |
 | A Brotli body | the unpacked body plus a mapped file for large inputs, at most 4 at a time | server | `UNPACKED` in [serve.blood](serve.blood) |
 | Any other JSON body | 100 MB, **with no limit for all together** | connection | `--http-payload-size-limit` |

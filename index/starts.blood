@@ -14,38 +14,64 @@ priv const COARSE: u64 = 512
 /// Where the records around take more than this, it's cheaper to wait for the lengths than to read what's likely in vain.
 priv const GUESS_MOST: u64 = 256 << 10
 
-/// Where a segment's records lie, roughly. It takes five bytes for 128 rows, and is empty until somebody reads the directory for it.
+/// Each group of eight starts has the first, a place in the lengths, and seven nine-bit gaps.
+/// If any gap is too wide, the high bit points to the other seven starts in full.
+priv const WIDE_STARTS: u64 = 1u64 << 63
+
 struct RecordStarts {
-    priv records: Vec<std.sync.Atomic<u32>>
-    priv lengths: Vec<std.sync.Atomic<u32>>
-    priv ready: std.sync.Atomic<bool>
+    priv groups: Vec<(u32, u32, u64)>
+    priv wide: Vec<u32> = []
 }
 
-fn RecordStarts.new(rows: u32) -> RecordStarts {
+fn RecordStarts.read(rows: u32, table: [u8], lengths: sic.documents.Lengths) -> RecordStarts {
     let n = (rows.to_u64() + ROWS_A_START - 1) / ROWS_A_START
-    RecordStarts { records: Vec.zeroed_atomic_u32(n), lengths: Vec.zeroed_atomic_u32((n + PLACED - 1) / PLACED), ready: std.sync.Atomic.new(false) }
+    let groups = (n + PLACED - 1) / PLACED
+    let out = RecordStarts { groups: Vec.with_capacity<(u32, u32, u64)>(groups) }
+    for g in 0..groups {
+        let i = g * PLACED
+        let (start, place) = lengths.place(table, i * ROWS_A_START)
+        let first = std.num.min(start / COARSE, std.u32.MAX.to_u64())
+        let previous = first
+        let gaps = 0u64
+        let end = std.num.min(n, i + PLACED)
+        for j in i + 1..end {
+            let (at, _) = lengths.place(table, j * ROWS_A_START)
+            let next = std.num.min(at / COARSE, std.u32.MAX.to_u64())
+            // A damaged directory may even go backwards. These are guesses only.
+            if next < previous || next - previous >= 512 {
+                gaps = WIDE_STARTS | out.wide.len()
+                for k in i + 1..end {
+                    let (x, _) = lengths.place(table, k * ROWS_A_START)
+                    out.wide.push(std.num.min(x / COARSE, std.u32.MAX.to_u64()).to_u32())
+                }
+                break
+            }
+            gaps |= (next - previous) << (9 * (j - i - 1))
+            previous = next
+        }
+        out.groups.push((first.to_u32(), std.num.min(place / 4, std.u32.MAX.to_u64()).to_u32(), gaps))
+    }
+    out
 }
 
-fn RecordStarts.known(s: RecordStarts) -> bool { s.ready.load(.Acquire) }
-
-/// Reads them from the directory. Two threads may do it at once, for both write the same.
-fn RecordStarts.fill(s: RecordStarts, table: [u8], lengths: sic.documents.Lengths) {
-    for i in 0..s.records.len() {
-        let (start, place) = lengths.place(table, i * ROWS_A_START)
-        s.records[i].store(std.num.min(start / COARSE, std.u32.MAX.to_u64()).to_u32(), .Relaxed)
-        if i % PLACED == 0 { s.lengths[i / PLACED].store(std.num.min(place / 4, std.u32.MAX.to_u64()).to_u32(), .Relaxed) }
-    }
-    s.ready.store(true, .Release)
+priv fn RecordStarts.start(s: RecordStarts, i: u64) -> u64 {
+    let (first, _, gaps) = s.groups[i / PLACED]
+    let n = i % PLACED
+    if n == 0 { return first.to_u64() }
+    if gaps & WIDE_STARTS != 0 { return s.wide[(gaps & ~WIDE_STARTS) + n - 1].to_u64() }
+    let at = first.to_u64()
+    for k in 0..n { at += (gaps >> (9 * k)) & 511 }
+    at
 }
 
 /// Which bytes of the table have the lengths of this row, and which of the records most likely have its record. Those are none if too
 /// much would have to be read. `table` and `records` are how long both are.
 fn RecordStarts.guess(s: RecordStarts, row: u64, rows: u64, table: u64, records: u64) -> ((u64, u64), (u64, u64)) {
     let i = row / ROWS_A_START
-    let at = s.lengths[i / PLACED].load(.Relaxed).to_u64() * 4
-    let to = if i / PLACED + 1 < s.lengths.len() { s.lengths[i / PLACED + 1].load(.Relaxed).to_u64() * 4 } else { table }
-    let first = s.records[i].load(.Relaxed).to_u64() * COARSE
-    let end = if i + 1 < s.records.len() { (s.records[i + 1].load(.Relaxed).to_u64() + 1) * COARSE } else { records }
+    let at = s.groups[i / PLACED].1.to_u64() * 4
+    let to = if i / PLACED + 1 < s.groups.len() { s.groups[i / PLACED + 1].1.to_u64() * 4 } else { table }
+    let first = s.start(i) * COARSE
+    let end = if (i + 1) * ROWS_A_START < rows { (s.start(i + 1) + 1) * COARSE } else { records }
     let lengths = (std.num.min(at, table), std.num.min(to, table))
     end = std.num.min(end, records)
     if first >= end || end - first > GUESS_MOST { return (lengths, (0, 0)) }
