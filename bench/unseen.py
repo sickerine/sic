@@ -21,7 +21,7 @@ CUES = set("what who which when where why how is are do does did can could has h
 
 
 def source(name, file):
-    path = Path(file)
+    path = Path(file + ".parquet" if name == "bright" else file)
     if not path.exists():
         suffix = "/economics-00000-of-00001.parquet" if name == "bright" else ""
         subprocess.run(["curl", "-fsSL", "--retry", "4", "--retry-all-errors", "--connect-timeout", "20",
