@@ -178,8 +178,9 @@ before opening a part with `Lists.open` or `Part.open`.
 
 For local results the server reads the lists nearest to the question until it
 has seen 196,608 rows, or more in an index of over 3.7 million (`budget` in [own.blood](own.blood)):
-393,216 of 10 million, and 5 times as many of 100 million. It refines up to
-200 vector hits before the standard hybrid merge. A small filter
+393,216 of 10 million, and 5 times as many of 100 million. It refines the best
+200 vector hits before the standard hybrid merge, or 400 for whoever wants more than 100 (`depth` in [search.blood](search.blood)).
+The first 100 always come from the first 200, so that each page of a question goes on where the one before it ended. A small filter
 selects all matching rows directly. Similarity reconstructs a query
 direction from both parts. Public vector retrieval runs the local
 model again on the original prompt, in batches for document pages.
@@ -264,13 +265,13 @@ The other file stores two more magnitude bits per coordinate and its own
 two bfloat16 factors. That adds 100 bytes per row. The first pass reads
 only the lists. Neither file holds the original vector.
 
-Pass the rows of the best hits of a segment, `REFINEMENT` at most, to
+Pass the rows of the best hits of a segment, `DEEPEST` at most, to
 `lists.details`. Fetch each returned range from the second file, then call
 `lists.refine_read` on what was read. Documents found only by words can be
-among them. The best 200 can change places. Later ranks stay put.
+among them. Only these can change places. Later ranks stay put.
 
-With one live physical row per document, the second file receives at
-most 200 100-byte reads. A record can straddle two pages, and a word-only
+With one live physical row per document, the second file receives a
+100-byte read for each of them. A record can straddle two pages, and a word-only
 hit can also fault in the upper bits from the primary lists. The server refines
 this way. The program in `embedders/cluster.blood` that measures it can also
 add up the scores of both lists, with `blend`.

@@ -28,6 +28,9 @@ namespace sic.tasks
 // What the disk refuses to make safe, and somebody was told so, is written over with as many bytes of nothing:
 //
 //   VOID     zeros until the end
+//
+// Only tasks are. The end of a batch with such a task stays, and a start skips it because the task is missing. A power cut may bring
+// the task back until the next sync, and then all of the batch counts. So nothing else that counts is written before that sync.
 
 const HEAD: u64 = 12
 
@@ -65,11 +68,17 @@ linear struct Log {
     priv sure: u64 = 0
     /// Up to where the log is known to be safe.
     safe: u64 = 0
+    /// Whether a power cut can still bring back the log before. That has what's safe here too, but may be shorter.
+    moved: bool = false
+    /// A power cut can bring back what was behind `end`: what a crash left was only cut off, or a record was refused that the disk may have.
+    loose: bool = false
     /// The end of a batch that was refused, by this process or the one before, may be on disk nevertheless, see [[Log.clear]].
     /// Commits of joins need no file that only they name.
     left: bool = false
     /// The last sync failed.
     failed: bool = false
+    /// How many syncs failed that weren't for others. Another one that was under way may call it a success all the same.
+    missed: u64 = 0
     /// How many logs this process had before this one. The file can't tell, as two of them take turns.
     turn: u64 = 0
 }
@@ -193,14 +202,22 @@ fn Log.close(move l: Log) needs { std.sys.Fs } {
 /// Adds a record and tells where in the file it starts. It's safe after the next `sync`. If the disk is full, `keep` is how
 /// many bytes have to be left for others.
 fn Log.append(mut l: Log, record: [u8], keep: u64 = 0) -> u64 needs { std.sys.Fs } fails { Error } {
+    // It was made without the refused batch, so a start that finds both would mix them.
+    if l.left && (record[0] == BATCH || record[0] == COMMITS || record[0] == CHANGE) { l.clear()? }
+    // Else what was there could stand in this one's place again, or behind it.
+    if l.loose { l.blank_from(l.end)? }
     let frame = std.bytes.Bytes.with_capacity(HEAD + record.len())
     push_frame(mut frame, record, l.mark)
     l.begin()?
     let at: u64 = l.end + HEAD
     let more: u64 = if l.end + frame.len() + KEPT > l.filled { FILL } else { keep }
-    if (try l.put(frame, more)) is .Err(x) {
-        l.put(frame, keep) catch { _ => {
-            if record[0] == BATCH { l.left = true }
+    let touched = false
+    if (try l.put(frame, more, mut touched)) is .Err(x) {
+        l.put(frame, keep, mut touched) catch { _ => {
+            if touched {
+                l.loose = true
+                if record[0] == BATCH { l.left = true }
+            }
             fail x
         } }
     }
@@ -208,15 +225,24 @@ fn Log.append(mut l: Log, record: [u8], keep: u64 = 0) -> u64 needs { std.sys.Fs
     at
 }
 
-/// Writes a frame and sees to it that the file has so many bytes behind it. Blocks that are there already have their zeros.
-priv fn Log.put(mut l: Log, frame: std.bytes.Bytes, more: u64) needs { std.sys.Fs } fails { Error } {
+/// Writes a frame and sees to it that the file has so many bytes behind it. Blocks that are there already have their zeros. `touched` is
+/// set once all of the frame may be in the file.
+priv fn Log.put(mut l: Log, frame: std.bytes.Bytes, more: u64, mut touched: bool) needs { std.sys.Fs } fails { Error } {
     let end: u64 = l.end + frame.len()
     let bytes: std.bytes.Bytes = frame.clone()
     // What was taken back is cleared by the same write, so nothing can follow this frame that isn't cleared.
     if l.stale > end { bytes.resize(l.stale - l.end, 0) }
     let to: u64 = std.num.max(l.filled, end + more)
     let written = try {
-        if end > l.filled { bytes.resize(to - l.end, 0) } else if to > l.filled { write_all_at(l.fd, l.filled, Vec.filled<u8>(to - l.filled, 0))? }
+        // What the file has no blocks for goes first. If the disk is full, the frame isn't there without its beginning.
+        if end > l.filled {
+            bytes.resize(to - l.end, 0)
+            let own: u64 = l.filled - l.end
+            touched = touched || own == 0
+            write_all_at(l.fd, l.filled, bytes.view_of()[own..])?
+            bytes.truncate(own)
+        } else if to > l.filled { write_all_at(l.fd, l.filled, Vec.filled<u8>(to - l.filled, 0))? }
+        touched = true
         write_all_at(l.fd, l.end, bytes)?
     }
     if written is .Err(x) {
@@ -240,13 +266,10 @@ fn Log.clear(mut l: Log) needs { std.sys.Fs } fails { Error } {
     // All of it each time, as in `write_again`. The records that wait may be what the refused end is written over with.
     for (at, frame) in l.unsynced { write_all_at(l.fd, at, frame)? }
     write_all_at(l.fd, l.end, Vec.filled<u8>(l.filled - l.end, 0))?
-    l.sync() catch { x => {
-        // The next sync for others has to write theirs again too.
-        l.failed = true
-        fail x
-    } }
+    l.sync_own()?
     l.stale = 0
     l.left = false
+    l.loose = false
 }
 
 /// Gives back what the file has behind the room for the next records.
@@ -257,7 +280,7 @@ fn Log.trim(mut l: Log) needs { std.sys.Fs } {
     l.stale = std.num.min(l.stale, to)
 }
 
-/// Takes back everything from a point on that was written since the last sync.
+/// Takes back everything from a point on that was written since the last sync. Only tests do, to leave something behind the end.
 fn Log.rewind(mut l: Log, at: u64) {
     l.unsynced.retain { x => x.0 < at }
     l.stale = std.num.max(l.stale, l.end)
@@ -292,6 +315,9 @@ fn Log.is_sure(l: Log) -> bool { l.found <= std.num.max(l.start, l.sure) }
 /// Whether the record at `at` can't get lost any more.
 fn Log.has_safe(l: Log, at: u64) -> bool { at < std.num.max(l.safe, l.sure) }
 
+/// How long the log will be at least, whatever happens. A start refuses one that's shorter than was noted.
+fn Log.least(l: Log) -> u64 { if l.moved { 0 } else { l.safe } }
+
 /// Keeps what's written until it's synced.
 fn Log.keep(mut l: Log) { l.keeps = true }
 
@@ -299,6 +325,7 @@ fn Log.keep(mut l: Log) { l.keeps = true }
 fn Log.synced(mut l: Log, end: u64) {
     l.unsynced.retain { x => x.0 >= end }
     l.safe = end
+    l.moved = false
     l.found = 0
     l.failed = false
 }
@@ -372,6 +399,15 @@ fn Log.sync(l: Log) needs { std.sys.Fs } fails { Error } {
     std.sys.Fs.sync(l.fd, HOW) catch { e => fail from_io(e) }
 }
 
+/// Syncs while records may wait for a sync by others. If it fails, theirs has to write those again too.
+priv fn Log.sync_own(mut l: Log) needs { std.sys.Fs } fails { Error } {
+    l.sync() catch { x => {
+        l.failed = true
+        l.missed += 1
+        fail x
+    } }
+}
+
 /// Check even the last few bytes. A later write may have reached the disk before an earlier one.
 fn all_zero(bytes: [u8]) -> bool {
     let i = 0u64
@@ -387,7 +423,10 @@ fn all_zero(bytes: [u8]) -> bool {
 fn Log.go_on_from(mut l: Log, at: u64, blank: bool, sure: u64) needs { std.sys.Fs } fails { Error } {
     l.found = at
     l.sure = std.num.min(sure, at)
-    if blank { l.end = at } else if (try l.blank_from(at)) is .Err(_) { l.cut(at)? }
+    if blank { l.end = at } else if (try l.blank_from(at)) is .Err(_) {
+        l.cut(at)?
+        l.loose = true
+    }
 }
 
 /// Puts zeros behind a point, as many as the file grows by, and drops the rest. Some of what a crash left there may be whole
@@ -396,10 +435,11 @@ priv fn Log.blank_from(mut l: Log, at: u64) needs { std.sys.Fs } fails { Error }
     let to: u64 = std.num.min(l.filled, at + FILL)
     write_all_at(l.fd, at, Vec.filled<u8>(to - at, 0))?
     std.sys.Fs.truncate(l.fd, to) catch { e => fail from_io(e) }
-    l.sync()?
+    l.sync_own()?
     l.end = at
     l.filled = to
     l.stale = 0
+    l.loose = false
 }
 
 /// Keeps the last record, which starts at `at`, as if it had been written just now. Its loss alone is no loss.
@@ -614,15 +654,16 @@ fn Flusher.reach(mut f: Flusher, n: u64, queue: Shared<Mutex<Queue>>, name: bool
 
 priv fn Flusher.sync(mut f: Flusher, queue: Shared<Mutex<Queue>>) needs { std.sys.Fs } fails { Error } {
     if f.moved { f.settle()? }
-    let (all, end): (u64, u64) = Shared.with_mutex(queue) { mut q =>
+    let (all, end, missed): (u64, u64, u64) = Shared.with_mutex(queue) { mut q =>
         if f.lost || q.log.failed { q.log.write_again()? }
-        (q.written, q.log.end)
+        (q.written, q.log.end, q.log.missed)
     }
     f.lost = true
     std.sys.Fs.sync(f.fd, HOW) catch { e => fail from_io(e) }
-    f.lost = false
-    f.safe = all
     Shared.with_mutex(queue) { mut q =>
+        if q.log.missed != missed { fail internal("Another sync of the log failed meanwhile.") }
+        f.lost = false
+        f.safe = all
         q.log.synced(end)
         // If there's more by now, the next sync says so for all of it, unless that's much already.
         if q.log.end == end || end >= q.log.vouched + UNSAID { q.log.vouch(end) }

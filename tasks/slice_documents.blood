@@ -1,0 +1,69 @@
+namespace sic.tasks
+
+/// A run of checked NDJSON from a file that stays with the caller. Lines are numbered from one.
+pub struct SlicePart {
+    pub path: str
+    pub first: u64
+    pub lines: std.bytes.Bytes
+}
+
+/// The writer may sample and read the same bytes. Neither operation consumes the other's input.
+priv layer InMemory(body: Shared<std.bytes.Bytes>): sic.index.Files {
+    fn size(_path: str) -> u64 fails { sic.index.Error } { Shared.with(body) { b => b.len() } }
+
+    fn read(_path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 fails { sic.index.Error } {
+        Shared.with(body) { b => copy_part(b, at, size, mut out) }
+    }
+
+    fn sample(_path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 fails { sic.index.Error } {
+        Shared.with(body) { b => copy_part(b, at, size, mut out) }
+    }
+
+    // No task waits for these documents, and only the log written at the end makes them count.
+    fn may_keep() fails { sic.index.Error } { }
+}
+
+priv fn copy_part(b: std.bytes.Bytes, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 {
+    if at >= b.len() { return 0 }
+    let n = std.num.min(size, b.len() - at)
+    out.push_bytes(b.view_range(at, at + n))
+    n
+}
+
+/// The sample is already out of the index. Only the log written after the last part makes the slice visible.
+fn Options.fill_slice(o: Options, c: Catalog, move part: SlicePart, next: || -> std.Result<Option<SlicePart>, Error>)
+    needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error }
+{
+    let names = c.names()
+    if names.len() != 1 { fail internal("--slice-documents needs a snapshot of exactly one index.") }
+    let x = c.indexes.get_cloned(names[0]) ?? fail bad_dump()
+    let settings = c.settings_of(x.uid)
+    let store = sic.index.Store.open("${o.dir}/indexes/${x.dir}") catch { e => fail about(x.uid, e) }
+    defer sic.index.Store.close(move store)
+    let asked = Shared.new_mutex(sic.embedders.Tally.new())
+    defer Shared.release_mutex_with(move asked) { move _ => () }
+    let pending: Option<SlicePart> = .Some(move part)
+    while pending.take() is .Some(piece) {
+        let batch = sic.index.Batch.new()
+        batch.load(piece.path, false)
+        {
+            let body = Shared.new(move piece.lines)
+            defer Shared.release(move body)
+            provide { InMemory(body) } {
+                o.import_batch(store, x.uid, batch, settings, o.lenient, asked) catch { e =>
+                    fail Error.new(e.code, "${piece.path} from line ${piece.first}: ${e.message}")
+                }
+            }
+        }
+        // Keep the number of small segments bounded even with many input files.
+        loop {
+            let snap = store.snapshot() catch { e => fail about(x.uid, e) }
+            let many = snap.needs_trim(o.memory, SEGMENTS)
+            sic.index.Snapshot.close(move snap)
+            if !many { break }
+            let joined = store.merge_with_room(o.memory, std.sync.WaitFlag.new(), { _ => true }, false, false, true) catch { e => fail about(x.uid, e) }
+            if !joined { break }
+        }
+        pending = next()?
+    }
+}

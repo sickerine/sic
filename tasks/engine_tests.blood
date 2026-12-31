@@ -1,5 +1,10 @@
 namespace sic.tasks
 
+/// Does one batch with room for a join.
+fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    e.step_with_room() { _ => true }?
+}
+
 priv const UIDS: [str; 3] = ["films", "books", "songs"]
 
 test "a finished batch stays visible when idle work yields and when it finishes" (seed: u64) {
@@ -175,8 +180,9 @@ priv fn by_name(d: std.json.Value) -> str {
 }
 
 /// Everything in an index, by id.
-fn contents(e: Engine, uid: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { Error } {
-    let r = e.read(uid)?
+/// The documents of an index. Only without `settings` can it be the one that the thread has open.
+fn contents(e: Engine, uid: str, settings: bool = true) -> Vec<(str, str)> needs { std.sys.Fs } fails { Error } {
+    let r = e.read(uid, .None, settings)?
     defer Reader.close(move r)
     let out: Vec<(str, str)> = []
     for w in 0..r.snapshot.windows() {
@@ -1650,7 +1656,8 @@ test "a batch only has tasks that are safe, whatever kind the others are, and wa
     }
 }
 
-test "what a search has seen is there after a power cut, also of a task that nobody was told of yet" {
+test "what a search has seen of a task that nobody was told of yet is there after a power cut, or the task isn't either" {
+    let gone: u64 = 0
     // What a power cut leaves of the bytes that weren't safe is up to its seed.
     for seed in 0..32u64 {
         // Whether the documents are in a file, and whether another process has found the task that this one's writer left.
@@ -1670,6 +1677,8 @@ test "what a search has seen is there after a power cut, also of a task that nob
                     let next = Engine.open(options)?
                     std.mem.swap(mut next, mut e)
                     Engine.close(move next)
+                    // The first step does this before any batch.
+                    e.ledger.settle_found()?
                 }
                 let g = e.next_group()? ?? fail internal("no group")
                 let _ = e.outcome(g) ?? fail internal("no outcome")
@@ -1680,9 +1689,15 @@ test "what a search has seen is there after a power cut, also of a task that nob
             let e = Engine.open(options)?
             defer Engine.close(move e)
             while e.step()? { }
-            assert all_texts(e, "films")? == seen
+            // A search may see what isn't safe yet, but never what's in a file of its own or was found at a start.
+            let known: u64 = results(e.tasks(Query {}, Access {})?).len()
+            if known == 1 && !large && !found {
+                assert all_texts(e, "films")? == [seen[0].clone()]
+                gone += 1
+            } else { assert known == 2 && all_texts(e, "films")? == seen }
         }
     }
+    assert gone > 0
 }
 
 test "a batch that fails after it was written to the index leaves nothing of it" {
@@ -2820,8 +2835,8 @@ test "a snapshot isn't made of a log that's damaged where nothing says yet that 
             let e = Engine.open(Options { dir: "/data", snapshots: "/kept" })?
             defer Engine.close(move e)
             let _ = e.enqueue(.Snapshot, .None)?
-            // Somebody else has just sent this one and still waits for the disk.
-            let _ = e.propose(.CreateIndex { index: "films", primary: .None }, .Some("a note"))?
+            // This one is safe, but only the next record would say so.
+            let _ = e.enqueue(.CreateIndex { index: "films", primary: .None }, .Some("a note"))?
             if hurt {
                 let file: Vec<u8> = std.sys.Fs.read("/data/log")?
                 let at: u64 = std.bytes.find(file, 0, file.len(), std.bytes.of_str("a note"))
@@ -4139,6 +4154,108 @@ priv fn outgrow(e: Engine, mut r: std.rand.Rng, uid: str = "a") needs { std.sys.
     assert !learns(e, uid)?
     send_prices(e, [k for k in 1000..21_000], mut r, true, uid)?
     assert learns(e, uid)?
+}
+
+test "uploads pass the whole join after learning but a steady stream still has to join" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db", batch_tasks: 1 })?
+        defer Engine.close(move e)
+        outgrow(e, mut r)?
+        let old = segments(e, "a")?
+        for i in 0..40 {
+            let file = write_lines(e, [object_of([("id", text("next$i")), ("price", number(r.below(100)))])])?
+            let _ = e.enqueue(.Add { index: "a", file, count: 1, primary: .None, partial: false, create: true, new_index: true }, .None)?
+        }
+        e.thin_out() { _ => true }?
+        assert old > 1 && !learns(e, "a")? && segments(e, "a")? == old
+        for i in 0..40 {
+            assert e.upload_waits() && e.step()?
+            e.thin_out() { _ => true }?
+            let n = segments(e, "a")?
+            if i < 2 { assert n == old + i + 1 }
+            if i == 2 { assert n == 2 && e.upload_waits() }
+            assert n <= SEGMENTS
+        }
+        assert !e.step()? && contents(e, "a")?.len() == 21_040
+    }
+}
+
+test "the whole join waits through exactly a hundred thousand documents but not past them" {
+    let r = std.rand.seeded(10)
+    for extra in [0u64, 1u64] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db" })?
+            defer Engine.close(move e)
+            outgrow(e, mut r)?
+            let n = 79_000 + extra
+            let file = write_lines(e, [object_of([("id", text("tail$i"))]) for i in 0..n])?
+            let _ = e.enqueue(.Add { index: "a", file, count: n, primary: .None, partial: false, create: true, new_index: true }, .None)?
+            e.thin_out() { _ => true }?
+            assert !learns(e, "a")? && segments(e, "a")? > 1
+            let asked = false
+            assert e.step_with_room() { _ => asked = true; true }?
+            assert asked == (extra == 1)
+            assert !e.step()?
+            assert (segments(e, "a")? == 1) == (extra == 0)
+        }
+    }
+}
+
+test "a cancelation that comes during the whole join is in time for the next upload" {
+    let r = std.rand.seeded(10)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db", batch_tasks: 1 })?
+        defer Engine.close(move e)
+        outgrow(e, mut r)?
+        for i in 0..3 {
+            let file = write_lines(e, [object_of([("id", text("next$i"))])])?
+            let _ = e.enqueue(.Add { index: "a", file, count: 1, primary: .None, partial: false, create: true, new_index: true }, .None)?
+        }
+        e.thin_out() { _ => true }?
+        assert !learns(e, "a")? && segments(e, "a")? > 1
+        let asked = false
+        while e.step_with_room({ _ =>
+            if !asked { let _ = try e.cancel(Query { statuses: .Some([.Enqueued]) }, "?statuses=enqueued", Access {}) }
+            asked = true
+            true
+        })? {}
+        assert asked && contents(e, "a")?.len() == 21_002
+        let canceled = Shared.with_mutex(e.ledger.queue) { mut q => q.rows.filter({ r => r.status == .Canceled }).len() }
+        assert canceled == 1
+    }
+}
+
+test "a setting and a power cut while the whole join waits leave every document" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let disk = sic.index.Illness.new(0, true)
+    defer Shared.release_mutex(move disk)
+    provide { std.sim.SimDisk, std.sys.SimFs, sic.index.Ill(disk), std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let before: Vec<(str, str)> = []
+        let field: str = if r.below(2) == 0 { "name" } else { "price" }
+        let change = r.below(2) == 0
+        {
+            let e = Engine.open(Options { dir: "/db" })?
+            defer Engine.close(move e)
+            outgrow(e, mut r)?
+            let file = write_lines(e, [object_of([("id", text("new")), ("name", text("a dog"))])])?
+            let _ = e.enqueue(.Add { index: "a", file, count: 1, primary: .None, partial: false, create: true, new_index: true }, .None)?
+            let _ = e.enqueue(.Configure { index: "a", settings: object_of([("searchableAttributes", texts([field.clone()]))]), reset: false, new_index: false }, .None)?
+            e.thin_out() { _ => true }?
+            assert !learns(e, "a")? && segments(e, "a")? > 1 && e.step()?
+            before = contents(e, "a")?
+            assert before.len() == 21_001
+            if change { assert e.step()? && contents(e, "a")? == before }
+        }
+        sic.index.cut_power(disk, r.next())?
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        assert contents(e, "a")? == before
+        if !change { assert e.step()? }
+        idle(e)
+        assert texts_of(value_of(e.settings("a")?, "searchableAttributes") ?? .Null) == [field]
+        assert contents(e, "a")? == before
+    }
 }
 
 /// Changes a few prices every ten minutes, so many times, and gives how often room for a model was asked for after each.
@@ -5566,33 +5683,60 @@ test "the end of a batch that was refused and cleared without a sync stays away,
     if wrong != "" { std.test.fail_msg(wrong) }
 }
 
-test "a task that comes before a refused end is cleared isn't lost if the sync for that fails" (seed: u64) {
+/// Clears what a refused record left, the end of a batch or another. The disk refuses the `at`th thing it's asked for there.
+priv fn clear_on(disk: Shared<Mutex<sic.index.Illness>>, queue: Shared<Mutex<Queue>>, ended: bool, at: u64) needs { std.sys.Fs } {
+    Shared.with_mutex(queue) { mut q =>
+        q.log.left = ended
+        q.log.loose = true
+        sic.index.fail_after(disk, at)
+        // The next record clears it if it isn't the end of a batch. This one changes nothing, for there's no such index.
+        if ended { let _ = try q.log.clear() } else { let _ = try q.log.append(change_record(.Drop { uid: "none" })) }
+        sic.index.fail_after(disk, 0)
+    }
+}
+
+/// Does that while the first sync for others is under way.
+priv layer ClearedMeanwhile(inode: u64, disk: Shared<Mutex<sic.index.Illness>>, queue: Shared<Mutex<Queue>>, ended: bool, at: u64, done: Shared<Mutex<bool>>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if std.sys.Fs.stat_fd(fd)?.inode == inode && !Shared.with_mutex(done, { mut d => std.mem.replace(mut d, true) }) { clear_on(disk, queue, ended, at) }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "a task isn't lost if the sync fails that clears what a refused record left, before the one for the task or while that's under way" (seed: u64) {
     let rng = std.rand.seeded(seed)
-    for _ in 0..8 {
-        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
-            {
-                let l = Ledger.open("/log")?
-                defer Ledger.close(move l)
-                let _ = l.add(.Some("<first>"), []) { _, _ => Job.Do { work: .Dump } }?
-                sync_dir("/log")?
-                let (uid, n, _, _) = l.propose(.Some("<second>"), []) { _, _ => Job.Do { work: .Dump } }?
-                let inode = (std.sys.Fs.stat("/log") catch { x => fail from_io(x) }).inode
-                let state: Shared<Mutex<u64>> = Shared.new_mutex(0)
-                defer Shared.release_mutex(move state)
-                provide { DroppedOnce(inode, state) } {
-                    let cleared = Shared.with_mutex(l.queue) { mut q =>
-                        q.log.left = true
-                        try q.log.clear()
-                    }
-                    assert cleared is .Err(_)
-                    l.confirm(uid, n)?
+    for (ended, meanwhile) in [(true, false), (false, false), (true, true), (false, true)] {
+        let lost: u64 = 0
+        for at in 1..5u64 {
+            let disk: Shared<Mutex<sic.index.Illness>> = sic.index.Illness.new()
+            defer Shared.release_mutex(move disk)
+            provide { std.sim.SimDisk, std.sys.SimFs, sic.index.Ill(disk), std.sys.Clock.Test } {
+                {
+                    let l = Ledger.open("/log")?
+                    defer Ledger.close(move l)
+                    let _ = l.add(.Some("<first>"), []) { _, _ => Job.Do { work: .Dump } }?
+                    sync_dir("/log")?
+                    let (uid, n, _, _) = l.propose(.Some("<second>"), []) { _, _ => Job.Do { work: .Dump } }?
+                    let inode = (std.sys.Fs.stat("/log") catch { x => fail from_io(x) }).inode
+                    let done: Shared<Mutex<bool>> = Shared.new_mutex(!meanwhile)
+                    defer Shared.release_mutex(move done)
+                    if !meanwhile { clear_on(disk, l.queue, ended, at) }
+                    provide { ClearedMeanwhile(inode, disk, l.queue, ended, at, done) } { l.confirm(uid, n)? }
+                    lost += Shared.with_mutex(disk) { mut d => d.lost }
                 }
+                sic.index.cut_power(disk, rng.next())?
+                let l = Ledger.open("/log") catch { x => {
+                    std.test.fail_msg("ended $ended, meanwhile $meanwhile, at $at: ${x.message}")
+                    fail x
+                } }
+                defer Ledger.close(move l)
+                let next: u32 = Shared.with_mutex(l.queue) { mut q => q.next_uid() }
+                if next != 2 { std.test.fail_msg("ended $ended, meanwhile $meanwhile, at $at: $next tasks") }
             }
-            std.sim.Disk.crash(rng.next())
-            let l = Ledger.open("/log")?
-            defer Ledger.close(move l)
-            assert Shared.with_mutex(l.queue) { mut q => q.next_uid() } == 2
         }
+        // One of them was the sync.
+        assert lost > 0
     }
 }
 

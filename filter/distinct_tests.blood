@@ -197,7 +197,7 @@ test "documents found besides have no value of the page, however many values tha
     }
 }
 
-test "no two documents share a value only if they're ids that are small whole numbers" {
+test "small numeric ids and disjoint columns need no grouping" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let cases: Vec<(str, str, bool)> = [
             ("1", "2", true), ("0", "-7", true), ("9007199254740991", "-9007199254740991", true), ("9007199254740992", "9007199254740993", false),
@@ -215,7 +215,7 @@ test "no two documents share a value only if they're ids that are small whole nu
             let snapshot = store.snapshot()?
             defer sic.index.Snapshot.close(move snapshot)
             assert own_values(snapshot, "id") == cases[i].2
-            assert !own_values(snapshot, "n") && !own_values(snapshot, "t")
+            assert own_values(snapshot, "n") && !own_values(snapshot, "t")
         }
     }
 }
@@ -680,5 +680,110 @@ test "every value counts as seen only once no document is left with another or n
             if x.complete(s) { assert left.is_empty() } else { assert odd || !left.is_empty() }
         }
         assert odd || x.complete(s)
+    }
+}
+
+test "a repeated key in a column or across columns still needs grouping" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let n = 32 + r.below(128)
+        let cross = r.below(n)
+        for part in 0..2 {
+            let b = sic.index.Batch.new()
+            if part == 0 {
+                b.primary = .Some("id")
+                b.settings = .Some(sic.index.Settings { searchable: ["none"], filterable: ["g", "same", "case", "shared"] })
+            }
+            for i in 0..n {
+                let id = part * n + i
+                let other = if i == 0 { 1u64 } else { i }
+                let text = if i == 0 { "A" } else { "a$other" }
+                let key = if i == 1 { "a" } else { text.clone() }
+                let value = if part == 1 && i == 0 { cross } else { id }
+                b.put("{\"id\":$id,\"g\":$id,\"same\":$other,\"case\":\"$key\",\"shared\":$value}")
+            }
+            let _ = store.write(b, 8 << 20)?
+            let s = store.snapshot()?
+            defer sic.index.Snapshot.close(move s)
+            assert own_values(s, "g")
+            assert numeric_groups(s, "g") && !numeric_groups(s, "case")
+            assert !own_values(s, "same")
+            assert !own_values(s, "case")
+            assert own_values(s, "shared") == (part == 0)
+        }
+    }
+}
+
+test "the rest of a numbered page counts each key once and keeps its first remaining document" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let numbers = Numberings.new()
+        defer Numberings.close(move numbers)
+        let groups = 1100 + r.below(400)
+        let keys: Vec<u64> = []
+        for stage in 0..3 {
+            let b = sic.index.Batch.new()
+            if stage == 0 { b.settings = .Some(sic.index.Settings { searchable: ["none"], filterable: ["g"] }) }
+            if stage < 2 {
+                for i in 0..2 * groups + r.below(99) {
+                    let id = keys.len()
+                    let g = if i < groups { i } else { r.below(groups) }
+                    keys.push(g)
+                    b.put("{\"id\":$id,\"g\":$g}")
+                }
+            } else {
+                for i in 0..keys.len() { if r.below(10) == 0 { b.delete("$i") } }
+            }
+            let _ = store.write(b, 16 << 20)?
+            let s = store.snapshot()?
+            defer sic.index.Snapshot.close(move s)
+            let rows: Vec<(u32, u64)> = []
+            for i in 0..keys.len() { if s.number("$i") is .Some(d) { rows.push((d, keys[i])) } }
+            rows.sort_unstable()
+            let expected: Vec<u32> = []
+            let once = Set.new<u64>()
+            for (d, g) in rows { if once.insert(g) { expected.push(d) } }
+            for members in [true, false, true] {
+                let offset = r.below(1100)
+                let w = Page { rules: [], whole: true, distinct: .Some("g"), offset, limit: 20, members }
+                let answer = Finder.all(s).list(s, w, .Some(numbers))
+                assert answer.total == expected.len()
+                assert answer.docs == expected.slice(std.num.min(offset, expected.len()), std.num.min(offset + 20, expected.len()))
+                if members {
+                    let actual: Vec<u32> = []
+                    let .Some(f) = answer.found else { assert false; return }
+                    f.each(s) { _, docs => for d in docs { actual.push(d) } }
+                    assert actual == expected
+                }
+            }
+            for every in [1u64, 3, 32] {
+                let hits = [(d, g) for (d, g) in rows if r.below(every) == 0]
+                let found = if every == 1 { Finder.all(s) } else { Finder.of(s, [d for (d, _) in hits]) }
+                let (used, want, page) = (Set.new<u64>(), Vec.new<u32>(), Vec.new<u32>())
+                // Earlier winners in rank order take precedence over smaller document numbers.
+                for _ in 0..20 {
+                    if hits.is_empty() { break }
+                    let (d, g) = hits[r.below(hits.len())]
+                    if used.insert(g) { page.push(d); want.push(d) }
+                }
+                for (d, g) in hits { if used.insert(g) { want.push(d) } }
+                want.sort_unstable()
+                for members in [false, true] {
+                    let seen = Seen.new(s, "g")
+                    for d in page { assert seen.add(s, d, .Some(numbers)) }
+                    let .Some((total, selected)) = seen.finish(s, members, std.u64.MAX, .Some(numbers)) { => found.clone() } else { assert false; return }
+                    assert total == want.len() && selected.is_some() == members
+                    if selected is .Some(f) {
+                        let got: Vec<u32> = []
+                        f.each(s) { _, docs => for d in docs { got.push(d) } }
+                        assert got == want
+                    }
+                }
+            }
+        }
     }
 }

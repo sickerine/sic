@@ -17,6 +17,9 @@ defer sic.tasks.Engine.close(move e)
 
 - `Engine.open(o: Options) -> Engine`: opens or creates the directory, after importing `o.dump` or
   `o.snapshot` if given. Needs `Fs`, `Clock`, `Random`, `Tasks`.
+- `Engine.open_with(o, next)` also takes successive checked parts of a slice before it publishes the database.
+  When starting with `o.snapshot` and `o.slice`, return `.Ok(.Some(SlicePart { path, first, lines }))` per part, then `.Ok(.None)`.
+  Use one object per line, with a final newline. An error aborts the whole import. The source files remain with the caller.
 - `e.share() -> Engine` for another thread, `Engine.close(move e)` once per handle.
 - `e.work(room: (u64) -> bool)` does the tasks and returns after `e.stop()`. Call it once, on a thread of its own with its
   own handle. It needs `Net` and `std.Log` as well. `room` tells whether the disk has room for so many bytes, for which there's
@@ -154,7 +157,9 @@ they stop, and its segments are merged meanwhile.
 
 A load may bring no pauses at all. An index that has nine times as many documents as when it last learned then learns between two
 large tasks, which can take ten seconds. It only does so after one that made it grow, by at least half as many documents as the task wrote.
-Up to 100,000 documents are then written anew with what it has learned, all in one segment.
+Up to 100,000 documents are then written anew with what it has learned, all in one segment. If uploads wait, up to two more
+batches of them can go first, using the new model. They must be for that index and fit within the 100,000 even if all their
+documents are new. Other tasks and the end of the queue bring the join forward. The usual limit on small segments still applies.
 Changes to documents that are there, such as prices, don't wait for it, unless the index has been due for an hour without a pause that
 was long enough. Then it learns once between two tasks, whatever they are. Searches go on meanwhile, and new tasks are taken and wait.
 After such a stop no index learns between tasks for ten times as long as it took. If learning fails, the next try is an hour

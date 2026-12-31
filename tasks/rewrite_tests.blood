@@ -61,10 +61,10 @@ priv fn commit(n: u64) -> std.bytes.Bytes {
 }
 
 priv fn Ledger.meanwhile(l: Ledger, plan: Shared<Mutex<Plan>>, bytes: u64) needs { std.sys.Fs, std.sys.Clock } {
-    let safe: Option<u64> = Shared.try_with_mutex(l.queue) { mut q => q.log.safe }
-    let open: bool = safe is .Some(_)
+    let least: Option<u64> = Shared.try_with_mutex(l.queue) { mut q => q.log.least() }
+    let open: bool = least is .Some(_)
     // A power cut can still take the new log away then, and with it whatever is noted about how long it is.
-    if safe is .Some(n) && n > 0 { assert (try is_there("${l.path}.moved")) is .Ok(false) || (try is_there("${l.path}.new")) is .Ok(true) }
+    if least is .Some(n) && n > 0 { assert (try is_there("${l.path}.moved")) is .Ok(false) || (try is_there("${l.path}.new")) is .Ok(true) }
     let barred: bool = !l.is_free()
     let what: Option<u64> = Shared.with_mutex(plan) { mut p =>
         if p.begun && !p.done { return .None }
@@ -810,5 +810,458 @@ test "tasks that come in every pause can't keep the log from being written anew"
             }
         }
         assert shorter > 0 && stopped > 20
+    }
+}
+
+test "a batch with a task that isn't safe ends well or goes with it, wherever the disk fails while the log is written anew" (seed: u64) {
+    let (good, bad): (u64, u64) = (0, 0)
+    // How many requests in a row fail, and whether the task is refused before the new log takes the place of the old one.
+    for lasts in [0u64, 1, 2, 5] { for before in [false, true] {
+        let (at, all): (u64, u64) = (0, 0)
+        while at <= all {
+            let disk: Shared<Mutex<sic.index.Illness>> = sic.index.Illness.new(lasts)
+            defer Shared.release_mutex(move disk)
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+                let done: bool = false
+                provide { sic.index.Ill(disk) } {
+                    let l = Ledger.open("/log")?
+                    defer Ledger.close(move l)
+                    sync_dir("/log")?
+                    // A new log only has the commits of indexes that are there.
+                    let _ = l.change { _ => ([.Index { entry: Entry { uid: "films", dir: 7, created: 1, updated: 1 } }], "") }?
+                    Shared.with_mutex(l.queue) { mut q => q.commits.add(7, [commit(1)]) }
+                    l.note { _ => [] }?
+                    for i in 0..3 {
+                        let (uid, _, _) = l.add(.Some("<over $i>"), []) { _, _ => Job.Do { work: .Dump } }?
+                        Shared.with_mutex(l.queue) { mut q => { let _ = q.begin([uid], 1, "") } }
+                        l.finish([Ending { uid, status: .Succeeded }], Effects {}, 2, object_of([]))?
+                    }
+                    let first: u32 = l.add(.Some("<safe>"), []) { _, _ => Job.Do { work: .Dump } }?.0
+                    let (uid, n): (u32, u64) = (0, 0)
+                    let from: u64 = sic.index.requests_of(disk)
+                    if !before { sic.index.fail_after(disk, at) }
+                    // What fails may be the rewrite, or only what comes after it.
+                    let _ = try l.rewrite_after(0, .Some(7), { => false }) { =>
+                        let (u, written, _, _) = l.propose(.Some("<unsafe>"), []) { _, _ => Job.Do { work: .Dump } }?
+                        uid = u
+                        n = written
+                        Shared.with_mutex(l.queue) { mut q =>
+                            let _ = q.begin([first, u], 3, "")
+                            q.commits.add(7, [commit(2)])
+                        }
+                        if before {
+                            sic.index.fail_after(disk, at)
+                            let _ = try l.settle(n)
+                        }
+                    }
+                    if n > 0 { let _ = try l.settle(n) }
+                    if at == 0 { all = sic.index.requests_of(disk) - from }
+                    sic.index.fail_after(disk, 0)
+                    sic.index.heal(disk)
+                    // It didn't even get to the task.
+                    if n == 0 { at += 1; continue }
+                    let endings: Vec<Ending> = [Ending { uid: u, status: .Succeeded } for u in [first, uid]]
+                    done = (try l.finish(endings, Effects {}, 4, object_of([]))) is .Ok(_)
+                    assert done != l.is_withdrawn()
+                    if !done { Shared.with_mutex(l.queue) { mut q =>
+                        q.commits.new.clear()
+                        q.abandon()
+                    } }
+                    assert (try l.confirm(uid, n)) is .Ok(_) == done
+                    // That a task was taken back is only safe with the next sync.
+                    let _ = l.add(.Some("<last>"), []) { _, _ => Job.Do { work: .Dump } }?
+                }
+                if done { good += 1 } else { bad += 1 }
+                sic.index.cut_power(disk, seed + at)?
+                let l = Ledger.open("/log")?
+                defer Ledger.close(move l)
+                let there: str = everything(l)?
+                assert there.contains("<safe>") && there.contains("<last>") && there.contains("<unsafe>") == done
+                Shared.with_mutex(l.queue) { mut q =>
+                    assert q.batches.len() == (if done { 4 } else { 3 }) && q.commits_of(7)?.len() == (if done { 2 } else { 1 })
+                }
+            }
+            at += 1
+        }
+        assert all > 5
+    } }
+    assert good > 0 && bad > 0
+}
+
+/// Refuses every sync, and keeps what the file has at the first.
+priv layer RefusingAll(before: Shared<Mutex<Vec<u8>>>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        Shared.with_mutex(before) { mut b => if b.is_empty() { b = std.sys.Fs.read("/log")? } }
+        fail std.sys.IoError { path: "", kind: .Other { code: 5 } }
+    }
+    ..
+}
+
+/// What a power cut leaves of a log: what was at two places before, and whether it's whole there.
+priv struct Hurt { old: Vec<u8>, task: (u64, u64), ending: (u64, u64), back: bool, torn: bool, whole: bool }
+
+priv fn Hurt.of(h: Hurt, new: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = new.clone()
+    if h.back { for i in h.task.0..h.task.1 { out[i] = h.old[i] } }
+    if h.torn { out[h.task.0 + HEAD] = out[h.task.0 + HEAD] ^ 255 }
+    if !h.whole { out[h.ending.0 + HEAD] = out[h.ending.0 + HEAD] ^ 255 }
+    out
+}
+
+test "whichever part of a refused batch a power cut leaves, it counts with all that it did or not at all" {
+    // Whether all of its tasks failed, which is written in another form.
+    for failed in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test } {
+            let before: Shared<Mutex<Vec<u8>>> = Shared.new_mutex([])
+            defer Shared.release_mutex(move before)
+            let (first, uid): (u32, u32) = (0, 0)
+            // The file after that, and once more with a batch behind it that commits nothing.
+            let (new, more): (Vec<u8>, Vec<u8>) = ([], [])
+            {
+                let l = Ledger.open("/log")?
+                defer Ledger.close(move l)
+                Shared.with_mutex(l.queue) { mut q => q.commits.add(7, [commit(1)]) }
+                l.note { _ => [] }?
+                first = l.add(.Some("<safe>"), []) { _, _ => Job.Do { work: .Dump } }?.0
+                uid = l.propose(.Some("<unsafe>"), []) { _, _ => Job.Do { work: .Dump } }?.0
+                Shared.with_mutex(l.queue) { mut q =>
+                    let _ = q.begin([first, uid], 3, "")
+                    q.commits.add(7, [commit(2)])
+                    q.commits.batch = .Some(7)
+                }
+                let endings: Vec<Ending> = [if failed { Ending { uid: u, status: .Failed, error: .Some(internal("no")) } } else { Ending { uid: u, status: .Succeeded } } for u in [first, uid]]
+                let end = provide { RefusingAll(before) } { try l.finish(endings, Effects {}, 4, object_of([]), failed) }
+                assert end is .Err(_) && l.is_withdrawn()
+                new = std.sys.Fs.read("/log")?
+                Shared.with_mutex(l.queue) { mut q =>
+                    q.commits.new.clear()
+                    q.abandon()
+                    let _ = q.begin([first], 5, "")
+                }
+                l.finish([Ending { uid: first, status: .Failed, error: .Some(internal("no")) }], Effects {}, 6, object_of([]), true)?
+                more = std.sys.Fs.read("/log")?
+            }
+            let old: Vec<u8> = Shared.with_mutex(before) { mut b => b.clone() }
+            std.sys.Fs.write("/old", old)?
+            // The refused task, and the end of its batch with what that committed. Only the task is written over.
+            let (task, ending): ((u64, u64), (u64, u64)) = ((0, 0), (0, 0))
+            {
+                let log = Log.open("/old")?
+                defer Log.close(move log)
+                let _ = log.each(log.end) { record, at =>
+                    let part: (u64, u64) = (at - HEAD, at + record.len())
+                    if new[at] == VOID { task = part } else if record[0] == BATCH { ending = part }
+                }?
+            }
+            assert task.1 > 0 && ending.1 > 0 && new[ending.0..ending.1] == old[ending.0..ending.1]
+            // What a power cut leaves of the task: nothing, itself, or neither. Its end may be torn too.
+            for left in 0..6u64 {
+                let (back, torn, whole): (bool, bool, bool) = (left % 3 == 1, left % 3 == 2, left < 3)
+                let hurt = Hurt { old: old.clone(), task, ending, back: left % 3 > 0, torn, whole }
+                let shown: str = "failed $failed, left $left"
+                let all: bool = back && whole
+                std.sys.Fs.write("/mixed", hurt.of(new))?
+                let (q, _) = replay("/mixed")?
+                defer Queue.close(move q)
+                let over: bool = q.rows[q.find(first) ?? fail internal("lost")].is_over()
+                if over != all || q.batches.len() != (if all { 1 } else { 0 }) || q.commits_of(7)?.len() != (if all { 2 } else { 1 }) || q.find(uid).is_some() != back {
+                    std.test.fail_msg("$shown: over $over, ${q.batches.len()} batches, ${q.commits_of(7)?.len()} commits")
+                }
+                // With the next batch behind them, only one of the two counts.
+                if whole && !torn {
+                    std.sys.Fs.write("/longer", hurt.of(more))?
+                    let (next, _) = replay("/longer")?
+                    defer Queue.close(move next)
+                    if next.batches.len() != 1 || next.commits_of(7)?.len() != (if all { 2 } else { 1 }) || !next.rows[next.find(first) ?? fail internal("lost")].is_over() {
+                        std.test.fail_msg("$shown, one more: ${next.batches.len()} batches, ${next.commits_of(7)?.len()} commits")
+                    }
+                }
+                if all { continue }
+                // What comes next counts, also if it commits nothing, and also if a new task gets the number of the refused one.
+                for again in [false, true] {
+                    if again && back { continue }
+                    std.sys.Fs.write("/after", hurt.of(new))?
+                    {
+                        let l = Ledger.open("/after")?
+                        defer Ledger.close(move l)
+                        let uids: Vec<u32> = [first]
+                        if again { uids.push(l.add(.Some("<next>"), []) { _, _ => Job.Do { work: .Dump } }?.0) }
+                        assert !again || uids[1] == uid
+                        Shared.with_mutex(l.queue) { mut q => { let _ = q.begin(uids, 5, "") } }
+                        l.finish([Ending { uid: u, status: .Succeeded } for u in uids], Effects {}, 6, object_of([]))?
+                    }
+                    let (then, _) = replay("/after")?
+                    defer Queue.close(move then)
+                    if then.batches.len() != 1 || then.commits_of(7)?.len() != 1 || then.open.len() != (if back { 1 } else { 0 }) {
+                        std.test.fail_msg("$shown, again $again: ${then.batches.len()} batches, ${then.commits_of(7)?.len()} commits, ${then.open.len()} open")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "nothing that counts is written behind the end of a refused batch as long as that may come back" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let before: Shared<Mutex<Vec<u8>>> = Shared.new_mutex([])
+        defer Shared.release_mutex(move before)
+        let l = Ledger.open("/log")?
+        defer Ledger.close(move l)
+        Shared.with_mutex(l.queue) { mut q => q.commits.add(7, [commit(1)]) }
+        l.note { _ => [] }?
+        let first: u32 = l.add(.None, []) { _, _ => Job.Do { work: .Dump } }?.0
+        let uid: u32 = l.propose(.None, []) { _, _ => Job.Do { work: .Dump } }?.0
+        Shared.with_mutex(l.queue) { mut q =>
+            let _ = q.begin([first, uid], 3, "")
+            q.commits.add(7, [commit(2)])
+            q.commits.batch = .Some(7)
+        }
+        // A join that began without the batch, and a change of the catalog.
+        let (joined, changed) = provide { RefusingAll(before) } {
+            assert (try l.finish([Ending { uid: u, status: .Succeeded } for u in [first, uid]], Effects {}, 4, object_of([]))) is .Err(_) && l.is_withdrawn()
+            Shared.with_mutex(l.queue) { mut q =>
+                q.commits.new.clear()
+                q.commits.batch = .None
+                q.abandon()
+                q.commits.add(7, [commit(3)])
+            }
+            (try l.note { _ => [] }, try l.note { _ => [Change.Drop { uid: "none" }] })
+        }
+        // A power cut that keeps what came last, but not what the refused batch was written over with.
+        let old: Vec<u8> = Shared.with_mutex(before) { mut b => b.clone() }
+        let mixed: Vec<u8> = std.sys.Fs.read("/log")?
+        std.sys.Fs.write("/old", old)?
+        let end: u64 = {
+            let log = Log.open("/old")?
+            defer Log.close(move log)
+            log.each(log.end) { _, _ => () }?
+        }
+        for i in 0..end { mixed[i] = old[i] }
+        std.sys.Fs.write("/mixed", mixed)?
+        let (q, _) = replay("/mixed")?
+        defer Queue.close(move q)
+        assert q.batches.len() == 1 && q.commits_of(7)?.len() == 2
+        assert joined is .Err(_) && changed is .Err(_)
+        // Once the disk works again it's written.
+        l.note { _ => [] }?
+        assert Shared.with_mutex(l.queue, { mut q => !q.log.left && q.commits_of(7)?.len() == 2 })
+    }
+}
+
+/// Refuses to sync files while the number is 1, but has written them by then, refuses to sync folders while it's 2, and says that it couldn't
+/// write the end of a batch, which it has written, while it's 3.
+priv layer RefusingOne(what: Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        if (Shared.with_mutex(what) { mut x => x }) == 1 { fail std.sys.IoError { path: "", kind: .Other { code: 5 } } }
+    }
+    fn sync_dir_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        if (Shared.with_mutex(what) { mut x => x }) == 2 { fail std.sys.IoError { path: "", kind: .Other { code: 5 } } }
+        std.sys.Fs.sync_dir_os(path)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let n: u64 = std.sys.Fs.write_at(fd, at, bytes)?
+        if (Shared.with_mutex(what) { mut x => x }) == 3 && bytes.len() > HEAD && bytes[HEAD] == BATCH {
+            std.sys.Fs.sync(fd, .Stable)?
+            fail std.sys.IoError { path: "", kind: .Other { code: 5 } }
+        }
+        n
+    }
+    ..
+}
+
+/// Has the disk refuse the end of a batch, or already to write it. It takes a new log then, but not its name.
+priv fn Ledger.refuse_batch(l: Ledger, first: u32, what: Shared<Mutex<u64>>, unwritten: bool) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let uids: Vec<u32> = [first]
+    if !unwritten { uids.push(l.propose(.Some("<unsafe>"), []) { _, _ => Job.Do { work: .Dump } }?.0) }
+    Shared.with_mutex(l.queue) { mut q =>
+        let _ = q.begin(uids, 3, "")
+        // Another record would have the next sync write all of it again.
+        if !unwritten { q.commits.add(7, [commit(2)]); q.commits.batch = .Some(7) }
+    }
+    Shared.with_mutex(what) { mut x => x = if unwritten { 3 } else { 1 } }
+    let end = try l.finish([Ending { uid: u, status: .Succeeded } for u in uids], Effects {}, 4, object_of([]))
+    assert end is .Err(_) && l.is_withdrawn() != unwritten
+    // The disk takes the new log, but not its name.
+    Shared.with_mutex(what) { mut x => x = 2 }
+}
+
+test "once the log says that the end of a refused batch is gone, no power cut brings it back with the log before" {
+    let (failed, back): (u64, u64) = (0, 0)
+    for seed in 0..200u64 {
+        // Then the end couldn't even be written, before the log is written anew, and nobody goes on meanwhile.
+        let at_once: bool = seed % 2 == 1
+        let what: Shared<Mutex<u64>> = Shared.new_mutex(0u64)
+        defer Shared.release_mutex(move what)
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs, std.sys.Clock.Test, RefusingOne(what) } {
+                let l = Ledger.open("/log")?
+                defer Ledger.close(move l)
+                sync_dir("/log")?
+                let _ = l.change { _ => ([.Index { entry: Entry { uid: "films", dir: 7, created: 1, updated: 1 } }], "") }?
+                let first: u32 = l.add(.Some("<safe>"), []) { _, _ => Job.Do { work: .Dump } }?.0
+                let result = if at_once {
+                    l.refuse_batch(first, what, at_once)?
+                    try l.rewrite_at_once("/log.new", 0, .None)
+                } else { try l.rewrite_after(0, .None, { => false }) { => l.refuse_batch(first, what, at_once)? } }
+                if result is .Err(_) { failed += 1 }
+                Shared.with_mutex(what) { mut x => x = 0 }
+                Shared.with_mutex(l.queue) { mut q =>
+                    q.commits.new.clear()
+                    q.abandon()
+                    // From here on the files of the batch may go.
+                    q.log.clear()?
+                    assert !q.log.left
+                }
+            }
+            std.sim.Disk.crash(seed)
+            provide { std.sys.SimFs, std.sys.Clock.Test } {
+                let l = Ledger.open("/log")?
+                defer Ledger.close(move l)
+                Shared.with_mutex(l.queue) { mut q => if !q.batches.is_empty() || !q.commits_of(7)?.is_empty() { back += 1 } }
+            }
+        }
+    }
+    if failed != 200 || back > 0 { std.test.fail_msg("the name was refused $failed times, and the batch came back $back times") }
+}
+
+/// Notes what the log has each time it's safe.
+priv layer NotingSafe(safe: Shared<Mutex<Vec<u8>>>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        Shared.with_mutex(safe) { mut b => b = std.sys.Fs.read("/log")? }
+    }
+    ..
+}
+
+priv layer WritingNothing: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { fail std.sys.IoError { path: "", kind: .Other { code: 5 } } }
+    ..
+}
+
+test "a new task never gets the end of the batch whose task it takes the place of" {
+    // A sync that failed has all of it written again before the next task. If the zeros weren't even written, only that task can see to it.
+    for synced in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Test } {
+            let (first, uid): (u32, u32) = (0, 0)
+            {
+                let l = Ledger.open("/log")?
+                defer Ledger.close(move l)
+                first = l.add(.Some("<safe>"), []) { _, _ => Job.Do { work: .Dump } }?.0
+                uid = l.propose(.Some("<torn>"), []) { _, _ => Job.Do { work: .Dump } }?.0
+                Shared.with_mutex(l.queue) { mut q => { let _ = q.begin([first, uid], 3, "") } }
+                l.finish([Ending { uid: u, status: .Succeeded } for u in [first, uid]], Effects {}, 4, object_of([]))?
+            }
+            // The end of the batch is whole, and the second task isn't.
+            let file: Vec<u8> = std.sys.Fs.read("/log")?
+            let (at, end): (u64, u64) = (0, 0)
+            {
+                let log = Log.open("/log")?
+                defer Log.close(move log)
+                let _ = log.each(log.end) { record, place =>
+                    if record[0] == TASK { at = place } else if record[0] == BATCH { end = place + record.len() }
+                }?
+            }
+            file[at + 20] = file[at + 20] ^ 255
+            for i in end..file.len() { file[i] = 0 }
+            std.sys.Fs.write("/log", file)?
+            let (safe, before): (Shared<Mutex<Vec<u8>>>, Shared<Mutex<Vec<u8>>>) = (Shared.new_mutex(file.clone()), Shared.new_mutex([]))
+            defer Shared.release_mutex(move safe)
+            defer Shared.release_mutex(move before)
+            // The disk refuses what the start wants to make safe, and then works again.
+            let l = if synced { provide { RefusingAll(before) } { Ledger.open("/log")? } } else { provide { WritingNothing } { Ledger.open("/log")? } }
+            defer Ledger.close(move l)
+            provide { NotingSafe(safe) } { assert l.propose(.Some("<next>"), []) { _, _ => Job.Do { work: .Dump } }?.0 == uid }
+            // A power cut that keeps the new task, and else only what was safe before it.
+            let new: Vec<u8> = std.sys.Fs.read("/log")?
+            let to: u64 = Shared.with_mutex(l.queue) { mut q => q.log.end }
+            let left: Vec<u8> = Shared.with_mutex(safe) { mut b => b.clone() }
+            while left.len() < to { left.push(0) }
+            for i in at - HEAD..to { left[i] = new[i] }
+            std.sys.Fs.write("/left", left)?
+            let (q, _) = replay("/left")?
+            defer Queue.close(move q)
+            if !q.batches.is_empty() || q.rows.len() != 2 || q.rows.any({ r => r.is_over() }) { std.test.fail_msg("synced $synced: ${q.batches.len()} batches, ${q.rows.len()} tasks") }
+        }
+    }
+}
+
+/// The disk has written a task when it says that it couldn't, and nothing after that.
+priv layer Overfull(safe: Shared<Mutex<Vec<u8>>>, written: Shared<Mutex<bool>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if !(Shared.with_mutex(written) { mut w => w }) && bytes.len() > HEAD && bytes[HEAD] == TASK {
+            let _ = std.sys.Fs.write_at(fd, at, bytes)?
+            Shared.with_mutex(safe) { mut b => b = std.sys.Fs.read("/log")? }
+            Shared.with_mutex(written) { mut w => w = true }
+        }
+        fail std.sys.IoError { path: "", kind: .Other { code: 5 } }
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { fail std.sys.IoError { path: "", kind: .Other { code: 5 } } }
+    ..
+}
+
+test "a task that was refused never stands for the next one, which has its place and its number" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let (safe, written): (Shared<Mutex<Vec<u8>>>, Shared<Mutex<bool>>) = (Shared.new_mutex([]), Shared.new_mutex(false))
+        defer Shared.release_mutex(move safe)
+        defer Shared.release_mutex(move written)
+        let l = Ledger.open("/log")?
+        defer Ledger.close(move l)
+        let _ = l.add(.Some("<safe>"), []) { _, _ => Job.Do { work: .Dump } }?
+        let from: u64 = Shared.with_mutex(l.queue) { mut q => q.log.end }
+        let refused = provide { Overfull(safe, written) } { try l.propose(.Some("<refused>"), []) { _, _ => Job.Do { work: .Dump } } }
+        assert refused is .Err(_) && Shared.with_mutex(written) { mut w => w }
+        let to: u64 = provide { NotingSafe(safe) } {
+            let uid: u32 = l.propose(.Some("<another>"), []) { _, _ => Job.Do { work: .Dump } }?.0
+            Shared.with_mutex(l.queue) { mut q =>
+                let to: u64 = q.log.end
+                let _ = q.begin([uid], 3, "")
+                // Its batch ends before anything is safe.
+                let _ = q.finish([Ending { uid, status: .Succeeded }], Effects {}, 4, object_of([]))?
+                to
+            }
+        }
+        // A power cut that keeps the end, and else only what was safe before it.
+        let new: Vec<u8> = std.sys.Fs.read("/log")?
+        let left: Vec<u8> = Shared.with_mutex(safe) { mut b => b.clone() }
+        assert to > from
+        while left.len() < new.len() { left.push(0) }
+        for i in to..new.len() { left[i] = new[i] }
+        std.sys.Fs.write("/left", left)?
+        let (q, _) = replay("/left")?
+        defer Queue.close(move q)
+        assert q.batches.is_empty()
+    }
+}
+
+test "a task that was refused never stands for what the batch that ends next has committed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let (safe, written): (Shared<Mutex<Vec<u8>>>, Shared<Mutex<bool>>) = (Shared.new_mutex([]), Shared.new_mutex(false))
+        defer Shared.release_mutex(move safe)
+        defer Shared.release_mutex(move written)
+        let l = Ledger.open("/log")?
+        defer Ledger.close(move l)
+        let uid: u32 = l.add(.Some("<safe>"), []) { _, _ => Job.Do { work: .Dump } }?.0
+        let from: u64 = Shared.with_mutex(l.queue) { mut q => { let _ = q.begin([uid], 3, ""); q.log.end } }
+        assert provide { Overfull(safe, written) } { try l.propose(.Some("<refused>"), []) { _, _ => Job.Do { work: .Dump } } } is .Err(_)
+        // As a record of their own the commits are as long as that task.
+        let size: u64 = Shared.with_mutex(safe) { mut b => std.bytes.load_u32_le(b, from).to_u64() }
+        let record = std.bytes.Bytes.new()
+        record.push_bytes(Vec.filled<u8>(size - 10, 7))
+        provide { NotingSafe(safe) } {
+            Shared.with_mutex(l.queue) { mut q =>
+                q.commits.add(7, [record.clone()])
+                let _ = q.finish([Ending { uid, status: .Succeeded }], Effects {}, 4, object_of([]))?
+            }
+        }
+        // A power cut that keeps what's behind that place, and else only what was safe before.
+        let new: Vec<u8> = std.sys.Fs.read("/log")?
+        let left: Vec<u8> = Shared.with_mutex(safe) { mut b => b.clone() }
+        while left.len() < new.len() { left.push(0) }
+        for i in from + HEAD + size..new.len() { left[i] = new[i] }
+        std.sys.Fs.write("/left", left)?
+        let (q, _) = replay("/left")?
+        defer Queue.close(move q)
+        assert q.batches.is_empty() || q.commits_of(7)?.len() == 1
     }
 }

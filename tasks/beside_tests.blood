@@ -3,7 +3,7 @@ namespace sic.tasks
 // Joins beside the batches. A test has no thread for them: it does one when it likes, between any two steps of the worker.
 // The same goes for the rounds that make an index safe beside them, of which the tests are at the end.
 
-priv fn Engine.give_hands(e: Engine) { Shared.with_mutex(e.aside) { mut a => a.hands = true } }
+fn Engine.give_hands(e: Engine) { Shared.with_mutex(e.aside) { mut a => a.hands = true } }
 
 priv fn no_file(e: Engine, uid: str, move docs: Vec<std.json.Value>, partial: bool) -> Work needs { std.sys.Fs } fails { Error } {
     let file: str = e.new_file()
@@ -60,16 +60,16 @@ priv fn parts(e: Engine, uid: str) -> u64 needs { std.sys.Fs } fails { Error } {
 }
 
 /// All that somebody can find out about an index.
-priv fn all_told(e: Engine, uid: str) -> str needs { std.sys.Fs } fails { Error } {
+priv fn all_told(e: Engine, uid: str, settings: bool = true) -> str needs { std.sys.Fs } fails { Error } {
     if e.entry(uid) is .None { return "no index" }
     let words: Vec<str> = []
     {
-        let r = e.read(uid)?
+        let r = e.read(uid, .None, settings)?
         defer Reader.close(move r)
         for w in ["fox", "hen", "3", "7"] { words.push("${r.snapshot.df(w)}") }
         assert sic.index.alive_once(r.snapshot)
     }
-    "$words ${contents(e, uid)?} ${Shared.with_mutex(e.ledger.catalog) { mut c => c.settings_of(uid) }.encode()}"
+    "$words ${contents(e, uid, settings)?} ${Shared.with_mutex(e.ledger.catalog) { mut c => c.settings_of(uid) }.encode()}"
 }
 
 /// How each task ended.
@@ -401,6 +401,26 @@ test "a join of an index that was opened anew since is left alone, for its numbe
         let now: str = all_told(e, "a")?
         e.end_join()
         assert !e.is_joining() && index_files()?.filter({ n => n.ends_with(".seg") }) == after && before != []
+        close_index(e, dir)
+        assert all_told(e, "a")? == now
+    }
+}
+
+test "a join is called off when what a batch did to its index is taken back" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        let i: u64 = begun_and_done(e, seed)?
+        let dir: u32 = Shared.with_mutex(e.aside) { mut a => a.dir ?? 0 }
+        let now: str = all_told(e, "a")?
+        let files: u64 = index_files()?.filter({ n => n.ends_with(".seg") }).len()
+        Shared.with_mutex(e.ledger.queue) { mut q => q.commits.batch = .Some(dir) }
+        e.take_back(.Some(dir))
+        // The file that it wrote is gone too, as nobody would take it any more.
+        assert !e.is_joining() && index_files()?.filter({ n => n.ends_with(".seg") }).len() < files
+        assert all_told(e, "a")? == now
+        do_more(e, "a", seed, i, i + 2)?
+        now = all_told(e, "a")?
         close_index(e, dir)
         assert all_told(e, "a")? == now
     }
@@ -1283,5 +1303,161 @@ test "a batch without room also gets what a log that couldn't be written anew gi
         assert gave && !e.is_rewriting() && !e.ledger.has_old()
         assert !e.drop_old_log()
         do_more(e, "a", seed, 5, 6)?
+    }
+}
+
+/// Right after the files of an index were listed for a snapshot, the log is synced and some of them go. Notes how much of the log wasn't
+/// safe then, and how many went.
+priv layer GoneMeanwhile(ledger: Shared<Mutex<Ledger>>, dir: str, files: Vec<str>, seen: Shared<Mutex<(u64, u64)>>): std.sys.Fs needs { std.sys.Fs } {
+    fn list(path: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        let out = std.sys.Fs.list(path)?
+        if path == dir && Shared.with_mutex(seen, { mut s => s.1 }) == 0 {
+            let waits: u64 = Shared.with_mutex(ledger) { mut l =>
+                let (n, waits): (u64, u64) = Shared.with_mutex(l.queue) { mut q => (q.written, q.log.end - q.log.safe) }
+                let _ = try l.settle(n)
+                waits
+            }
+            for x in files { std.sys.Fs.remove("$dir/$x")? }
+            Shared.with_mutex(seen) { mut s => s = (waits, files.len()) }
+        }
+        out
+    }
+    ..
+}
+
+/// An engine with a join that's noted but not safe, while a snapshot waits to be taken.
+priv fn joined_late(dir: str, seed: u64) -> Engine needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    let e = Engine.open(Options { dir: "$dir/db", snapshots: "$dir/kept" })?
+    errdefer Engine.close(move e)
+    e.give_hands()
+    let i: u64 = 0
+    while !e.is_joining() && i < 40 { do_changes(e, "a", seed, i, i + 1)?; i += 1 }
+    if !e.is_joining() { fail internal("There was no join.") }
+    e.join_next()
+    let before: u64 = parts(e, "a")?
+    // This syncs the log, and the join is noted only after it.
+    let _ = e.enqueue(.Snapshot, .None)?
+    e.end_join()
+    if parts(e, "a")? >= before { fail internal("Nothing was joined.") }
+    move e
+}
+
+test "a snapshot has all documents though a join before it wasn't safe yet, and the files that it replaced go meanwhile" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        // Which files a search removes that opens the index then. The layer can't open one, so it's tried with the same changes before.
+        let (gone, now): (Vec<str>, str) = {
+            let e = joined_late("/first", seed)?
+            defer Engine.close(move e)
+            let .Some(entry) = e.entry("a") else { fail internal("There is no index.") }
+            let there: Vec<str> = names_of("/first/db/indexes/${entry.dir}")?
+            e.ledger.settle(Shared.with_mutex(e.ledger.queue) { mut q => q.written })?
+            close_index(e, entry.dir)
+            let now: str = all_told(e, "a")?
+            let left: Vec<str> = names_of("/first/db/indexes/${entry.dir}")?
+            (there.filter({ x => !left.contains(x) }), now)
+        }
+        assert !gone.is_empty()
+        let e = joined_late("/second", seed)?
+        defer Engine.close(move e)
+        let .Some(entry) = e.entry("a") else { fail internal("There is no index.") }
+        let ledger: Shared<Mutex<Ledger>> = Shared.new_mutex(move e.ledger.share())
+        defer Shared.release_mutex_with(move ledger) { move l => Ledger.close(move l) }
+        let seen: Shared<Mutex<(u64, u64)>> = Shared.new_mutex((0, 0))
+        defer Shared.release_mutex(move seen)
+        let uid: u32 = e.next_uid() - 1
+        provide { GoneMeanwhile(ledger, "/second/db/indexes/${entry.dir}", gone, seen) } { assert e.step()? }
+        let (waited, went): (u64, u64) = Shared.with_mutex(seen) { mut s => s }
+        if waited == 0 || went != gone.len() { std.test.fail_msg("$waited bytes weren't safe, $went files went") }
+        assert e.task(uid, Access {})?.contains("\"status\":\"succeeded\"")
+        let new = Engine.open(Options { dir: "/new", snapshot: .Some("/second/kept/db.snapshot") })?
+        defer Engine.close(move new)
+        assert all_told(new, "a")? == now
+    }
+}
+
+/// The change of this number to one of two indexes, the same in each engine that has the same seed: documents that come, change in part or
+/// go, new settings, a swap, or an index that's emptied or goes.
+priv fn mixed(e: Engine, seed: u64, i: u64) -> Work needs { std.sys.Fs } fails { Error } {
+    let r = std.rand.seeded(seed * 1000 + i)
+    if i < 2 { return change(e, ["a", "b"][i], seed, 0, false)? }
+    let uid = if r.below(6) == 0 { "b" } else { "a" }
+    let some = ["price", "price more", "more"][r.below(3)].split(" ")
+    match r.below(48) {
+        0 | 1 => return .Configure { index: uid, settings: object_of([("filterableAttributes", texts(some))]), reset: false, new_index: true },
+        2 => return .Configure { index: uid, settings: object_of([("sortableAttributes", texts(some))]), reset: false, new_index: true },
+        3 => return .Configure { index: uid, settings: object_of([("searchableAttributes", texts([["name", "*", "more"][r.below(3)].clone()]))]), reset: false, new_index: true },
+        4 | 5 => return .Configure { index: uid, settings: object_of([("stopWords", texts([["fox", "3", "7"][r.below(3)].clone()]))]), reset: false, new_index: true },
+        6 | 7 => return .Swap { swaps: [Exchange { a: "a", b: "b" }] },
+        8 => if r.below(4) == 0 { return .Clear { index: uid } },
+        9 => if r.below(4) == 0 { return .DropIndex { index: uid } },
+        10 | 11 | 12 | 13 => return .Delete { index: uid, keys: ["${r.below(LOADED)}" for _ in 0..1 + r.below(30)] },
+        _ => {},
+    }
+    change(e, uid, seed, 100 + i, false)?
+}
+
+/// The keys of the documents that filters find, as far as the index can be filtered by these fields.
+priv fn filtered(e: Engine, uid: str, settings: bool = true) -> str needs { std.sys.Fs } fails { Error, sic.index.Error, std.json.Bad } {
+    if e.entry(uid) is .None { return "no index" }
+    let r = e.read(uid, .None, settings)?
+    defer Reader.close(move r)
+    let rules = (Shared.with_mutex(e.ledger.catalog) { mut c => c.settings_of(uid) }.get("filterableAttributes") ?? .Null).encode()
+    let out = ""
+    for (field, asked) in [("price", "\"price < 50000\""), ("price", "\"price < 50\""), ("more", "\"more = 'hen 3'\""), ("more", "\"more EXISTS\"")] {
+        if !rules.contains("\"$field\"") { continue }
+        let .Some(f) = sic.filter.Filter.read(asked, sic.filter.Features {})? else { continue }
+        let found = f.prepare(r.snapshot, sic.filter.Rules.read(rules)?)?
+        let (keys, room, bits) = (Vec.new<str>(), sic.filter.Room.new(), Vec.new<u64>())
+        for n in 0..r.snapshot.windows() {
+            let w = sic.index.Window.new(n)
+            let ids: Vec<u32> = []
+            if found.find(r.snapshot, w, mut room, mut bits) { sic.filter.push_documents(bits, w, mut ids) }
+            for d in ids { keys.push(r.snapshot.key(d) ?? "none") }
+        }
+        keys.sort()
+        out.push("$asked $keys ")
+    }
+    out
+}
+
+test "whatever is joined beside two indexes that change, swap and get new settings, a thread that keeps one open finds what's there without joins" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let r = std.rand.seeded(seed)
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        let reader = e.share()
+        defer Engine.close(move reader)
+        let plain = Engine.open(Options { dir: "/plain" })?
+        defer Engine.close(move plain)
+        e.give_hands()
+        let taken = 0u64
+        for i in 0..100u64 {
+            let _ = e.enqueue(mixed(e, seed, i)?, .None)?
+            let _ = plain.enqueue(mixed(plain, seed, i)?, .None)?
+            if r.below(3) == 0 { e.join_next() }
+            let out = e.is_joining()
+            e.end_join()
+            if out && !e.is_joining() { taken += 1 }
+            assert e.step()? && plain.step()?
+            if r.below(4) == 0 { e.join_next() }
+            // Between a batch and what's joined after it, and then again.
+            for again in [false, true] {
+                if again { e.thin_out() { _ => true }? }
+                if r.below(3) != 0 { continue }
+                // The one that was read last is still open the next time.
+                for uid in if r.below(2) == 0 { ["a", "b"] } else { ["b", "a"] } {
+                    assert all_told(reader, uid, false)? == all_told(plain, uid)?
+                    assert filtered(reader, uid, false)? == filtered(plain, uid)?
+                }
+            }
+        }
+        assert taken > 0
+        calm(e)
+        e.join_next()
+        calm(e)
+        for uid in ["a", "b"] {
+            assert all_told(reader, uid, false)? == all_told(plain, uid)?
+            assert filtered(reader, uid, false)? == filtered(plain, uid)?
+        }
     }
 }
