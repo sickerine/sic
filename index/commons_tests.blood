@@ -241,6 +241,10 @@ test "a list is the same again after it was kept in fewer bytes" (seed: u64) {
         let l = List { docs: r.below(MOST_BYTES), places: r.below(MOST_BYTES), df, single: df == 1, width, reckoned: width }
         let same = l.small().whole()
         assert same.docs == l.docs && same.places == l.places && same.df == df && same.single == l.single && same.width == width && same.skips() == l.skips()
+        assert l.is_small() == (df <= POSTING_BLOCK)
+        // What's too far away for so few bits keeps all its bytes.
+        if r.below(2) == 0 { l.docs += MOST_BYTES } else { l.places += MOST_BYTES }
+        assert !l.is_small()
     }
 }
 
@@ -459,14 +463,19 @@ test "in a cold store a search asks for the lists that have one of its documents
         s.learn(Ahead { cold: true })
         let seg = s.segment(0)
         let rows: [u32; 128] = [0; 128]
-        for shared in [false, true] {
+        for (shared, left) in [(false, 0u64), (false, 300), (true, 0)] {
             let way = (s.size_of(0, "i", { => false }) ?? Size {}).up_to(if shared { MOST_LAID } else { POSTING_BLOCK })
             let open = Opened { piece: 0, prefix: "" }
             if shared { open = seg.open_compact(s, 0, "i", way, { => false }) ?? fail damaged("lists") }
             else {
                 open = seg.open(s, 0, "i", s.closed(), { => false }) ?? fail damaged("lists")
+                // As if there had been no room for the rows of the last ones.
+                open.laid -= left
+                for l in open.short[open.laid..] { open.held -= l.whole().df }
                 assert open.lay_out(seg, mut rows, { => false })
             }
+            let rest = [l.whole().places for l in open.short[open.laid..]]
+            assert rest.len() == left
             for share in [1u64, 3, 300, 30_000] {
                 let bits = Vec.filled<u64>(1024, 0)
                 for doc in 0..60_000 { if r.below(share) == 0 { bits[doc >> 6] |= 1u64 << (doc & 63) } }
@@ -476,6 +485,7 @@ test "in a cold store a search asks for the lists that have one of its documents
                 assert seg.each_longer("i", { => false }) { h =>
                     let l = h.list
                     if l.df > way.longest { long.push(l.places); return }
+                    if rest.contains(l.places) { return }
                     assert l.open(seg.words())
                     let (c, has) = (l.cursor(0), false)
                     for block in 0..l.blocks() {
@@ -484,7 +494,8 @@ test "in a cold store a search asks for the lists that have one of its documents
                     }
                     if has { short.push(l.places) }
                 }
-                assert !long.is_empty() && (share != 1 || short.len() > MOST_SHORT)
+                assert !long.is_empty() && (share != 1 || left != 0 || short.len() > MOST_SHORT)
+                long.append_copy(rest)
                 while hints.len() != 0 { let _ = hints.recv()? }
                 open.expect(s, seg, seg.extent(0, 65536), 0, bits, { => false })
                 let asked: Vec<u64> = []
@@ -498,6 +509,58 @@ test "in a cold store a search asks for the lists that have one of its documents
                 for x in (if shared { short[over..] } else { short[..short.len() - over] }) { long.push(x) }
                 assert asked == long
             }
+        }
+    }
+}
+
+test "a beginning that one search laid out with lists left over is found as a whole by one that goes by its lists" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(1)
+        // Nothing can be shared.
+        let room = Holding.new(0)
+        defer Shared.release_mutex(move room)
+        let store = Store.open_logged("db", [], false, .None, true, Holding.new(), room.share())?
+        defer Store.close(move store)
+        store.group_after = 0
+        for part in 0..2 {
+            let batch = Batch.new()
+            if part == 0 { batch.settings = .Some(Settings { searchable: ["title"] }) }
+            for i in part * 30_000..(part + 1) * 30_000 {
+                // The words that come last aren't laid out, and every tenth document has only one of those.
+                let title = if i % 10 == 0 { "inz${r.below(2000)}" } else { "" }
+                if i % 10 != 0 { for _ in 0..21 { title.push(" in${r.below(20_000)}") } }
+                batch.put("{\"id\":$i,\"title\":\"$title\"}")
+            }
+            let _ = store.write(batch, 512 << 20)?
+        }
+        // Only a join stores a set for two letters.
+        store.accept()
+        while store.merge(512 << 20)? {}
+        for removed in [false, true] {
+            if removed {
+                let edit = Batch.new()
+                for i in 0..2000 { edit.delete("${30 * i}") }
+                let _ = store.write(edit, 64 << 20)?
+            }
+            let s = asking(store)?
+            defer Snapshot.close(move s)
+            assert s.segments() == 1 && s.segment(0).prefix_summary(0, "in", .Stored).is_some()
+            // One search looks for a few hundred documents behind the stored set, and lays the lists out for itself.
+            let (w, bits) = (Window.new(0), Vec.filled<u64>(1024, 0))
+            for i in 0..bits.len() { if i % 100 == 0 { bits[i] = std.u64.MAX } }
+            let (stored, words) = (s.prefix_postings("in"), s.union([x.clone() for x in s.prefix("in") if x != "in"]))
+            stored.select(1)
+            let (got, want): (Vec<(u32, u16, u16)>, Vec<(u32, u16, u16)>) = ([], [])
+            stored.filtered(s, w, bits) { doc, _, field, at => got.push((doc, field, at)) }
+            words.filtered(s, w, bits) { doc, _, field, at => want.push((doc, field, at)) }
+            got.sort()
+            want.sort()
+            assert got == want
+            assert Shared.with_mutex(s.opened) { mut x => x.laid.any({ open => Shared.with(open, { o => o.laid != 0 && o.laid < o.short.len() }) }) }
+            // The next one in the same snapshot goes by the lists, as after two common words, and finds that layout.
+            let lists = s.prefix_postings("in", true, .Lists)
+            lists.select(1)
+            assert lists.broad() && lists.bitmap(s, w) == words.bitmap(s, w)
         }
     }
 }
@@ -594,6 +657,39 @@ test "wherever a search is stopped that lays out for all or waits for it, no byt
     }
 }
 
+test "a beginning with more rows than a search lays out for itself is found as a whole" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(1)
+        // Nothing can be shared.
+        let room = Holding.new(0)
+        defer Shared.release_mutex(move room)
+        let store = Store.open_logged("db", [], false, .None, true, Holding.new(), room.share())?
+        defer Store.close(move store)
+        let batch = Batch.new()
+        batch.settings = .Some(Settings { searchable: ["title"] })
+        for i in 0..60_000 {
+            // The words that come last aren't laid out, and some documents have only one of those.
+            let title = if i % 10 == 0 { "iz${r.below(2000)}" } else { "in${r.below(50)}" }
+            if i % 10 != 0 { for _ in 0..21 { title.push(" i${r.below(20_000)}") } }
+            batch.put("{\"id\":$i,\"title\":\"$title\"}")
+        }
+        let _ = store.write(batch, 512 << 20)?
+        for removed in [false, true] {
+            if removed {
+                let edit = Batch.new()
+                for i in 0..2000 { edit.delete("${30 * i}") }
+                let _ = store.write(edit, 64 << 20)?
+            }
+            let s = asking(store)?
+            defer Snapshot.close(move s)
+            let size = s.size_of(0, "i", { => false }) ?? fail damaged("size")
+            assert size.up_to(POSTING_BLOCK).rows > 1 << 20 && size.lists > size.up_to(POSTING_BLOCK).short
+            // A search that wants a few documents, and one that wants all.
+            for every in [100u64, 1] { assert finds_the_same(s, known(s, "i", [Window.new(0)], mut r, every), false, mut r) }
+        }
+    }
+}
+
 test "a search for one document also looks at the time after a million rows of others" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let r = std.rand.seeded(1)
@@ -632,6 +728,41 @@ test "a search for one document also looks at the time after a million rows of o
         }
         // What else it looks for is the same with fewer rows.
         assert looks[1] == looks[0] + 1
+    }
+}
+
+test "wherever a search is stopped that goes through lists of its own, it says that it isn't whole" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        // Nothing can be shared.
+        let room = Holding.new(0)
+        defer Shared.release_mutex(move room)
+        let store = wordy("db", 1, 30_000, mut r, room)?
+        defer Store.close(move store)
+        let s = asking(store)?
+        defer Snapshot.close(move s)
+        let p = s.prefix_postings("i")
+        p.select(1)
+        // Half of the documents and all of them. Of a few it would read the records instead.
+        for every in [2u64, 1] {
+            let all = known(s, "i", [Window.new(0)], mut r, every)
+            let x: view Known = all[0]
+            // What it lays out for itself it still has the next time.
+            for _ in 0..2 {
+                let places: Vec<(u32, u16, u16)> = []
+                assert p.filtered_until(s, x.w, x.bits, { => false }) { doc, _, field, at => places.push((doc, field, at)) }
+                places.sort()
+                assert places == x.places
+            }
+            let looks = 0u64
+            assert p.filtered_until(s, x.w, x.bits, { => looks += 1; false }) { _, _, _, _ => {} }
+            assert looks > 10
+            for last in 0..looks {
+                let now = 0u64
+                assert !p.filtered_until(s, x.w, x.bits, { => now += 1; now > last }) { _, _, _, _ => {} }
+            }
+        }
+        assert laid_together(store).is_empty()
     }
 }
 
