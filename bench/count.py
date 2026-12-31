@@ -11,6 +11,7 @@ several threads or stores much larger than the caches. The last line names what 
 the processor's counters be read: GitHub's ARM machines do, the others don't.
 """
 import argparse, concurrent.futures, ctypes, glob, itertools, json, os, random, struct, sys, tempfile, time
+from pathlib import Path
 from bench import SETS, create, disk, questions, start, stop
 
 SEARCHES = 50
@@ -40,6 +41,16 @@ def opened(event, children):
     if counter < 0:
         raise SystemExit(f"no counters here: {os.strerror(ctypes.get_errno())}")
     return counter
+
+
+def judged():
+    """The same 200 public questions at every size, with all their words and ten whole records."""
+    # From conformance/embed/sets.py, take 33 judged IDs per set by ascending SHA-256 of
+    # "sic-ask-36", set name and ID joined by NULs in UTF-8. The first two sets by the same
+    # hash without the ID get one extra. Sort the pooled draw by the original hashes.
+    # nfcorpus, scidocs, litsearch, trec-covid (34), fiqa (34), cqadupstack-gaming.
+    texts = json.loads(Path(__file__).with_name("ask_judged.json").read_text(encoding="utf-8"))
+    return [{"q": q, "wordForms": False, "limit": 10} for q in texts]
 
 
 def more(plan, year, asked, chance):
@@ -180,6 +191,7 @@ def compared(servers, name, data, processors):
     """Both builds with one set: a row's text for each part, what got worse, and how far apart rounds of the same build were."""
     os.sched_setaffinity(0, processors)
     plan, files, asked = prepared(name, data)
+    asked["ask_judged"] = judged()
     whole, late = others(name, files, asked, random.Random(2))
     if missing := [kind for kind, bodies in [*asked.items(), *((k, bodies) for k, (*_, bodies) in late.items())] if not bodies]:
         sys.exit(f"{name}: no searches for {', '.join(missing)}")

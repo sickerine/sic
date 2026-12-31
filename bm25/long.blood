@@ -155,7 +155,9 @@ fn Long.open(mut s: Long, part: sic.index.Segment, lists: u64) {
     if s.readers.cap() < lists { s.readers = Vec.with_capacity<Reader>(lists); s.next = Vec.with_capacity<u32>(lists) }
     let area = if lists > HELD { WIDE } else { AREA }
     if s.sums.len() != area { s.sums = Vec.filled<f32>(area, 0.0); s.norms = Vec.filled<u8>(area, 0) }
-    s.many = (SPARSE * part.docs.to_u64() + SPAN - 1) / SPAN
+    // Try the bounds from one block per stretch. With many lists their sum grows too loose.
+    let few = if lists <= LONG { BLOCK } else { SPARSE }
+    s.many = (few * part.docs.to_u64() + SPAN - 1) / SPAN
 }
 
 /// Adds a list of the question's word with this number. Those of a word come after one another.
@@ -195,13 +197,18 @@ fn Long.ready(mut s: Long, part: sic.index.Segment, points: Points) {
 fn Long.search(mut s: Long, part: sic.index.Segment, table: Table, scale: Scale, points: Points, from: u32, end: u32, within: [u8], keep: (mut Vec<u32>) -> ()) {
     if s.best.k == 0 { return }
     let (lo, reached) = (from, from)
+    // Keep the sums and lengths for a few lists hot while gathering the candidates.
+    let span = if s.readers.len() <= LONG { AREA / 4 } else { s.sums.len() }
+    let all = within.is_empty() && part.removed().is_empty()
+    if all { for w in 0..64 { s.open[w] = std.u64.MAX } }
     while lo < end {
         let hi = lo + std.num.min(SPAN.to_u32(), end - lo) - 1
-        let live = s.allow(part.removed(), lo.to_u64(), within, (lo - from).to_u64(), (hi - lo + 1).to_u64())
+        let n = (hi - lo + 1).to_u64()
+        let live = if all && n == SPAN { SPAN } else { s.allow(part.removed(), lo.to_u64(), within, (lo - from).to_u64(), n) }
         if live > 0 {
             if lo >= reached {
                 s.finish(part, table, scale, points, s.base, keep)
-                reached = lo + std.num.min(s.sums.len().to_u32(), end - lo)
+                reached = lo + std.num.min(span.to_u32(), end - lo)
                 s.begin(part, table, scale, points, lo, reached - 1)
             }
             s.stretch(part, table, scale, points, lo, hi, live)
@@ -314,20 +321,24 @@ priv fn Long.stretch(mut s: Long, part: sic.index.Segment, table: Table, scale: 
     while i < m {
         let c = s.here[i]
         if c.usual >= WORTH || i % 16 == 0 {
-            let many = over(s.sums[first * 64..first * 64 + SPAN], need - s.left[i], s.open)
-            if many == 0 { return }
-            if many * (m - i) * LOOK < work { break }
+            // Below zero every open row qualifies. Otherwise keep the rows as we count them.
+            let cut = need - s.left[i]
+            let each = (m - i) * LOOK
+            if cut >= 0.0 || live * each < work {
+                let limit = (work + each - 1) / each
+                if s.gather(lo, cut, first, limit) { break }
+            }
         }
         work -= c.usual
         let j = c.reader
         let _ = s.readers[j].add(part, j, mut s.held[j % HELD], lo, hi, s.base, 0, points.weights[s.readers[j].word.to_u64()], points.factors, s.norms, mut s.sums)
         i += 1
     }
-    s.gather(lo, need - s.left[i], first)
+    if i == m { let _ = s.gather(lo, need, first, SPAN + 1) }
     while i < m && s.n > 0 {
         let j = s.here[i].reader
         i += 1
-        s.look_up(part, table, points, j, need - s.left[i], lo)
+        s.look_up(part, points, j, need - s.left[i], lo)
     }
     for i in 0..s.n { s.waiting.push((s.points[i], s.docs[i])) }
 }
@@ -335,14 +346,6 @@ priv fn Long.stretch(mut s: Long, part: sic.index.Segment, table: Table, scale: 
 priv fn start(table: [u8], mut norms: [u8], mut sums: [f32]) requires table.len() <= norms.len() && norms.len() == sums.len() {
     for i in 0..table.len() { norms[i] = table[i] }
     for i in 0..table.len() { sums[i] = 0.0 }
-}
-
-/// How many of the open rows have more than `need` points.
-@inline(never)
-priv fn over(sums: [f32], need: f32, open: [u64]) -> u64 requires sums.len() == 4096 && open.len() == 64 {
-    let n = 0u64
-    for w in 0..64 { n += (above(sums, need, w) & open[w]).popcount() }
-    n
 }
 
 /// A bit for each of the 64 rows of a word that has more than `need` points.
@@ -353,30 +356,47 @@ priv fn above(sums: [f32], need: f32, w: u64) -> u64 requires sums.len() == 4096
     bits
 }
 
-/// Puts the open rows with more than `need` points in the running.
-priv fn Long.gather(mut s: Long, lo: u32, need: f32, first: u64) {
+/// Puts the open rows with more than `need` points in the running. Returns false as soon as adding the next list is cheaper.
+priv fn Long.gather(mut s: Long, lo: u32, need: f32, first: u64, limit: u64) -> bool {
     s.n = 0
-    for w in 0..64 {
-        let bits = above(s.sums[first * 64..first * 64 + SPAN], need, w) & s.open[w]
+    let sums = s.sums[first * 64..first * 64 + SPAN]
+    // Write every mask and advance only for a hit. Wait to unpack the rows until we know
+    // they are few enough. Otherwise the next list would throw all that work away.
+    let (words, masks) = ([0u64; 64], [0u64; 64])
+    let (used, count) = (0u64, 0u64)
+    for group in 0..8 {
+        for j in 0..8 {
+            let w = group * 8 + j
+            let bits = above(sums, need, w) & s.open[w]
+            words[used & 63] = w
+            masks[used & 63] = bits
+            used += if bits == 0 { 0 } else { 1 }
+            count += bits.popcount()
+        }
+        if count >= limit { return false }
+    }
+    for i in 0..used {
+        let bits = masks[i]
         while bits != 0 {
-            let at = w * 64 + bits.trailing_zeros()
+            let at = words[i] * 64 + bits.trailing_zeros()
             bits &= bits - 1
             s.docs[s.n] = lo + at.to_u32()
-            s.points[s.n] = s.sums[first * 64 + at]
+            s.points[s.n] = sums[at]
             s.n += 1
         }
     }
+    true
 }
 
 /// Adds a list to the documents in the running, and keeps those that then have more than `need` points.
-priv fn Long.look_up(mut s: Long, part: sic.index.Segment, table: Table, points: Points, j: u64, need: f32, lo: u32) {
+priv fn Long.look_up(mut s: Long, part: sic.index.Segment, points: Points, j: u64, need: f32, lo: u32) {
     s.readers[j].come(part, lo)
     let weight = points.weights[s.readers[j].word.to_u64()]
     let n = 0u64
     for i in 0..s.n {
         let (d, sum) = (s.docs[i], s.points[i])
         if s.readers[j].place(part, j, mut s.held[j % HELD], d) is .Some(p) {
-            sum += weight * factor(points.factors, table.norms[d.to_u64()], s.held[j % HELD].more[p])
+            sum += weight * factor(points.factors, s.norms[(d - s.base).to_u64()], s.held[j % HELD].more[p])
         }
         s.docs[n] = d
         s.points[n] = sum
