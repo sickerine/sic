@@ -1,6 +1,6 @@
 # Where sic stands, and what's still to go
 
-27 to 30 December 2026. Papers are works of OpenAlex with title, abstract, authors and more.
+27 to 31 December 2026. Papers are works of OpenAlex with title, abstract, authors and more.
 
 ## Small and fast
 
@@ -23,11 +23,20 @@
 
 | All of OpenAlex on a small machine | now | goal | still to go |
 |---|---:|---:|---:|
-| papers in one index | 93 million | 465 million | 5.0× more |
+| papers in one index | 465 million | 465 million | reached |
+| usual searches over 50 ms, files in memory | 41 of 74 | none | 41 of 74 |
+| the longest of them | 1,568 ms | 50 ms | 31× faster |
+| the first search after a start, in the middle | 1,521 ms | 100 ms | 15× faster |
+| the longest of those | 4,736 ms | 250 ms | 19× faster |
 
-The 93 million are every fifth file of OpenAlex, with all fields. They could be searched after 53 minutes, on 16 cores and with 1.5 GB of memory. A typical search with the files in memory takes 14 ms. With nothing in memory it takes 0.7 seconds at best, which is far too long. [How they loaded and what the searches take](load.md#93-million-papers)
+All 464,765,468 papers, with all their fields, are in one index. They take 595.8 bytes each, 277 GB on the disk together. Loading took 5.9 hours in two parts, on 8 cores and with 1.6 GB of memory. [What it took, and what's slow](all-of-openalex.md)
 
-They take 605 bytes each on the disk. At that rate all of OpenAlex would take 281 GB.
+**What's still to go is speed:**
+
+- **With the files in memory** a usual search takes 84 ms in the middle, on 4 cores, and each should take less than 50. The hardest search we tried, not a usual one, took 18.9 s.
+- **The first search after a start,** with nothing in memory, takes far too long. We tried it with ten short questions, on 13 cores.
+- **The machine isn't small enough yet.** [The aim](../DESIGN.md#what-it-has-to-do) is about 4 cores and 8 to 16 GB of memory. These papers were loaded on 8 cores with 24 GB and searched with 48 GB. We haven't tried less.
+- **Loading them in one go** hasn't been done yet either. [A fifth of the papers](load.md#93-million-papers) took 53 minutes, on 16 cores.
 
 ## 100 million papers
 
@@ -49,4 +58,4 @@ As in Meilisearch, a search stops after 1.5 s and answers with what it has, unle
 
 ## Which sic was measured
 
-On disk per paper and processor time to load: nightly.27. A typical and a slow search, and after deleting: c9d9038f. A typical search with nothing in memory and 16 clients at once: 0.1.0-nightly.23. 93 million papers: nightly.29. 100 million papers: nightly.16, on an AMD EPYC 7313 shared with others.
+On disk per paper and processor time to load: nightly.27. A typical and a slow search, and after deleting: c9d9038f. A typical search with nothing in memory and 16 clients at once: 0.1.0-nightly.23. All of OpenAlex: loaded with nightly.30 and a84aab925, searched with 93407ca1, a build between nightly.30 and nightly.31. 93 million papers: nightly.29. 100 million papers: nightly.16, on an AMD EPYC 7313 shared with others.
