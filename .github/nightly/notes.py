@@ -58,7 +58,7 @@ def main():
     out += ["## Known faults", "", *part(now, "Known faults"),
             f"- Some answers differ from Meilisearch's, mostly on purpose: [the list]({REPO}/blob/{o.commit}/conformance/not-tested.md#4-where-sic-differs-on-purpose).", ""]
     if o.before:
-        out += ["## The files it writes", "", f"The same as {o.before[1:]}: it opens the folder of that one." if form(o.commit) == form(o.before) else
+        out += ["## The files it writes", "", f"Their form is the one of {o.before[1:]}. Still, start it with a new folder and load your documents again: no nightly is tested with the folder of another." if form(o.commit) == form(o.before) else
                 f"**They have changed since {o.before[1:]}: start it with a new folder, and load your documents again.** It doesn't open the folder of another version, and changes nothing there.", ""]
     file = f"sic-{o.version}"
     out += ["## Which file", "", "| | needs |", "|---|---|",
@@ -68,7 +68,7 @@ def main():
             f"| `ghcr.io/{os.environ['GITHUB_REPOSITORY']}:{o.version}` | Docker, on either Linux processor |", "",
             "```sh", f"tar -xzf {file}-linux-x86_64.tar.gz && ./{file}-linux-x86_64/sic --db-path data",
             f"docker run -p 7700:7700 -v sic:/meili_data ghcr.io/{os.environ['GITHUB_REPOSITORY']}:{o.version}", "```", "",
-            f"All of them are built with `--lto thin` and a profile, as `sic --version` says: a program that counted its steps loaded and searched made-up documents first, so the compiler knows what runs often. The `.profile.gz` beside each is that profile, with which [the same program can be built again]({REPO}/blob/{o.commit}/CONTRIBUTING.md#versions).", "",
+            "All of them are built with `--lto thin`, as `sic --version` says. On x86-64 Linux, where we measured it, that makes searches 3 to 5% cheaper than `blood build --release` alone.", "",
             "The image takes the place of `getmeili/meilisearch`: it has the same folder, user and way to start it, also as `meilisearch --master-key KEY` after its name, and `curl`, `wget` and a shell for health checks. "
             f"`SHA256SUMS` has the sums, and `gh attestation verify FILE --repo {os.environ['GITHUB_REPOSITORY']}` tells whether a file was made here.", ""]
     print("\n".join(out) + f"\n<!-- notes of {run('git', 'rev-parse', 'HEAD').strip()} -->")

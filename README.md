@@ -174,7 +174,7 @@ Give a search `boolean` in place of `q`, and it takes brackets, phrases, wildcar
 - **Some very common words, in any language.** Among 80,000 articles 102 of 360 such searches take sic more instructions than Meilisearch, and the worst, in Japanese, 26 times as many. On average it's 0.6 to 1.2 times as many, and in the middle of each language's searches 0.4 to 0.6.
 - **Whole questions in the ordinary search.** It's made for a few words, as in Meilisearch, and Elasticsearch finds better answers. sic has [`/ask`](bm25/README.md) for questions, which is still experimental.
 
-<sub>[10 million papers](bench/elasticsearch.md#five-runs-in-turns): sic nightly.23. [Many features](bench/meilisearch.md#three-sets-of-records): c2b819ed. [Shops](bench/meilisearch.md#small-shops): nightly.26. [Common words](bench/languages.md): 741739fb. [Whole questions](bench/retrieval.md#three-engines): 3d6367af.</sub>
+<sub>[10 million papers](bench/elasticsearch.md#five-runs-in-turns): sic nightly.23. [Many features](bench/meilisearch.md#three-sets-of-records): c2b819ed. [Shops](bench/meilisearch.md#small-shops): nightly.26. [Common words](bench/languages.md): nightly.32. [Whole questions](bench/retrieval.md#three-engines): 3d6367af.</sub>
 
 ## More
 
