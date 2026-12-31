@@ -124,6 +124,8 @@ Put one JSON object on each line, including in compressed files. Use only `.ndjs
 The server reads them by filename (`0002.ndjson` before `0010.ndjson`), following links to regular files. Concatenated gzip members
 and zstd frames are allowed. Each zstd frame needs a window of at most 8 MiB. Keep the folder and its files outside the database
 and unchanged until the import ends. The server only reads them. Empty files, blank lines and unexpected entries stop the import.
+Each unpacked line may have up to 100,000,000 bytes, excluding LF or CRLF. A document larger than the batch budget gets
+a batch of its own. Put each object on its own line and leave out the surrounding array brackets.
 
 There are no upload tasks. The server answers once the whole slice is in. After an interruption, repeat the command to rebuild an
 incomplete slice. With `--ignore-snapshot-if-db-exists` an already published database opens as it is. Use a separate, new database
