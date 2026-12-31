@@ -25,7 +25,7 @@ from kills import KINDS, WAYS, Control  # noqa: E402
 
 DOCS = "/indexes/a"
 WIDTH = {"builtIn": 384, "userProvided": 32}
-MARK = {"builtIn": b"SCL3" + (384).to_bytes(4, "little") + (114).to_bytes(4, "little"), "userProvided": b"SCL4" + (32).to_bytes(4, "little")}
+MARK = {"builtIn": b"SCL5" + (384).to_bytes(4, "little") + (114).to_bytes(4, "little"), "userProvided": b"SCL4" + (32).to_bytes(4, "little")}
 # How far answers may stay behind those without harm, in points of the true 20, and how far a built-in vector may turn. With so few clients'
 # vectors a question reads all rows of the lists, so nothing may be missing.
 BEHIND, TURNED = {"builtIn": 3.0, "userProvided": 0.0}, 0.9
