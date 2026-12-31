@@ -1,0 +1,132 @@
+namespace sic.filter
+
+// Which values a long IN list chose, before any removed rows are taken off. Like facet numbers these belong to the column.
+// A search that needs every match can keep the rows instead. A short page or a word search needn't read them all.
+struct Selection {
+    asked: Vec<u8>
+    columns: Vec<u64>
+    nodes: Vec<Node>
+}
+
+priv const SELECTION: u64 = 1 << 62
+priv const ROOM_FOR_ONE: u64 = 4 << 20
+
+fn Numberings.selected(k: Numberings, a: Ask, s: sic.index.Snapshot, estimate: bool, whole: bool) -> Option<Finder> {
+    if a is .Not(inner) { return k.allowed(inner.view(), s, estimate, whole, true) }
+    k.allowed(a, s, estimate, whole, false)
+}
+
+priv fn Numberings.allowed(k: Numberings, a: Ask, s: sic.index.Snapshot, estimate: bool, whole: bool, no: bool) -> Option<Finder> {
+    let .Field { field, what: .Values { keys, numbers } } = a else { return .None }
+    if keys.len() < 128 && numbers.len() < 128 { return .None }
+    let .Some(asked) = a.key() else { return .None }
+    let room = std.num.min(ROOM_FOR_ONE, k.room)
+    let size = asked.len() + 512 * (1 + s.segments())
+    if size > room { return .None }
+    let key = SELECTION | (std.hash.wyhash(asked, 0) & ((1u64 << 61) - 1))
+    let dir = s.directory()
+    let saved: Option<Shared<Selection>> = Shared.with_mutex(k.inner) { mut l =>
+        l.clock += 1
+        for i in 0..l.all.len() {
+            if l.all[i].key != key || l.all[i].dir != dir { continue }
+            l.all[i].used = l.clock
+            if l.all[i].selection is .Some(x) { return .Some(x.share()) }
+        }
+        .None
+    }
+    let columns = [s.column_id(i, field) for i in 0..s.segments()]
+    let nodes: Vec<Node> = []
+    let fresh = false
+    let found: Vec<bool> = []
+    if (move saved) is .Some(x) {
+        Shared.with(x) { old =>
+            if old.asked != asked { return }
+            for i in 0..columns.len() {
+                let at = if i < old.columns.len() && old.columns[i] == columns[i] { .Some(i) } else { old.columns.find_index({ b => b == columns[i] }) }
+                found.push(at.is_some())
+                if at is .Some(j) { nodes.push(old.nodes[j].clone()) } else { nodes.push(.Nothing) }
+            }
+        }
+        Shared.release(move x)
+    }
+    for i in 0..s.segments() {
+        let segment = s.segment(i)
+        if i == nodes.len() { nodes.push(.Nothing) }
+        if found.is_empty() || !found[i] {
+            nodes[i] = a.at(segment, estimate)
+            fresh = true
+        }
+        if whole && nodes[i] is .Values { .. } && size + (segment.docs.to_u64() + 63) / 8 <= room {
+            nodes[i] = chosen_rows(nodes[i], segment)
+            fresh = true
+        }
+        size += match nodes[i] {
+            .Values { choice, .. } => choice.bytes()
+            .Rows(.Few(rows)) => rows.len() * 4
+            .Rows(.Many(bits)) => bits.len() * 8
+            _ => 0
+        }
+    }
+    if fresh && size <= room {
+        let selection = Shared.new(Selection { asked, columns, nodes: nodes.clone() })
+        k.add(Late { dir, key, used: 0, bytes: size, made: s.generation(), generation: s.generation(), numbers: .None, selection: .Some(move selection) })
+    }
+    if no {
+        for n in mut nodes {
+            if n is .Nothing { n = .All } else { n = .Not(Box.new(std.mem.replace(mut n, .Nothing))) }
+        }
+    }
+    .Some(Finder { nodes, few: .None })
+}
+
+priv fn chosen_rows(node: Node, segment: sic.index.Segment) -> Node {
+    let room = Room.new()
+    let bits = Vec.with_capacity<u64>((segment.docs.to_u64() + 63) / 64)
+    let from = 0u32
+    while from < segment.docs {
+        let n = std.num.min(65536, segment.docs - from)
+        room.clear_run(n)
+        node.add(segment, from, n, mut room.inner, mut room.run)
+        for i in 0..(n.to_u64() + 63) / 64 { bits.push(std.bytes.load_u64_le(room.run, i * 8)) }
+        from += n
+    }
+    .Rows(.Many(move bits))
+}
+
+test "kept lists and their complements use the current columns and live rows" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let k = Numberings.new()
+        defer Numberings.close(move k)
+        let rules = Rules.read("[\"n\"]")?
+        let r = std.rand.seeded(seed)
+        let some = std.text.join(["${r.below(450)}" for _ in 0..280], ",")
+        for round in 0..4 {
+            let b = sic.index.Batch.new()
+            if round == 0 {
+                b.settings = .Some(sic.index.Settings { filterable: ["n"], searchable: ["other"] })
+                for i in 0..1500 { b.put("{\"id\":$i,\"n\":${r.below(500)}}") }
+            } else {
+                b.delete("$round")
+                b.put("{\"id\":${round + 10},\"n\":510}")
+                b.put("{\"id\":${round + 2000},\"n\":520}")
+            }
+            let _ = store.write(b, 1 << 24)?
+            if round == 3 { let _ = store.merge(1 << 24)? }
+            let s = store.snapshot()?
+            defer sic.index.Snapshot.close(move s)
+            for tail in ["510", "520", "510"] {
+                for (op, whole) in [("IN", false), ("NOT IN", true), ("IN", true)] {
+                    let .Some(f) = Filter.read(std.json.encode<str>("n $op [$some,$tail]"), Features {})? else { fail invalid("missing list") }
+                    let a = f.prepare_cold(s, rules, !whole, .Some(k), whole)?
+                    let b = f.prepare(s, rules)?
+                    let (got, want) = (Vec.new<u32>(), Vec.new<u32>())
+                    a.each(s) { _, docs => got.append_copy(docs) }
+                    b.each(s) { _, docs => want.append_copy(docs) }
+                    assert got == want
+                }
+            }
+        }
+    }
+}
