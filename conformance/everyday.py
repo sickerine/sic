@@ -124,7 +124,8 @@ class Part:
         self.count["asked"] += 1
         self.note(real)
         alone = re.fullmatch(r"/indexes/(\w+)/search", path) if method == "POST" and not self.near else None
-        self.judge(real, ours, lambda: (get(b), get(a)), renewed=lambda: [get(s) for s in self.renewed(alone[1], a)] if alone else [], about={"method": method, "path": path, "body": body, **{k: str(v) for k, v in more.items()}})
+        wide = lambda: clean(a.send(method, path, {**{k: v for k, v in body.items() if k not in ("page", "hitsPerPage")}, "offset": 0, "limit": 1000}, **more)[2]) if self.near and method == "POST" else None
+        self.judge(real, ours, lambda: (get(b), get(a)), wide=wide, renewed=lambda: [get(s) for s in self.renewed(alone[1], a)] if alone else [], about={"method": method, "path": path, "body": body, **{k: str(v) for k, v in more.items()}})
         return real[2]
 
     def note(self, real):
@@ -166,7 +167,16 @@ class Part:
             body = {**body, "hits": level(real[2]["hits"], body["hits"], self.near)}
         return [*ours[:2], body]
 
-    def judge(self, real, said, again, about, renewed=lambda: []):
+    def missed(self, real, ours, wide):
+        """Whether Meilisearch only lacks hits that it finds itself when it's asked for a thousand. Its search for the nearest goes through a
+        graph and can miss some, see not-tested.md."""
+        if real[0] != 200 or ours[0] != 200 or not wide or {at.split("[")[1].split(".")[-1] for at, *_ in differences(real, ours, 1e-12)} != {"hits"}:
+            return False
+        hits, all_ = ours[2]["hits"], [h["id"] for h in wide["hits"]]
+        first = all_.index(hits[0]["id"]) if hits and hits[0]["id"] in all_ else None
+        return first is not None and not differences(wide["hits"][first : first + len(hits)], level(wide["hits"][first : first + len(hits)], hits, self.near), self.near)
+
+    def judge(self, real, said, again, about, renewed=lambda: [], wide=lambda: None):
         ours = self.fit(real, said)
         differ = differences(real, ours, 1e-12)
         if not differ:
@@ -184,6 +194,8 @@ class Part:
         elif (new := renewed()) and not differences(new[0], self.fit(new[0], said), 1e-12):
             # It keeps some of what words once began with, see not-tested.md.
             kind = "Meilisearch right only in a new index"
+        elif self.missed(real, ours, wide()):
+            kind = "Meilisearch misses one of the nearest"
         else:
             kind = "DIFFERENT"
         differ = [d for d in differ if not digit(d[1], d[2])]
