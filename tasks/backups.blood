@@ -1,0 +1,100 @@
+namespace sic.tasks
+
+// Only the batch worker chooses the point of a backup and writes its outcome. Between the two, the
+// writer of the archive has its own log and names for the files. A crash leaves the tasks enqueued.
+
+fn Engine.backup_dir(e: Engine) -> str { "${e.options.dir}/scratch/saving" }
+
+/// Takes a fixed view before another batch may touch the indexes or remove files of tasks.
+fn Engine.back_up(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    e.clear_abandoned()
+    e.await_round()
+    e.check_backup()?
+    let dir = e.backup_dir()
+    let _ = try std.sys.Fs.remove_tree(dir)
+    make_dir("$dir/files")?
+    errdefer { let _ = try std.sys.Fs.remove_tree(dir) }
+    make_dir("$dir/indexes")?
+    let files = e.copy_log(if g.step == .Snapshot { g.uids } else { [] }, "$dir/copy", "$dir/log")?
+    let _ = try std.sys.Fs.remove("$dir/copy")
+    for f in files { keep_for_backup(e.file_path(f), "$dir/files/$f")? }
+    for x in names_of("${e.options.dir}/indexes")? {
+        let from = "${e.options.dir}/indexes/$x"
+        let to = "$dir/indexes/$x"
+        make_dir(to)?
+        // Opening an index can remove files which neither manifest needs.
+        for gone in keep_index(from, to)? {
+            let commits = Shared.with_mutex(e.ledger.queue) { mut q => q.commits_of(std.num.parse_u32(x) ?? 0)? }
+            let needed = sic.index.is_needed(from, commits, gone) catch { w => fail from_index(w) }
+            if needed { fail internal("The file `$from/$gone` is gone, but the index needs it.") }
+        }
+    }
+    e.go_on()?
+    let started: i64 = Shared.with_mutex(e.ledger.queue) { mut q => match q.doing { .Some(d) => d.started, .None => 0 } }
+    if !(Shared.with_mutex(e.busy) { mut b => b.saver }) {
+        // There needn't be a separate thread when stepping an engine by hand.
+        return e.write_backup(g, started, mut r)?
+    }
+    Shared.with_mutex(e.ledger.queue) { mut q => q.saving = std.mem.take(mut q.doing) }
+    Shared.with_mutex(e.busy) { mut b => b.waiting = .Some(Done { group: g.clone(), started, result: Result {}, dir: .None }) }
+    r.beside = true
+    e.backups.with { bell => { let _ = bell.try_send(()) } }
+}
+
+/// A segment or a body never changes. A manifest is replaced as a whole. Where links aren't available
+/// a private copy works too.
+priv fn keep_for_backup(from: str, to: str) needs { std.sys.Fs } fails { Error } {
+    if (try std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))).is_ok() { return }
+    let _ = std.sys.Fs.copy_file(from, to) catch { x => fail from_io(x) }
+}
+
+priv fn keep_index(from: str, to: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let gone: Vec<str> = []
+    for x in std.sys.Fs.list(from) catch { w => fail from_io(w) } {
+        if sic.index.staged(x.name) || x.name == "joining" { continue }
+        let name = x.name
+        if x.kind is .Dir {
+            make_dir("$to/$name")?
+            for f in keep_index("$from/$name", "$to/$name")? { gone.push("$name/$f") }
+        } else if (try keep_for_backup("$from/$name", "$to/$name")) is .Err(w) {
+            if is_there("$from/$name")? { fail w }
+            gone.push(name.clone())
+        }
+    }
+    gone
+}
+
+pub fn Engine.save_aside(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    Shared.with_mutex(e.busy) { mut b => b.saver = true }
+    e.backups.with { bell =>
+        while true {
+            bell.recv() ?? return
+            e.save_next()
+        }
+    }
+}
+
+fn Engine.save_next(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(d) = Shared.with_mutex(e.busy) { mut b => std.mem.take(mut b.waiting) } else { return }
+    if (try e.write_backup(d.group, d.started, mut d.result)) is .Err(x) {
+        if x.code != "aborted" { d.result.all_failed(d.group, x) }
+    }
+    Shared.with_mutex(e.busy) { mut b => b.saved = .Some(d) }
+    Shared.with_mutex(e.ledger.queue) { mut q => q.wake() }
+}
+
+priv fn Engine.write_backup(e: Engine, g: Group, started: i64, mut r: Result) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    defer { let _ = try std.sys.Fs.remove_tree(e.backup_dir()) }
+    e.check_backup()?
+    if g.step == .Snapshot { e.do_snapshot(g, mut r)? } else { e.do_dump(g, started, mut r)? }
+}
+
+/// Canceling a different batch must not interrupt a backup.
+fn Engine.check_backup(e: Engine) fails { Error } {
+    let (over, called, doubts) = Shared.with_mutex(e.busy) { mut b => (b.over, b.called_off, b.attempt.doubts.clone()) }
+    if over || (Shared.with_mutex(e.ledger.queue) { mut q => if q.saving.is_some() { q.interrupt } else { called } }) { fail aborted() }
+    for d in doubts {
+        if d.damage is .Some(place) { fail damaged_file(e.damage_in(d.dir, place)) }
+        if d.found is .Some(place) { fail damaged_file(e.damage_in(d.dir, place)) }
+    }
+}

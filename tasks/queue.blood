@@ -129,6 +129,9 @@ linear struct Queue {
     /// How many of them there are of each kind.
     waiting: Vec<u64>
     doing: Option<Doing>
+    /// A backup whose files are already fixed. Other batches may finish before it.
+    saving: Option<Doing> = .None
+    interrupt: bool = false
     /// Counts changes of tasks' status, and the last of them.
     changes: u64
     recent: std.VecDeque<u32>
@@ -389,8 +392,8 @@ priv fn Queue.note_swaps(mut q: Queue, uid: u32, job: str) {
 }
 
 /// Marks tasks as being processed. Nothing of that is written, for after a crash they start again.
-fn Queue.begin(mut q: Queue, uids: [u32], started: i64, strategy: str) -> u32 {
-    let uid: u32 = q.next_batch()
+fn Queue.begin(mut q: Queue, uids: [u32], started: i64, strategy: str, number: Option<u32> = .None) -> u32 {
+    let uid: u32 = number ?? q.next_batch()
     let b = BatchRow.new(uid, started)
     for u in uids {
         let .Some(i) = q.find(u) else { continue }
@@ -399,7 +402,7 @@ fn Queue.begin(mut q: Queue, uids: [u32], started: i64, strategy: str) -> u32 {
         q.rows[i].started = started
         q.include(mut b, q.rows[i])
     }
-    q.batches.push(b)
+    q.remember_batch(b)
     q.doing = .Some(Doing { uid, started, uids: uids.to_vec(), strategy: strategy.clone() })
     q.tell(uids)
     uid
@@ -418,10 +421,26 @@ priv fn Queue.include(q: Queue, mut b: BatchRow, r: Row) {
 
 priv fn BatchRow.touch(mut b: BatchRow, index: u32) { if !b.indexes.contains(index) { b.indexes.push(index) } }
 
-/// Goes on with the batch another queue is at.
+/// A backup can be logged after batches begun later. Keep the same order on replay and in memory.
+priv fn Queue.remember_batch(mut q: Queue, b: BatchRow) {
+    let before = b.uid < q.next_batch()
+    q.batches.push(b)
+    if before { sic.text.arrange(mut q.batches, { x, y => x.uid.cmp(y.uid) }) }
+}
+
+priv fn Queue.remove_running(mut q: Queue, uid: u32) {
+    if q.batches[q.batches.len() - 1].uid == uid { q.batches.truncate(q.batches.len() - 1) }
+    else { q.batches.retain { b => b.uid != uid } }
+}
+
+/// Goes on with the batches another queue is at, even if their numbers are no longer the last.
 fn Queue.resume(mut q: Queue, from: Queue) {
-    let .Some(d) = from.doing else { return }
-    let _ = q.begin(d.uids, d.started, d.strategy)
+    if from.saving is .Some(d) {
+        let _ = q.begin(d.uids, d.started, d.strategy, .Some(d.uid))
+        q.saving = std.mem.take(mut q.doing)
+        q.interrupt = from.interrupt
+    }
+    if from.doing is .Some(d) { let _ = q.begin(d.uids, d.started, d.strategy, .Some(d.uid)) }
 }
 
 /// Puts the tasks of the batch back into the queue.
@@ -433,7 +452,7 @@ fn Queue.abandon(mut q: Queue) {
         q.rows[i].batch = NONE
         q.rows[i].started = 0
     }
-    q.batches.truncate(q.batches.len() - 1)
+    q.remove_running(d.uid)
 }
 
 /// Writes how a batch ended, together with everything it changed, as one record. That's returned
@@ -442,7 +461,8 @@ fn Queue.abandon(mut q: Queue) {
 fn Queue.finish(mut q: Queue, endings: [Ending], effects: Effects, finished: i64, stats: std.json.Value, together: bool = false) -> (std.bytes.Bytes, u64) needs { std.sys.Fs } fails { Error } {
     let .Some(d) = q.doing.clone() else { fail internal("There's no batch to finish.") }
     let told: str = log_text(effects, effects.changes.any({ x => x.is_free() }))?
-    let batch: BatchRow = q.batches[q.batches.len() - 1]
+    let last = q.batches.len() - 1
+    let batch: BatchRow = q.batches[if q.batches[last].uid == d.uid { last } else { q.find_batch(d.uid) ?? fail internal("The running batch is missing.") }]
     let rows: Vec<Row> = []
     let details: Vec<Option<std.json.Value>> = []
     batch.finished = finished
@@ -488,8 +508,7 @@ fn Queue.finish(mut q: Queue, endings: [Ending], effects: Effects, finished: i64
 /// Shows what `finish` wrote.
 fn Queue.publish(mut q: Queue, record: [u8], at: u64) -> Effects fails { Error } {
     q.logged()
-    q.doing = .None
-    q.batches.truncate(q.batches.len() - 1)
+    if std.mem.take(mut q.doing) is .Some(d) { q.remove_running(d.uid) }
     let (effects, over) = q.take_batch(record, at)?
     over.sort()
     q.close_tasks(over)
@@ -742,7 +761,7 @@ fn Queue.take_batch(mut q: Queue, record: [u8], at: u64) -> (Effects, Vec<u32>) 
     }
     if f.r.remaining() != 0 { fail bad_record() }
     q.pointed += row.size.to_u64()
-    q.batches.push(row)
+    q.remember_batch(row)
     for s in effects.swaps { q.rename(s, effects.before) }
     if effects.forgotten.len() > 0 { q.forget(effects.forgotten) }
     (effects, over)
@@ -948,8 +967,11 @@ priv fn damaged_batch(b: BatchRow) -> Error { damaged_file("What the log says ab
 
 /// Everything the API tells about a batch.
 fn Queue.show_batch(q: Queue, b: BatchRow, present: Present) -> str needs { std.sys.Fs } fails { Error } {
-    let shape: std.json.Value = if b.finished != 0 { q.batch_shape(b)? } else { std.json.Value.parse(q.shown_now(present.stats)?) ?? std.json.Value.Null }
-    let out: str = "{\"uid\":${b.uid},\"progress\":${if b.finished == 0 { present.progress } else { "null" }}"
+    let saving = q.saving is .Some(d) && d.uid == b.uid
+    let shape: std.json.Value = if b.finished != 0 { q.batch_shape(b)? } else {
+        std.json.Value.parse(q.shown_now(if saving { q.saving.clone() } else { q.doing.clone() }, if saving { .Null } else { present.stats })?) ?? std.json.Value.Null
+    }
+    let out: str = "{\"uid\":${b.uid},\"progress\":${if b.finished == 0 && !saving { present.progress } else { "null" }}"
     for key in ["details", "stats"] { out.push(",\"$key\":${(value_of(shape, key) ?? std.json.Value.Null).encode()}") }
     out.push(",\"duration\":")
     push_times(mut out, b.started, b.finished)
@@ -960,8 +982,8 @@ fn Queue.show_batch(q: Queue, b: BatchRow, present: Present) -> str needs { std.
 }
 
 /// What the API tells about the batch that's being processed.
-priv fn Queue.shown_now(q: Queue, stats: std.json.Value) -> str needs { std.sys.Fs } fails { Error } {
-    let .Some(d) = q.doing else { return "{}" }
+priv fn Queue.shown_now(q: Queue, batch: Option<Doing>, stats: std.json.Value) -> str needs { std.sys.Fs } fails { Error } {
+    let .Some(d) = batch else { return "{}" }
     let rows: Vec<Row> = []
     let details: Vec<Option<std.json.Value>> = []
     for u in d.uids {

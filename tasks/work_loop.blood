@@ -6,6 +6,7 @@ namespace sic.tasks
 /// What came of a batch: how its tasks ended and what changed besides.
 struct Result {
     endings: Vec<Ending> = []
+    beside: bool = false
     effects: Effects = Effects {}
     /// What the batch tells about itself besides what the queue knows.
     stats: Vec<(str, std.json.Value)> = []
@@ -20,7 +21,7 @@ fn Result.failed(mut r: Result, uid: u32, move details: Option<std.json.Value>, 
 }
 
 /// All tasks of a batch fail together. Only a new index stays, as it was before anything was written to it.
-priv fn Result.all_failed(mut r: Result, g: Group, x: Error) {
+fn Result.all_failed(mut r: Result, g: Group, x: Error) {
     r.effects = Effects { changes: if r.made is .Some(_) { [r.effects.changes[0].clone()] } else { [] } }
     r.endings.clear()
     for i in 0..g.uids.len() { r.failed(g.uids[i], failed_details(g.jobs[i].details()), x) }
@@ -597,6 +598,7 @@ fn Engine.outcome(e: Engine, g: Group) -> Option<Done> needs { std.sys.Fs, http.
             r.all_failed(g, x)
         },
     }
+    if r.beside { return .None }
     r.stats.append_move(move e.asked_so_far())
     .Some(Done { group: g.clone(), result: r, started, dir })
 }
@@ -676,7 +678,17 @@ fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, 
         sync_dir("${e.options.dir}/indexes/.")?
         Shared.with_mutex(e.busy) { mut b => b.named = true }
     }
-    let left: Option<Done> = Shared.with_mutex(e.busy) { mut b => std.mem.take(mut b.unfinished) }
+    let left: Option<Done> = Shared.with_mutex(e.busy) { mut b =>
+        if b.unfinished.is_some() { return std.mem.take(mut b.unfinished) }
+        let .Some(d) = std.mem.take(mut b.saved) else { return .None }
+        Shared.with_mutex(e.ledger.queue) { mut q =>
+            q.doing = std.mem.take(mut q.saving)
+            q.interrupt = false
+            // An interrupted backup goes back to its place for the cancelation task.
+            if d.result.endings.is_empty() { q.abandon() }
+        }
+        if d.result.endings.is_empty() { .None } else { .Some(d) }
+    }
     let d: Done = match move left {
         .Some(d) => d,
         .None => {
@@ -866,6 +878,7 @@ fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails { Er
     let first: Option<(Group, bool)> = Shared.with_mutex(e.ledger.queue) { mut q =>
         for (kind, step, all) in [(Kind.Cancelation, Step.Cancel, false), (Kind.TaskDeletion, Step.Forget, true), (Kind.Compaction, Step.Compact, false), (Kind.Export, Step.Export, false), (Kind.Snapshot, Step.Snapshot, true), (Kind.Dump, Step.Dump, false)] {
             if q.waiting[kind.number()] == 0 { continue }
+            if q.saving.is_some() && (step == .Snapshot || step == .Dump) { continue }
             let g = Group { step }
             for u in q.open {
                 if u > last { break }
@@ -881,12 +894,22 @@ fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails { Er
                 if (!all || most == .Some(1)) && step != .Cancel { break }
             }
             if g.uids.is_empty() { continue }
+            if q.saving is .Some(d) && g.jobs[0] is .Cancel { tasks, .. } && d.uids.any({ u => in_runs(tasks, u) }) {
+                q.interrupt = true
+                return .None
+            }
             g.index = g.jobs[0].index() ?? ""
             g.reason = if all { same_kind(kind) } else { alone(g.uids[0], kind) }
             return .Some((g, true))
         }
-        if q.open.is_empty() || q.open[0] > last { return .None }
-        let uid: u32 = q.open[0]
+        let uid: u32 = NONE
+        for u in q.open {
+            if u > last { break }
+            if q.saving.is_some() && q.find(u) is .Some(i) && q.rows[i].kind is .Dump | .Snapshot { continue }
+            uid = u
+            break
+        }
+        if uid == NONE { return .None }
         let .Some(i) = q.find(uid) else { return .None }
         let job: Job = q.load(q.rows[i])?.0
         if job is .Do { work } {
@@ -926,6 +949,7 @@ priv fn Queue.next_about(q: Queue, index: str, last: u32, mut at: u64) -> Option
         at += 1
         let .Some(i) = q.find(uid) else { continue }
         let r: Row = q.rows[i]
+        if q.saving.is_some() && r.kind is .Dump | .Snapshot { continue }
         if r.index == place || r.other == place || (q.swaps.lookup(uid) ?? []).contains(place) { return .Some((uid, q.load(r)?.0, q.plain_size(r)?)) }
     }
     .None
@@ -968,8 +992,7 @@ priv fn Engine.carry_out(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs,
         .Write => e.do_write(g, mut r)?,
         .Delete => e.do_delete(g, mut r)?,
         .Edit => e.do_edit(g, mut r)?,
-        .Dump => e.do_dump(g, mut r)?,
-        .Snapshot => e.do_snapshot(g, mut r)?,
+        .Dump | .Snapshot => e.back_up(g, mut r)?,
         .Export => e.do_export(g, mut r)?,
     }
 }
@@ -1445,7 +1468,7 @@ priv fn Engine.do_edit(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, h
     let b = sic.index.Batch.new()
     let count: u64 = 0
     // All of them may be more than fits into memory.
-    let dir: str = scratch(e.options.dir)?
+    let dir: str = scratch("${e.options.dir}/scratch/edits")?
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
     let edited = Edited.create("$dir/edited")?
     defer Edited.close(move edited)
