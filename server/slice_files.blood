@@ -1,0 +1,103 @@
+namespace sic.server
+
+// A slice reads each file in order. Keep only a block of input and one batch of checked lines, even for files larger than memory.
+struct SliceFiles {
+    paths: Vec<str> = []
+    file: u64 = 0
+    line: u64 = 1
+    source: Option<Source> = .None
+    input: std.bytes.Bytes
+    budget: u64
+}
+
+fn slice_io(e: std.sys.IoError) -> sic.tasks.Error { sic.tasks.Error.new("internal", sic.tasks.system_message(e)) }
+
+priv fn wrong_slice(path: str, why: str) -> sic.tasks.Error { sic.tasks.Error.new("internal", "Cannot load $path: $why") }
+
+/// Refuse input inside the new database before its startup can clean up an unfinished import.
+priv fn separate(dir: str, db: str) needs { std.sys.Fs } fails { sic.tasks.Error } {
+    let target = std.sys.Fs.stat(db) catch { e => {
+        if e.kind == .NotFound { return }
+        fail slice_io(e)
+    } }
+    let path = dir.clone()
+    let here = std.sys.Fs.stat(path) catch { e => fail slice_io(e) }
+    loop {
+        if here.file_id() == target.file_id() && here.file_id() is .Some(_) {
+            fail wrong_slice(dir, "Keep the input outside the database folder.")
+        }
+        path = "$path/.."
+        let parent = std.sys.Fs.stat(path) catch { e => fail slice_io(e) }
+        if here.file_id() == parent.file_id() { return }
+        here = parent
+    }
+}
+
+fn SliceFiles.new(o: Options) -> SliceFiles needs { std.sys.Fs } fails { sic.tasks.Error } {
+    let budget = std.num.min(512u64 << 20, std.num.max(1u64 << 20, o.engine.memory / 4))
+    let files = SliceFiles { budget, input: std.bytes.Bytes.new() }
+    let .Some(dir) = o.slice_documents else { return move files }
+    separate(dir, o.engine.dir)?
+    let entries = std.sys.Fs.list(dir) catch { e => fail slice_io(e) }
+    for entry in entries {
+        let path = "$dir/${entry.name}"
+        let info = std.sys.Fs.stat(path) catch { e => fail slice_io(e) }
+        if info.kind != .File || !(path.ends_with(".ndjson") || path.ends_with(".ndjson.gz") || path.ends_with(".ndjson.zst")) {
+            fail wrong_slice(path, "Expected a file ending in .ndjson, .ndjson.gz or .ndjson.zst.")
+        }
+        files.paths.push(move path)
+    }
+    if files.paths.is_empty() { fail wrong_slice(dir, "There are no files of documents.") }
+    files.paths.sort()
+    move files
+}
+
+fn SliceFiles.next(mut files: SliceFiles) -> Option<sic.tasks.SlicePart> needs { std.sys.Fs } fails { sic.tasks.Error } {
+    while files.file < files.paths.len() {
+        let path = files.paths[files.file].clone()
+        let fd = std.sys.Fs.open(path, .Read) catch { e => fail slice_io(e) }
+        defer std.sys.Fs.close_quiet(move fd)
+        let source = files.source.take() ?? Source.local(path)
+        let lines = std.bytes.Bytes.new()
+        let first = files.line
+        while lines.len() < files.budget {
+            let more = source.local_piece(fd, mut files.input) catch { e => fail wrong_slice(path, "At line ${files.line}: ${e.message}") }
+            let bytes = files.input.view_of()
+            let at = 0u64
+            while at < bytes.len() {
+                let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+                if end == bytes.len() && more { break }
+                if !slice_line(bytes[at..end], mut lines) {
+                    fail wrong_slice(path, "Expected one JSON object on line ${files.line}.")
+                }
+                files.line += 1
+                at = std.num.min(end + 1, bytes.len())
+            }
+            files.input.consume(at)
+            if !more {
+                if files.line == 1 { fail wrong_slice(path, "No documents.") }
+                files.file += 1
+                files.line = 1
+                break
+            }
+        }
+        if files.line != 1 { files.source = .Some(move source) }
+        if !lines.is_empty() { return .Some(move sic.tasks.SlicePart { path, first, lines: move lines }) }
+    }
+    .None
+}
+
+// A line must end after one object. Escaped surrogate pairs take the slower route, as in an upload.
+priv fn slice_line(line: [u8], mut out: std.bytes.Bytes) -> bool {
+    let s = Scan.new(line, false)
+    if s.peek() != '{' { return false }
+    if check_next(line, s.at, mut out) is .Some(end) { s.at = end } else {
+        let from = s.at
+        if (try s.value()).is_err() { return false }
+        push_tidy(mut out, line[from..s.at])
+    }
+    let _ = s.peek()
+    if !s.ended() { return false }
+    out.push_byte('\n')
+    true
+}
