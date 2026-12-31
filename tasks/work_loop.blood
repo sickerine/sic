@@ -46,13 +46,14 @@ pub fn Engine.work(e: Engine, long: u64 = LONG_REST, room: (u64) -> bool) needs 
         // The flag is taken first, so that a task that comes while looking for one isn't missed.
         let bell: Shared<std.sync.WaitFlag> = Shared.with_mutex(e.ledger.queue) { mut q => q.bell.share() }
         // Also in a pause, which begins no other join before.
+        e.end_round()
         e.end_join()
         let again: bool = match try e.step() {
             .Ok(did) => did,
             .Err(x) => {
                 // The disk may be full. Nothing is lost by trying again in a while.
                 std.Log.error("${x.message}")
-                if x.code == FULL { let _ = e.ledger.drop_old() }
+                if x.code == FULL { let _ = e.drop_old_log() }
                 e.recover()
                 std.sys.Clock.sleep(std.time.seconds(1))
                 true
@@ -551,7 +552,7 @@ fn Engine.outcome(e: Engine, g: Group) -> Option<Done> needs { std.sys.Fs, http.
         .Err(x) => {
             e.take_back(dir)
             // On a full disk the room of the file that was the log before may be enough for it.
-            if x.code == "aborted" || x.code == FULL && e.ledger.drop_old() {
+            if x.code == "aborted" || x.code == FULL && e.drop_old_log() {
                 Shared.with_mutex(e.ledger.queue) { mut q => q.abandon() }
                 return .None
             }
@@ -599,7 +600,7 @@ priv fn Engine.lacks_documents(e: Engine, g: Group) -> bool needs { std.sys.Fs }
 /// Writes down how a batch ended, and tells the directories of the indexes that go. On a full disk the log may have no room for
 /// what the batch left in its index. Then the files of that are made safe where they are, and if what's left to write is still
 /// too much, nothing of the batch stays and its tasks fail. If it couldn't end, no task that makes room would get its turn.
-priv fn Engine.write_down(e: Engine, mut d: Done, mut gone: Vec<u32>) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn Engine.write_down(e: Engine, mut d: Done, mut gone: Vec<u32>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { Error } {
     let waiting = e.has_abandoned() || e.is_joining()
     let end = try e.end(d, mut gone)
     // Trying again wouldn't help, and nothing of it is written.
@@ -616,7 +617,7 @@ priv fn Engine.write_down(e: Engine, mut d: Done, mut gone: Vec<u32>) needs { st
     }
     if end is .Err(x) {
         if !e.is_too_much(x) { fail x }
-        if e.ledger.drop_old() {
+        if e.drop_old_log() {
             match try e.end(d, mut gone) {
                 .Ok(_) => return,
                 .Err(y) => if !e.is_too_much(y) { fail y },
@@ -680,6 +681,7 @@ fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, 
     if !gone.is_empty() { e.clear_abandoned() }
     for d in gone {
         e.give_up_join(.Some(d))
+        e.await_round(.Some(d))
         let path: str = Shared.with_mutex(e.shelf) { mut s =>
             s.drop(d)
             s.path(d)
@@ -690,9 +692,10 @@ fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, 
         e.forget_waits(d)
     }
     // The tasks are done. If there's no room for any of this, it's for after another batch.
-    if (try e.settle_indexes(dir)) is .Err(x) { std.Log.error("Making an index safe: ${x.message}") }
+    if (try e.settle_indexes(dir, true)) is .Err(x) { std.Log.error("Making an index safe: ${x.message}") }
     let (size, living) = e.ledger.size()
-    if size > living * 2 + SLACK && !e.lacks_room(.Some(THE_LOG)) { if (try e.rewrite_log(0, next_mark())) is .Err(x) { e.leave_the_log(x) } }
+    let slack: u64 = Shared.with_mutex(e.beside) { mut b => b.slack }
+    if size > living * 2 + slack && !e.lacks_room(.Some(THE_LOG)) && !e.rewrite_aside() { e.rewrite_after_batch() }
     true
 }
 
@@ -702,7 +705,7 @@ fn Engine.accept(e: Engine, number: u32) needs { std.sys.Fs } {
 }
 
 /// How many bytes of the log may be dead without being worth a new one.
-priv const SLACK: u64 = 16 << 20
+const SLACK: u64 = 16 << 20
 
 /// The same in a pause, once it has lasted so many nanoseconds. A load that goes on doesn't get there.
 priv const TRIFLE: u64 = 256 << 10
@@ -754,7 +757,8 @@ priv const THE_LOG: u32 = 0xffff_ffff
 
 /// Whether it's worth to write the log anew in a pause. The open indexes can do without what it has of them.
 fn Engine.has_spare_log(e: Engine) -> bool needs { std.sys.Clock } {
-    if e.crowded() || e.lacks_room(.Some(THE_LOG)) { return false }
+    // Whoever writes it anew beside the batches can't be told that a task has come.
+    if e.is_rewriting() || e.crowded() || e.lacks_room(.Some(THE_LOG)) { return false }
     let open = e.worth_settling()
     let others: u64 = Shared.with_mutex(e.busy) { mut b => b.others }
     Shared.with_mutex(e.ledger.queue) { mut q => q.log.end > (q.living() - q.commits.size(.Some(open)) + others) * 2 + TRIFLE }
@@ -778,7 +782,7 @@ fn Engine.shorten_log(e: Engine, bell: std.sync.WaitFlag) needs { std.sys.Fs, st
 }
 
 /// Notes that the log couldn't be written anew. If it's damaged it stays so, and each try reads all up to there while tasks wait.
-priv fn Engine.leave_the_log(e: Engine, x: Error) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+fn Engine.leave_the_log(e: Engine, x: Error) needs { std.sys.Fs, std.sys.Clock, std.Log } {
     std.Log.error("Writing the log anew: ${x.message}")
     let t: u64 = std.sys.Clock.now()
     Shared.with_mutex(e.busy) { mut b => b.no_room.put(THE_LOG, t + AGAIN) }

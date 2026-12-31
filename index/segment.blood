@@ -48,6 +48,10 @@ struct Piece {
     /// How many documents the last join learned from that any of these were in, see refit.blood. It stays when documents are
     /// deleted. An index that's written anew starts without one.
     fitted: u64 = 0
+    /// If it comes from a slice, the numbers its file has for fields that have others in this index, each followed by that one, in
+    /// order. Every number that's in there is once the first of two and once the second.
+    @std.Json(omit_empty)
+    renumbered: Vec<u16> = []
 }
 
 /// What the removed rows of a segment had.
@@ -69,11 +73,12 @@ pub struct Segment {
     /// What they had.
     pub gone: Gone
     priv file: [u8]
-    top: [u8] = []
     layout: FieldLayout = FieldLayout {}
     trained: bool
     /// The file with columns that replace some of its own, if there's one.
     renewed: [u8]
+    /// What `Piece` says about the numbers of fields.
+    renumbered: [u16] = []
     id: u64
     /// Where to remember what was counted, for questions.
     pool: Option<view Shared<Mutex<Pool>>> = .None
@@ -186,8 +191,8 @@ fn Piece.encode(id: u64, rows: [Row], st: Generation, mut parts: Parts, mut out:
     let words = out.len()
     parts.words.finish(mut out)?
     let vectors = out.len()
-    let pairs = piece.word_pairs(out.view_range(words, vectors))
-    store_attachments(parts.vectors, mut parts.shapes, pairs, st, mut out, mut extra)?
+    let (pairs, close) = piece.word_pairs(out.view_range(words, vectors), parts.words.lexicon.often)?
+    store_attachments(parts.vectors, mut parts.shapes, pairs, close, st, mut out, mut extra)?
     let sums = Sums {}
     sums.add(out)
     piece.finish(mut sums, documents, columns, words, vectors, format, mut out)
@@ -216,8 +221,6 @@ linear struct MappedPiece {
     file: std.ReadMap
     is: std.sys.Stat
     sections: Sections
-    /// The top of its words, which every search goes through.
-    top: std.bytes.Bytes
     /// Which shared file that is.
     renewed: Option<u64> = .None
     /// The hash of that file once it was compared as a whole.
@@ -232,15 +235,12 @@ fn Piece.map(p: Piece, path: str, checked: [Checked]) -> MappedPiece needs { std
     let (file, is) = map_known(path)?
     errdefer unmap(move file)
     let sections = p.check(file.view_of())?
-    let top = std.bytes.Bytes.new()
-    let d = dictionary(file.view_of()[sections.words..sections.end])
-    top.push_bytes(d.words.top)
     let sums = body_end(file.view_of()) / SUMMED + 1
     let compared = match compared_of(checked, p.id, is) {
         .Some(c) => move c,
         .None => Shared.new(Compared { blocks: Vec.zeroed_atomic_u64((sums + 63) / 64), keys: std.sync.Atomic.new(false) }),
     }
-    MappedPiece { file: move file, is, sections, top, compared: move compared }
+    MappedPiece { file: move file, is, sections, compared: move compared }
 }
 
 fn MappedPiece.close(move piece: MappedPiece) {
@@ -273,7 +273,7 @@ fn Piece.check(p: Piece, file: [u8]) -> Sections fails { Error } {
     let columns = std.bytes.load_u64_le(file, n - FOOTER + 8)
     let words = std.bytes.load_u64_le(file, n - FOOTER + 16)
     let vectors = std.bytes.load_u64_le(file, n - FOOTER + 24)
-    let segment = p.view(file, [], FieldLayout { words, words_end: vectors })
+    let segment = p.view(file, FieldLayout { words, words_end: vectors })
     let keys = segment.key_start()
     if vectors > end || words > vectors ||
         columns > words || documents > columns || columns - documents < 16 ||
@@ -306,6 +306,7 @@ fn Piece.check(p: Piece, file: [u8]) -> Sections fails { Error } {
         if from < to { p.compare(file, from, to)? }
     }
     let layout = d.layout(words, p.docs, start)
+    layout.field = segment.outward(layout.field)
     Sections {
         layout, record_lengths, count_lengths
         records: documents, table: documents + table, columns, words
@@ -329,6 +330,7 @@ priv fn Piece.compare_directories(p: Piece, file: [u8], keys: u64, documents: u6
     p.compare_unseen(file, words, words + std.num.min(WORD_START, d.docs), mut seen)?
     if d.lengths < STATS || d.lengths > d.docs || d.docs > vectors - words { fail damaged("count table") }
     p.compare_unseen(file, words + d.lengths - STATS, words + std.num.min(d.lengths + 1024, d.docs), mut seen)?
+    // Every reader uses the top in this mapping. Checking it here also brings its pages in before the first search.
     p.compare_unseen(file, words + d.top(), vectors, mut seen)?
     if vectors < end {
         p.compare_unseen(file, end - 8, end, mut seen)?
@@ -338,10 +340,10 @@ priv fn Piece.compare_directories(p: Piece, file: [u8], keys: u64, documents: u6
 }
 
 @inline(always)
-fn Piece.view(p: Piece, file: [u8], top: [u8] = [], layout: FieldLayout = FieldLayout {}, renewed: [u8] = [],
+fn Piece.view(p: Piece, file: [u8], layout: FieldLayout = FieldLayout {}, renewed: [u8] = [],
     full: Option<view Shared<Manifest>> = .None, piece: u64 = 0) -> Segment {
     let dead = RemovedRows { own: p.dead, full, piece, words: if p.removed > 0 { (p.docs.to_u64() + 63) / 64 } else { 0 } }
-    Segment { docs: p.docs, first: p.first, last: p.last, dead, removed_rows: p.removed, gone: p.gone, file, top, layout, trained: p.model != 0, renewed, id: p.id }
+    Segment { docs: p.docs, first: p.first, last: p.last, dead, removed_rows: p.removed, gone: p.gone, file, layout, trained: p.model != 0, renewed, renumbered: p.renumbered, id: p.id }
 }
 
 /// Whether it could have documents from `start` until before `end`.
@@ -685,7 +687,7 @@ pub fn Segment.column_bytes(s: Segment, field: u16) -> Option<[u8]> {
 
 /// Goes through the columns with their fields.
 fn Segment.each_column(s: Segment, visit: (u16, [u8]) -> ()) {
-    each_column_in(s.file[s.columns_start()..s.words_start()]) { field, bytes => visit(field, if s.renewed.len() == 0 { bytes } else { s.new_column(field) ?? bytes }) }
+    each_column_in(s.file[s.columns_start()..s.words_start()]) { field, bytes => let f = s.outward(field); visit(f, if s.renewed.len() == 0 { bytes } else { s.new_column(f) ?? bytes }) }
 }
 
 fn each_column_in(all: [u8], visit: (u16, [u8]) -> ()) {
@@ -698,9 +700,46 @@ fn each_column_in(all: [u8], visit: (u16, [u8]) -> ()) {
 }
 
 /// Where that is among the columns.
-fn Segment.column_span(s: Segment, field: u16) -> Option<(u64, u64)> { find_column(s.file[s.columns_start()..s.words_start()], field) }
+fn Segment.column_span(s: Segment, field: u16) -> Option<(u64, u64)> { find_column(s.file[s.columns_start()..s.words_start()], s.inward(field)) }
 
 fn Segment.words_start(s: Segment) -> u64 { s.layout.words }
+
+/// The index's number of a field that has this one in the file.
+@inline
+fn Segment.outward(s: Segment, field: u16) -> u16 { if s.renumbered.len == 0 { field } else { renumbered(s.renumbered, field) } }
+
+/// The number that a field of the index has in the file, or would have there.
+@inline
+fn Segment.inward(s: Segment, field: u16) -> u16 { if s.renumbered.len == 0 { field } else { s.found_inward(field) } }
+
+@inline(never)
+priv fn Segment.found_inward(s: Segment, field: u16) -> u16 {
+    for i in 0..s.renumbered.len / 2 { if s.renumbered[2 * i + 1] == field { return s.renumbered[2 * i] } }
+    field
+}
+
+/// What these pairs make of a number. They're in order of the first of two.
+@inline(never)
+fn renumbered(pairs: [u16], field: u16) -> u16 {
+    let (lo, hi) = (0u64, pairs.len / 2)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let id = pairs[2 * mid]
+        if id == field { return pairs[2 * mid + 1] }
+        if id < field { lo = mid + 1 } else { hi = mid }
+    }
+    field
+}
+
+/// The index's bits for fields where a long list of the file has these. All of them stand for any field from the eighth on.
+fn Segment.outward_bits(s: Segment, bits: u8) -> u8 {
+    if s.renumbered.len == 0 || bits == 255 { return bits }
+    let out = 0u8
+    for i in 0..8u16 {
+        if bits & (1u8 << i.to_u8()) != 0 { let f = s.outward(i); out |= if f < 8 { 1u8 << f.to_u8() } else { 255u8 } }
+    }
+    out
+}
 
 fn Segment.words(s: Segment) -> [u8] { s.file[s.words_start()..s.vectors_start()] }
 
@@ -708,13 +747,17 @@ fn Segment.words(s: Segment) -> [u8] { s.file[s.words_start()..s.vectors_start()
 fn Piece.view_words(p: Piece, words: [u8]) -> Option<Segment> {
     let d = dictionary(words)
     let .Some(start) = d.count_start() else { return .None }
-    .Some(p.view(words, [], d.layout(0, p.docs, start)))
+    .Some(p.view(words, d.layout(0, p.docs, start)))
 }
 
-fn Piece.word_pairs(p: Piece, bytes: [u8]) -> std.bytes.Bytes {
-    if p.docs.to_u64() < PAIR_MINIMUM { return std.bytes.Bytes.new() }
-    let .Some(s) = p.view_words(bytes) else { return std.bytes.Bytes.new() }
-    pair_lists(s, PAIR_MINIMUM, pair_room(p.docs.to_u64()))
+/// The counts of adjacent words and the lists of near ones.
+fn Piece.word_pairs(p: Piece, bytes: [u8], often: [Often]) -> (std.bytes.Bytes, std.bytes.Bytes) fails { Error } {
+    let rows = p.docs.to_u64()
+    if rows < CLOSE_MINIMUM { return (std.bytes.Bytes.new(), std.bytes.Bytes.new()) }
+    let .Some(s) = p.view_words(bytes) else { return (std.bytes.Bytes.new(), std.bytes.Bytes.new()) }
+    let common = s.frequent(often)
+    let pairs = if rows < PAIR_MINIMUM { std.bytes.Bytes.new() } else { pair_lists(s, PAIR_MINIMUM, pair_room(rows), common) }
+    (pairs, if s.wants_close() { close_lists(s, common)? } else { std.bytes.Bytes.new() })
 }
 
 fn Segment.has_deletions(s: Segment) -> bool { s.dead.len() != 0 }
