@@ -41,8 +41,17 @@ def versions():
 
 
 def matches(program):
-    with open(program, "rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest() == MEILISEARCH_IS
+    # Where the machine's own libraries are too old for it, `program` only starts it with others, and it lies beside that.
+    program = os.path.realpath(program)
+    return digest(program + ".program" if os.path.exists(program + ".program") else program, "sha256") == MEILISEARCH_IS
+
+
+def digest(path, how):
+    h = hashlib.new(how)
+    with open(path, "rb") as f:
+        while part := f.read(1 << 20):
+            h.update(part)
+    return h.hexdigest()
 
 
 def fetch(a):
@@ -56,8 +65,8 @@ def fetch(a):
     if not os.path.exists(f"{a.folder}/app/es/done"):
         packed = f"{a.folder}/app/es.tar.gz"
         urllib.request.urlretrieve(ELASTICSEARCH, packed)
-        with open(packed, "rb") as f, urllib.request.urlopen(ELASTICSEARCH + ".sha512") as said:
-            if hashlib.file_digest(f, "sha512").hexdigest() != said.read().split()[0].decode():
+        with urllib.request.urlopen(ELASTICSEARCH + ".sha512") as said:
+            if digest(packed, "sha512") != said.read().split()[0].decode():
                 raise SystemExit("Elasticsearch came damaged")
         subprocess.run(["tar", "-xzf", packed, "--no-same-owner", "-C", f"{a.folder}/app/es"], check=True)
         os.remove(packed), open(f"{a.folder}/app/es/done", "w").close()
@@ -94,15 +103,19 @@ def syncs(folder):
     return {"p50": round(times[150], 2), "p99": round(times[297], 2)}
 
 
-def machine_facts(a, groups):
+def processor():
     names = re.findall(r"model name\s*: (.*)", open("/proc/cpuinfo").read())
+    return names[0] if names else platform.machine()
+
+
+def machine_facts(a, groups):
     memory = int(re.search(r"MemTotal:\s+(\d+)", open("/proc/meminfo").read())[1]) >> 20
     kind, longest = "?", ""
     for line in open("/proc/mounts"):
         _, at, k, *_ = line.split()
         if (a.folder + "/").startswith(at.rstrip("/") + "/") and len(at) >= len(longest):
             kind, longest = k, at
-    return {"processor": names[0] if names else platform.machine(), "cores": len(os.sched_getaffinity(0)), "memory": f"{memory} GB", "system": platform.release(),
+    return {"processor": processor(), "cores": len(os.sched_getaffinity(0)), "memory": f"{memory} GB", "system": platform.release(),
             "file system": kind, "a sync of 4 KB, ms": syncs(a.folder), "each engine's memory": "at most 8 GB, cached files included" if groups else "limited by nothing but its own setting"}
 
 
@@ -130,8 +143,8 @@ def called(command, limit, env, log):
 
 def race(a):
     began = time.time()
-    if sys.version_info < (3, 11):
-        raise SystemExit("needs Python 3.11 or newer")
+    if sys.version_info < (3, 9):
+        raise SystemExit("needs Python 3.9 or newer")
     program = os.environ.get("SIC")
     if program:
         about = {"commit": None}
@@ -175,10 +188,20 @@ def race(a):
         f.writelines(json.dumps(x) + "\n" for x in lines)
     if a.whole_rounds:
         names = {name for engine, searched, refresh, name in RUNS if wanted(a.only, engine, searched, refresh)}
+        aside = f"{a.folder}/thrown-away.jsonl"
         half = {r for r in range(1, a.rounds + 1) if 0 < len({x["name"] for x in lines[1:] if x["round"] == r}) < len(names)}
+        # A round that others disturbed is run again by all as well, but only once: on a machine that's never quiet it wouldn't end.
+        again = {json.loads(x)["round"] for x in open(aside) if "disturbed" in json.loads(x)} if os.path.exists(aside) else set()
+        disturbed = {x["round"] for x in lines[1:] if disturbed_by(x)} - half - again
+        if half | disturbed:
+            with open(aside, "a") as f:
+                f.writelines(json.dumps({**x, **({"disturbed": disturbed_by(x)} if x["round"] in disturbed else {})}) + "\n" for x in lines[1:] if x["round"] in half | disturbed)
+        if disturbed:
+            print(f"round {', '.join(map(str, sorted(disturbed)))} didn't count: all engines run it again", flush=True)
+            lines = lines[:1] + [x for x in lines[1:] if x["round"] not in disturbed]
+            with open(path, "w") as f:
+                f.writelines(json.dumps(x) + "\n" for x in lines)
         if half:
-            with open(f"{a.folder}/thrown-away.jsonl", "a") as f:
-                f.writelines(json.dumps(x) + "\n" for x in lines[1:] if x["round"] in half)
             lines = lines[:1] + [x for x in lines[1:] if x["round"] not in half]
             print(f"round {', '.join(map(str, sorted(half)))} was stopped in the middle: all engines run it again", flush=True)
             with open(path, "w") as f:
@@ -239,7 +262,7 @@ def race(a):
                                   "--warm", str(a.warm), *(["--times"] if a.times else []), *(["--refresh", refresh] if refresh else []), *(["--changed", f"{store}/changed.json"] if once else []), *(["--unfinished"] if unfinished else [])], a.limit, env, log)
             if os.path.exists(f"{store}/unfinished"):
                 os.remove(f"{store}/unfinished")
-            note(round=r, name=name, ended=ended, result=said)
+            note(round=r, name=name, ended=ended, result=said, processor=processor())
             if once and ended == 0 and (a.keep or later or r < a.rounds):
                 os.rename(store, loaded)
     shutil.rmtree(f"{stores}/now", ignore_errors=True)
@@ -262,12 +285,18 @@ def against(x):
         return [f"{x['name']}: ended with {x['ended']}"]
     if r.get("wrong") != 0 and not isinstance(r.get("wrong"), str):
         out.append(f"{x['name']}: {r.get('wrong', 'unknown')} wrong answers")
+    return out + disturbed_by(x)
+
+
+def disturbed_by(x):
+    """What had nothing to do with the engine: clients that were too busy, and others on the same processors."""
+    r, out = x["result"] or {}, []
     for p in [r.get("most", {}), *r.get("held", []), *r.get("both", [])]:
         c = p.get("clients")
         if c and max(c["busy"], c["busiest"]) >= CLIENTS:
             out.append(f"{x['name']}: the clients used {c['busy']:.0%} of their cores, one of them {c['busiest']:.0%} of a core")
-    if (u := r.get("used")) and u["others"] + u["stolen"] >= OTHERS:
-        out.append(f"{x['name']}: others had {u['others']:.1%} of the time of our cores, the host {u['stolen']:.1%}")
+    if (u := r.get("used")) and u["others"] + u["stolen"] + u.get("throttled", 0) >= OTHERS:
+        out.append(f"{x['name']}: others had {u['others']:.1%} of the time of our cores, the host {u['stolen']:.1%}, and {u.get('throttled', 0):.1%} we were made to wait")
     return out
 
 
@@ -359,7 +388,7 @@ def main():
     p.add_argument("--limit", type=int, default=900, help="seconds that one run may take, and a third of what a load may")
     p.add_argument("--hours", type=float, default=3.7, help="no run is begun that might not end within this")
     p.add_argument("--cores", type=int, nargs=2, metavar=("SERVER", "CLIENTS"), help="how many of the cores given each side gets, if not three quarters and the rest")
-    p.add_argument("--whole-rounds", action="store_true", help="when started again after a stop in the middle of a round, all engines run that round again, not only those that were missing")
+    p.add_argument("--whole-rounds", action="store_true", help="when started again after a stop in the middle of a round, all engines run that round again, not only those that were missing. So they do, once, with a round that others disturbed")
     p.add_argument("--warm", type=int, default=0, help="seconds of changes and searches before the first kind, which don't count")
     p.add_argument("--times", action="store_true", help="keep each search's and each looked-for change's time, as race.py says")
     p.add_argument("--keep", action="store_true", help="leave the stores, for a race in another folder that has the same `stores`")

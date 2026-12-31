@@ -32,7 +32,8 @@ class Lucene(Elasticsearch):
         """Half of its memory is for the heap, as its documentation advises. And it doesn't start where the machine's own name leads nowhere, as
         in a container without a network. Then Java is told."""
         out, name = super().env(), socket.gethostname()
-        out["ES_JAVA_OPTS"] = f"-Xms{machine.MEMORY >> 21}m -Xmx{machine.MEMORY >> 21}m"
+        # Without the last one Java leaves a folder in /tmp.
+        out["ES_JAVA_OPTS"] = f"-Xms{machine.MEMORY >> 21}m -Xmx{machine.MEMORY >> 21}m -XX:-UsePerfData"
         try:
             socket.getaddrinfo(name, None)
         except OSError:
@@ -247,7 +248,7 @@ class Watch:
     def __init__(self, engine):
         self.engine, self.over, self.high, self.user, self.system = engine, threading.Event(), {}, {}, {}
         self.pss, self.disk, self.loads, self.looks, self.slowest = 0, 0, [], 0, 0
-        self.began, self.first, self.mine = now(), self.ticks(), os.times()
+        self.began, self.first, self.mine, self.held = now(), self.ticks(), os.times(), self.throttled()
         self.look(True)
         self.base = sum(self.user.values()), sum(self.system.values())
         self.thread = threading.Thread(target=self.follow, daemon=True)
@@ -257,6 +258,25 @@ class Watch:
         """Of our cores together: programs, the kernel with interrupts, and what the machine's host took."""
         x = [list(map(int, line.split()[1:9])) for line in open("/proc/stat") if line.startswith("cpu") and line[3].isdigit() and int(line[3:].split()[0]) in CORES]
         return [sum(c[0] + c[1] for c in x), sum(c[2] + c[5] + c[6] for c in x), sum(c[7] for c in x)]
+
+    def throttled(self):
+        """Seconds that the group this runs in, or one above it, was made to wait because it had used up its share of the processors."""
+        most = 0
+        for line in open("/proc/self/cgroup"):
+            _, kinds, path = line.rstrip("\n").split(":", 2)
+            if kinds and "cpu" not in kinds.split(","):
+                continue
+            top = f"/sys/fs/cgroup/{kinds}" if kinds else "/sys/fs/cgroup"
+            while True:
+                try:
+                    x = dict(l.split() for l in open(f"{top}{path.rstrip('/')}/cpu.stat"))
+                    most = max(most, int(x.get("throttled_usec", 0)) / 1e6, int(x.get("throttled_time", 0)) / 1e9)
+                except (OSError, ValueError):
+                    pass
+                if path in ("", "/"):
+                    break
+                path = os.path.dirname(path)
+        return most
 
     def look(self, files=False):
         began, pss, disk = now(), 0, sum(machine.sizes(self.engine.files()).values()) if files else 0
@@ -297,7 +317,8 @@ class Watch:
         own = sum(self.system.values()) - self.base[1] + (t.system + t.children_system - mine.system - mine.children_system) * hz
         return {"PSS": self.pss, "VmHWM": sum(self.high.values()), "disk": self.disk, "looks": self.looks, "slowest look": round(self.slowest, 3),
                 "load": {"mean": round(sum(self.loads) / len(self.loads), 1), "most": max(self.loads)}, "cores": len(CORES), "of the processor": len(FIRST),
-                "others": round((programs - ours) / all, 4), "kernel besides ours": round((kernel - own) / all, 4), "stolen": round(stolen / all, 4)}
+                "others": round((programs - ours) / all, 4), "kernel besides ours": round((kernel - own) / all, 4), "stolen": round(stolen / all, 4),
+                "throttled": round((self.throttled() - self.held) / (now() - self.began) / len(CORES), 4)}
 
 
 def make(name, folder):
@@ -469,7 +490,7 @@ def prober(engine, a, table, products, kind, begin, seconds, stop, out):
     mine = [(j, k) for j, (k, state) in enumerate(table.items()) if j % 97 == 0 and state]
     r.shuffle(mine)
     turns, own = iter([begin + 0.5 + (i + r.random()) / a.looks for i in range(int((seconds - 1.5) * a.looks))]), threading.local()
-    words, with_offer, unseen, field = {}, collections.deque(), 0, KINDS[kind]
+    words, with_offer, again, unseen, field = {}, collections.deque(), collections.deque(), 0, KINDS[kind]
 
     def change_one(t, body):
         if not hasattr(own, "http"):
@@ -497,7 +518,15 @@ def prober(engine, a, table, products, kind, begin, seconds, stop, out):
                 coming = None
             while coming and now() >= coming:
                 # Every other one loses the offer that an earlier one got.
-                j, k = with_offer.popleft() if len(sent) % 2 and with_offer else mine.pop()
+                if len(sent) % 2 and with_offer:
+                    j, k = with_offer.popleft()
+                elif mine or again:
+                    # Once all had their turn they come again, each with a new word. What was deleted can't.
+                    j, k = mine.pop() if mine else again.popleft()
+                    words.pop(k, None)
+                else:
+                    coming = next(turns, None)
+                    continue
                 words.setdefault(k, "zxq" + "".join(r.choice("bdfgklmnprst") + r.choice("aeiou") for _ in range(6)))
                 last[k], d = change(kind, r, products, j, last.get(k) or table[k], words[k])
                 waits[j, k] = coming
@@ -510,6 +539,8 @@ def prober(engine, a, table, products, kind, begin, seconds, stop, out):
                     took.append((waits.pop(one), now()))
                     if kind == "field" and last[one[1]][2]["offer"]:
                         with_offer.append(one)
+                    elif kind != "delete":
+                        again.append(one)
             for one in [one for one, t in waits.items() if now() - t > GIVE_UP]:
                 took.append((waits.pop(one), now()))
                 unseen += 1
@@ -596,6 +627,8 @@ def phase(engine, a, table, products, questions, seconds, kind="mix", rate=None,
     wait_until(begin)
     while updates and now() < begin + seconds:
         time.sleep(1)
+        if failed := [j.exitcode for _, j in jobs if j.exitcode]:
+            raise SystemExit(f"a client failed, see the log: {failed}")
         if a.times:
             reads.append((round(now() - begin, 2), machine.loaded(engine.group)))
         if not memory and now() > begin + seconds * 0.8:
@@ -620,12 +653,21 @@ def phase(engine, a, table, products, questions, seconds, kind="mix", rate=None,
     while ended and still() and now() < ended + FINISH * MINUTE:
         time.sleep(0.002)
     got = {k: [] for k in "usp"}
+
+    def told(by):
+        """What a client says in the end. One that failed says nothing, and would be waited for without end."""
+        while True:
+            try:
+                return by.get(timeout=1)
+            except queue.Empty:
+                if failed := [j.exitcode for _, j in jobs if j.exitcode]:
+                    raise SystemExit(f"a client failed, see the log: {failed}")
     for k, _ in jobs:
-        got[k].append(out[k].get())
+        got[k].append(told(out[k]))
     for _, j in jobs:
         j.join()
     over = now()
-    took = [spent.get() for _ in jobs]
+    took = [told(spent) for _ in jobs]
     result["clients"] = {"cores": len(cores()[1]), "busy": round(sum(took) / (over - begin) / len(cores()[1]), 3), "busiest": round(max(took) / (over - begin), 3), "memory": memory}
     over = ended or begin + seconds
     while left := still():
