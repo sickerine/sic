@@ -91,7 +91,8 @@ The next step goes out only if the one before ended with 0 and its `proof.txt` h
 - `sic 4bab3db5b, … papers, 2 slices, …` at the top with some 200,000 papers (10,300,310 and 6 slices in the second step), and a line for each slice.
 - `put together in … s: … papers` with the same number: no paper is missing or there twice.
 - `the slices' … segments were linked, not copied`. If it says copied, the proof still counts, but please say so and wait: then putting all of OpenAlex together takes a copy of the whole index.
-- `at-once: … searches, 0 answered otherwise` and `at-rest: … searches, 0 answered otherwise`.
+- `at-once, … segments: … searches, 0 answered otherwise` and the same for `at-rest`. At once there are at least as many segments as slices, as the servers get too little memory to join any.
+- With `--all` also `at-once, near vectors: …`. Those searches may be answered otherwise before the joins: among many papers sic doesn't compare all vectors, and finds a little fewer of the nearest in several segments than in one. The line says how many each found, and `WRONG` follows if it's over 2 points fewer. `differ.json` has these replies with the nearest papers beside them; please send it back too.
 - The last line `RIGHT: the same replies as one load`.
 
 The sizes and times of the first step say nothing: so few papers are packed worse in slices. Each slice's server has ended before they're put together, since some shared disks have no file locks, and the job looks for that itself. The slices' folders have to be writable. Here both are on the node's own disk; whether files can be linked on shared storage is not shown by this.

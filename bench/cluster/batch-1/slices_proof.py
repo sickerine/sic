@@ -7,8 +7,11 @@ is a server of its own with some of the files, one after the other on this compu
 begins with nothing. Both get the same searches, and whole replies are compared: IDs, order, scores, totals and facets.
 With --all every field can be searched, as without settings, each paper also has a vector, a place and a shape made from its number, and the one server
 begins with the snapshot too, as the order of the fields counts then.
-WORK/proof.txt says RIGHT, or WRONG and where."""
-import argparse, collections, concurrent.futures, glob, gzip, json, multiprocessing, os, random, struct, subprocess, sys, threading, time
+Among more than 65,536 papers sic doesn't compare the vectors of all, and finds a little fewer of the nearest the more segments there are, however they came
+about. So before the joins those searches needn't find the same papers. Instead, what both find has to be told alike, each score has to be the true one, and of
+the 50 nearest at most BEHIND fewer may be found than by the one load. With a filter that leaves few papers, all are compared and the replies have to be the same.
+WORK/proof.txt says RIGHT, or WRONG and where. WORK/differ.json has the replies that differ, with the nearest papers beside them."""
+import argparse, collections, concurrent.futures, glob, gzip, heapq, json, math, multiprocessing, operator, os, random, struct, subprocess, sys, threading, time
 from pathlib import Path
 
 p = argparse.ArgumentParser()
@@ -21,7 +24,9 @@ import bench
 from bench import disk, settle, to_merge
 from grow import numbered, write
 
-WIDTH, SHARE = 32, 100
+# With so little memory a server joins nothing, and what it says is about the slices as they are.
+APART = ["--max-indexing-memory", "1MiB"]
+WIDTH, SHARE, NEAREST, BEHIND = 32, 100, 50, .02
 work = a.work.resolve()
 plan = {**large.OPENALEX}
 settings = large.index_settings(plan)
@@ -110,6 +115,30 @@ def prepared(given):
     return count, b"".join(some)
 
 
+def alike(a, b):
+    return sum(map(operator.mul, a, b))
+
+
+def nearest(given):
+    """The nearest papers of a file for each question, and how near those are that were found."""
+    file, questions, found = given
+    best, near = [[] for _ in questions], {}
+    with gzip.open(file, "rb") as source:
+        for line in source:
+            paper = json.loads(line)
+            vector, id = paper["_vectors"]["e"], paper["id"]
+            length = math.sqrt(alike(vector, vector))
+            for i, question in enumerate(questions):
+                score = (1 + alike(question, vector) / length) / 2
+                if id in found[i]:
+                    near[i, id] = score
+                if len(best[i]) < NEAREST:
+                    heapq.heappush(best[i], (score, id))
+                elif score > best[i][0][0]:
+                    heapq.heapreplace(best[i], (score, id))
+    return best, near
+
+
 def begin(folder, *flags):
     """Starts a server on a folder once, so that it has what the flags say, and tells how long that took."""
     folder.mkdir(parents=True)
@@ -184,7 +213,7 @@ def main():
     store = work / "joined/store"
     ended(folders)
     given = set().union(*map(files_of, folders))
-    process, client, seconds = begin(store, "--import-slices", ",".join(folders))
+    process, client, seconds = begin(store, "--import-slices", ",".join(folders), *APART)
     shared = len(given & files_of(f"{store}/data"))
     segments = lambda: len(glob.glob(f"{store}/data/indexes/*/*.seg"))
     has = client.ask("GET", "/indexes/docs/stats")
@@ -201,20 +230,59 @@ def main():
         for _ in range(40):
             vector, (x, y) = [round(chance.gauss(0, 1), 3) for _ in range(WIDTH)], (chance.randint(-150, 150), chance.randint(-70, 70))
             word = chance.choice(asked)[1].get("q", "")
-            asked += [["vector", {"vector": vector, "hybrid": {"embedder": "e", "semanticRatio": 1}, "limit": 50, "showRankingScore": True}],
+            asked += [["vector", {"vector": vector, "hybrid": {"embedder": "e", "semanticRatio": 1}, "limit": NEAREST, "showRankingScore": True}],
                       ["hybrid", {"q": word, "vector": vector, "hybrid": {"embedder": "e", "semanticRatio": .5}, "showRankingScore": True}],
                       ["shape", {"q": word, "filter": f"_geoRadius({y}, {x}, 900000)", "facets": ["type"], "showRankingScore": True}],
                       ["shape", {"q": "", "filter": f"_geoBoundingBox([{y + 8}, {x + 9}], [{y - 8}, {x - 9}])", "showRankingScore": True}],
                       ["near", {"q": word, "sort": [f"_geoPoint({y}, {x}):asc"], "limit": 40, "showRankingScore": True}]]
+            few = {"vector": vector, "filter": f"_geoBoundingBox([{y + 8}, {x + 9}], [{y - 8}, {x - 9}])", "showRankingScore": True}
+            asked += [["few_vector", {**few, "hybrid": {"embedder": "e", "semanticRatio": 1}, "limit": NEAREST}], ["few_hybrid", {**few, "q": word, "hybrid": {"embedder": "e", "semanticRatio": .5}}]]
+        # With only a few questions chance alone would move the share of the nearest by a point.
+        asked += [["vector", {"vector": [round(chance.gauss(0, 1), 3) for _ in range(WIDTH)], "hybrid": {"embedder": "e", "semanticRatio": 1}, "limit": NEAREST, "showRankingScore": True}] for _ in range(120)]
     asked += [["details", {**body, "showRankingScoreDetails": True}] for kind, body in asked if "boolean" not in body and random.Random(json.dumps(body)).random() < .2]
     asked += [["all_facets", {"q": q, "facets": ["*"], "limit": 1}] for q in ("", "study of the", "water")]
     write(work / "searches.json", json.dumps(asked, ensure_ascii=False))
-    wrong = False
+    wrong, differ = False, []
+
+    def short(reply):
+        return {**reply, "hits": [{k: h[k] for k in ("id", "_rankingScore", "_rankingScoreDetails") if k in h} for h in reply["hits"]]}
+
+    def compare_nearest(name, some):
+        """Judges the searches for which not all vectors are compared by the nearest papers there are."""
+        nonlocal wrong
+        questions = [[v / math.sqrt(alike(body["vector"], body["vector"])) for v in body["vector"]] for _, body, _ in some]
+        found = [{h["id"] for reply in replies for h in reply["hits"]} for _, _, replies in some]
+        with concurrent.futures.ProcessPoolExecutor(a.cores, multiprocessing.get_context("fork")) as pool:
+            parts = list(pool.map(nearest, [(f, questions, found) for f in files]))
+        near = {k: v for _, one in parts for k, v in one.items()}
+        shares, faults = ([], []), collections.Counter()
+        for i, (kind, body, (one, joined)) in enumerate(some):
+            best = heapq.nlargest(NEAREST, (x for part, _ in parts for x in part[i]))
+            if body["hybrid"]["semanticRatio"] == 1:
+                for side, reply in enumerate((one, joined)):
+                    shares[side].append(sum(near[i, h["id"]] >= best[-1][0] - 1e-9 for h in reply["hits"]) / NEAREST)
+            for reply in (one, joined):
+                for h in reply["hits"]:
+                    by_vector = body["hybrid"]["semanticRatio"] == 1 or "vectorSort" in json.dumps(h.get("_rankingScoreDetails", {}))
+                    faults["scores that aren't the true ones"] += by_vector and abs(h["_rankingScore"] - near[i, h["id"]]) > 1e-5
+            theirs = {h["id"]: h for h in one["hits"]}
+            faults["papers that both found but tell differently"] += sum(theirs.get(h["id"], h) != h for h in joined["hits"])
+            faults["replies that differ in more than their papers"] += {**one, "hits": 0} != {**joined, "hits": 0}
+            if one != joined:
+                differ.append({"when": name, "kind": kind, "search": body, "one load": short(one), "joined": short(joined), "nearest": [[id, score] for score, id in best]})
+        share = [sum(x) / len(x) for x in shares]
+        tell(f"{name}, near vectors: {len(some)} searches, {sum(one != joined for _, _, (one, joined) in some)} answered otherwise; of the {NEAREST} nearest papers {share[1] * 100:.2f}% found against {share[0] * 100:.2f}% by one load")
+        for what, n in faults.items():
+            if n:
+                tell(f"  WRONG near vectors, {what}: {n}")
+        if share[1] < share[0] - BEHIND:
+            tell(f"  WRONG near vectors: more than {BEHIND * 100:.0f} points fewer of the nearest than one load")
+        wrong |= any(faults.values()) or share[1] < share[0] - BEHIND
 
     def compare(name):
         nonlocal wrong
-        both = [start(a.sic, str(place)) for place in (work / "one/store", store)]
-        took, other = [0.0, 0.0], []
+        both, had = [start(a.sic, str(place), *(APART if name == "at-once" else [])) for place in (work / "one/store", store)], segments()
+        took, other, some = [0.0, 0.0], [], []
         for n, (kind, body) in enumerate(asked):
             replies = []
             # Taking turns at being first, as the second one finds the processor's memory warm.
@@ -223,15 +291,23 @@ def main():
                 reply = both[side][1].ask("POST", "/indexes/docs/search", json.dumps(body))
                 took[side] += time.perf_counter() - before
                 replies.append({k: v for k, v in reply.items() if k not in ("processingTimeMs", "requestUid")})
-            if replies[0] != replies[1]:
+            if name == "at-once" and "vector" in body and "filter" not in body:
+                some.append((kind, body, replies))
+            elif replies[0] != replies[1]:
+                differ.append({"when": name, "kind": kind, "search": body, "one load": short(replies[0]), "joined": short(replies[1])})
                 other.append((kind, next(k for k in {**replies[0], **replies[1]} if replies[0].get(k) != replies[1].get(k)), body))
         for process, _, _ in both:
             stop(process)
-        tell(f"{name}: {len(asked)} searches, {len(other)} answered otherwise; {took[1] / len(asked) * 1000:.2f} ms each against {took[0] / len(asked) * 1000:.2f} from one load")
+        if name == "at-once" and segments() != had:
+            wrong = True
+            tell(f"  WRONG: {had} segments became {segments()} meanwhile, so this wasn't about the slices as they are")
+        tell(f"{name}, {had} segments: {len(asked) - len(some)} searches, {len(other)} answered otherwise; {took[1] / len(asked) * 1000:.2f} ms each against {took[0] / len(asked) * 1000:.2f} from one load")
         for (kind, what), n in collections.Counter((kind, what) for kind, what, _ in other).most_common(8):
             first = next(body for k, w, body in other if (k, w) == (kind, what))
             tell(f"  WRONG {kind}, {what}: {n}, first {json.dumps(first, ensure_ascii=False)[:150]}")
         wrong |= bool(other)
+        if some:
+            compare_nearest(name, some)
 
     compare("at-once")
     # Its own joins, in the background as they'd be, with searches meanwhile.
@@ -267,7 +343,8 @@ def main():
     tell(f"then {size / 1e9:.3f} GB, {size / sum(counts):.1f} bytes a paper, {(size / about['bytes'] - 1) * 100:+.2f}% against one load, {records(store, sum(counts))}")
     write(store / "at-rest.json", json.dumps({**json.loads((store / "at-rest.json").read_text()), "bytes": size, "segments": segments()}))
     compare("at-rest")
-    tell("WRONG" if wrong or any(line.startswith("WRONG") for line in told) else "RIGHT: the same replies as one load")
+    tell("WRONG" if wrong or any(line.startswith("WRONG") for line in told) else "RIGHT: the same replies as one load" + (", but for near vectors before the joins, as they may be" if differ else ""))
+    write(work / "differ.json", json.dumps(differ[:400], ensure_ascii=False))
     write(work / "proof.txt", "\n".join(told) + "\n")
     sys.exit(told[-1] == "WRONG")
 
