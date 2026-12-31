@@ -18,7 +18,7 @@ It says GOOD if the replies are the same, the load and each kind take at most 1%
 cold. A few more rounds with the same bytes and waits are told but don't count. Else NOT GOOD and why, and it ends with 1. With 2 there's no answer. WORK/result.txt has at most 50 lines, WORK/result.json everything.
 After --minutes (80) it asks nothing new and says what's missing. The same command goes on after a stop.
 """
-import argparse, collections, glob, json, os, shutil, statistics, struct, subprocess, sys, tempfile, time
+import argparse, collections, glob, hashlib, json, os, shutil, statistics, struct, subprocess, sys, tempfile, time
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -67,6 +67,11 @@ def opens(server, store, folder):
             stop(process)
 
 
+def build(server):
+    """Which build a program is: a commit can be built in more than one way."""
+    return hashlib.sha256(Path(server).read_bytes()).hexdigest()
+
+
 def load(server, place, papers, a):
     """Loads the papers into place/store and notes what that took."""
     if (place / "load.json").exists():
@@ -87,7 +92,7 @@ def load(server, place, papers, a):
         os.close(whole)
     if code:
         raise SystemExit(f"{server} didn't load the papers")
-    write(place / "load.json", json.dumps({"program": Path(server).name, "instructions": count if starts == 1 else None, "processor": processor(), **json.loads((place / "store/at-rest.json").read_text())}))
+    write(place / "load.json", json.dumps({"program": Path(server).name, "build": build(server), "instructions": count if starts == 1 else None, "processor": processor(), **json.loads((place / "store/at-rest.json").read_text())}))
 
 
 def fetched(kept, place):
@@ -334,7 +339,7 @@ def main():
         if not apart and (base / "load.json").exists():
             apart = not opens(servers[1], base / "store/data", work)
         # A load is compared only with that of BASE itself.
-        if apart and (base / "load.json").exists() and json.loads((base / "load.json").read_text())["program"] != Path(servers[0]).name:
+        if apart and (base / "load.json").exists() and json.loads((base / "load.json").read_text()).get("build") != build(servers[0]):
             shutil.rmtree(base)
     load(servers[0], base, a.papers, a)
     if a.stores:
