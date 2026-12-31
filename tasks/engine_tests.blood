@@ -1650,7 +1650,8 @@ test "a batch only has tasks that are safe, whatever kind the others are, and wa
     }
 }
 
-test "what a search has seen is there after a power cut, also of a task that nobody was told of yet" {
+test "what a search has seen of a task that nobody was told of yet is there after a power cut, or the task isn't either" {
+    let gone: u64 = 0
     // What a power cut leaves of the bytes that weren't safe is up to its seed.
     for seed in 0..32u64 {
         // Whether the documents are in a file, and whether another process has found the task that this one's writer left.
@@ -1670,6 +1671,8 @@ test "what a search has seen is there after a power cut, also of a task that nob
                     let next = Engine.open(options)?
                     std.mem.swap(mut next, mut e)
                     Engine.close(move next)
+                    // The first step does this before any batch.
+                    e.ledger.settle_found()?
                 }
                 let g = e.next_group()? ?? fail internal("no group")
                 let _ = e.outcome(g) ?? fail internal("no outcome")
@@ -1680,9 +1683,15 @@ test "what a search has seen is there after a power cut, also of a task that nob
             let e = Engine.open(options)?
             defer Engine.close(move e)
             while e.step()? { }
-            assert all_texts(e, "films")? == seen
+            // A search may see what isn't safe yet, but never what's in a file of its own or was found at a start.
+            let known: u64 = results(e.tasks(Query {}, Access {})?).len()
+            if known == 1 && !large && !found {
+                assert all_texts(e, "films")? == [seen[0].clone()]
+                gone += 1
+            } else { assert known == 2 && all_texts(e, "films")? == seen }
         }
     }
+    assert gone > 0
 }
 
 test "a batch that fails after it was written to the index leaves nothing of it" {
@@ -2820,8 +2829,8 @@ test "a snapshot isn't made of a log that's damaged where nothing says yet that 
             let e = Engine.open(Options { dir: "/data", snapshots: "/kept" })?
             defer Engine.close(move e)
             let _ = e.enqueue(.Snapshot, .None)?
-            // Somebody else has just sent this one and still waits for the disk.
-            let _ = e.propose(.CreateIndex { index: "films", primary: .None }, .Some("a note"))?
+            // This one is safe, but only the next record would say so.
+            let _ = e.enqueue(.CreateIndex { index: "films", primary: .None }, .Some("a note"))?
             if hurt {
                 let file: Vec<u8> = std.sys.Fs.read("/data/log")?
                 let at: u64 = std.bytes.find(file, 0, file.len(), std.bytes.of_str("a note"))
@@ -5566,33 +5575,60 @@ test "the end of a batch that was refused and cleared without a sync stays away,
     if wrong != "" { std.test.fail_msg(wrong) }
 }
 
-test "a task that comes before a refused end is cleared isn't lost if the sync for that fails" (seed: u64) {
+/// Clears what a refused record left, the end of a batch or another. The disk refuses the `at`th thing it's asked for there.
+priv fn clear_on(disk: Shared<Mutex<sic.index.Illness>>, queue: Shared<Mutex<Queue>>, ended: bool, at: u64) needs { std.sys.Fs } {
+    Shared.with_mutex(queue) { mut q =>
+        q.log.left = ended
+        q.log.loose = true
+        sic.index.fail_after(disk, at)
+        // The next record clears it if it isn't the end of a batch. This one changes nothing, for there's no such index.
+        if ended { let _ = try q.log.clear() } else { let _ = try q.log.append(change_record(.Drop { uid: "none" })) }
+        sic.index.fail_after(disk, 0)
+    }
+}
+
+/// Does that while the first sync for others is under way.
+priv layer ClearedMeanwhile(inode: u64, disk: Shared<Mutex<sic.index.Illness>>, queue: Shared<Mutex<Queue>>, ended: bool, at: u64, done: Shared<Mutex<bool>>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if std.sys.Fs.stat_fd(fd)?.inode == inode && !Shared.with_mutex(done, { mut d => std.mem.replace(mut d, true) }) { clear_on(disk, queue, ended, at) }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "a task isn't lost if the sync fails that clears what a refused record left, before the one for the task or while that's under way" (seed: u64) {
     let rng = std.rand.seeded(seed)
-    for _ in 0..8 {
-        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
-            {
-                let l = Ledger.open("/log")?
-                defer Ledger.close(move l)
-                let _ = l.add(.Some("<first>"), []) { _, _ => Job.Do { work: .Dump } }?
-                sync_dir("/log")?
-                let (uid, n, _, _) = l.propose(.Some("<second>"), []) { _, _ => Job.Do { work: .Dump } }?
-                let inode = (std.sys.Fs.stat("/log") catch { x => fail from_io(x) }).inode
-                let state: Shared<Mutex<u64>> = Shared.new_mutex(0)
-                defer Shared.release_mutex(move state)
-                provide { DroppedOnce(inode, state) } {
-                    let cleared = Shared.with_mutex(l.queue) { mut q =>
-                        q.log.left = true
-                        try q.log.clear()
-                    }
-                    assert cleared is .Err(_)
-                    l.confirm(uid, n)?
+    for (ended, meanwhile) in [(true, false), (false, false), (true, true), (false, true)] {
+        let lost: u64 = 0
+        for at in 1..5u64 {
+            let disk: Shared<Mutex<sic.index.Illness>> = sic.index.Illness.new()
+            defer Shared.release_mutex(move disk)
+            provide { std.sim.SimDisk, std.sys.SimFs, sic.index.Ill(disk), std.sys.Clock.Test } {
+                {
+                    let l = Ledger.open("/log")?
+                    defer Ledger.close(move l)
+                    let _ = l.add(.Some("<first>"), []) { _, _ => Job.Do { work: .Dump } }?
+                    sync_dir("/log")?
+                    let (uid, n, _, _) = l.propose(.Some("<second>"), []) { _, _ => Job.Do { work: .Dump } }?
+                    let inode = (std.sys.Fs.stat("/log") catch { x => fail from_io(x) }).inode
+                    let done: Shared<Mutex<bool>> = Shared.new_mutex(!meanwhile)
+                    defer Shared.release_mutex(move done)
+                    if !meanwhile { clear_on(disk, l.queue, ended, at) }
+                    provide { ClearedMeanwhile(inode, disk, l.queue, ended, at, done) } { l.confirm(uid, n)? }
+                    lost += Shared.with_mutex(disk) { mut d => d.lost }
                 }
+                sic.index.cut_power(disk, rng.next())?
+                let l = Ledger.open("/log") catch { x => {
+                    std.test.fail_msg("ended $ended, meanwhile $meanwhile, at $at: ${x.message}")
+                    fail x
+                } }
+                defer Ledger.close(move l)
+                let next: u32 = Shared.with_mutex(l.queue) { mut q => q.next_uid() }
+                if next != 2 { std.test.fail_msg("ended $ended, meanwhile $meanwhile, at $at: $next tasks") }
             }
-            std.sim.Disk.crash(rng.next())
-            let l = Ledger.open("/log")?
-            defer Ledger.close(move l)
-            assert Shared.with_mutex(l.queue) { mut q => q.next_uid() } == 2
         }
+        // One of them was the sync.
+        assert lost > 0
     }
 }
 

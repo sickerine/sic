@@ -56,14 +56,12 @@ fn replay(path: str, folders: [(u32, bool)] = [], safe: u64 = 0, mark: u64 = 1, 
     let c = Catalog.new()
     let log = Log.open(path)?
     defer Log.close(move log)
-    let last: u64 = 0
     let vouched: Option<u64> = .None
     let sure: u64 = safe
     let (end, rest) = log.scan(until ?? log.end, 0) { record, at =>
         if record[0] == SAFE && record.len() < 9 { fail bad_record() }
         vouched = if record[0] == SAFE { .Some(at - HEAD) } else { .None }
         if record[0] == SAFE { sure = std.num.max(sure, std.bytes.load_u64_le(record, 1)) }
-        if record[0] != SAFE && record[0] != VOID && record[0] != TRIED { last = at }
         let _ = q.take(mut c, record, at)?
     }?
     if until is .Some(u) && end != u { fail internal("The new log can't be read as it was written.") }
@@ -79,12 +77,6 @@ fn replay(path: str, folders: [(u32, bool)] = [], safe: u64 = 0, mark: u64 = 1, 
     for (n, known) in folders {
         if c.has_given(n, known) { continue }
         fail internal("The file `$path` doesn't know the index in the folder `indexes/$n`, so it's empty, cut short or older than that. Its last whole record ends at byte $end. Nothing was changed. Put back the log that belongs to the indexes, or move the folder away if you don't need it.")
-    }
-    // Without its batch it must not be there for the next one.
-    if q.commits.awaiting.len() > 0 {
-        end = last - HEAD
-        blank = false
-        q.commits.awaiting.clear()
     }
     q.log.go_on_from(end, blank, sure)?
     if vouched is .Some(at) && at < end { q.log.know(at)? }
@@ -144,6 +136,33 @@ fn Ledger.last_safe(l: Ledger) -> Option<u32> needs { std.sys.Fs } fails { Error
     .Some(uid)
 }
 
+/// The last task that's open, and the last one that `last_safe` would give if nobody had to wait. A batch that begins on one behind that
+/// may have to be taken back, which `is_withdrawn` tells.
+fn Ledger.last_ready(l: Ledger) -> Option<(u32, Option<u32>)> {
+    Shared.with_mutex(l.queue) { mut q =>
+        if q.open.is_empty() { return .None }
+        let i: u64 = q.open.len()
+        while i > 0 {
+            i -= 1
+            if q.find(q.open[i]) is .Some(r) && q.rows[r].at < q.log.safe { return .Some((q.open[q.open.len() - 1], .Some(q.open[i]))) }
+        }
+        .Some((q.open[q.open.len() - 1], .None))
+    }
+}
+
+/// Whether the disk has refused a task of the batch that's being done. Then nothing of it may stay, and `Queue.abandon` ends it.
+fn Ledger.is_withdrawn(l: Ledger) -> bool { Shared.with_mutex(l.queue) { mut q => !q.withdrawn.is_empty() } }
+
+/// Waits until the worker has given up a batch with a task that was refused, so that nobody finds what it did any more.
+priv fn Ledger.await_return(l: Ledger, uid: u32) {
+    loop {
+        let bell: Option<Shared<std.sync.WaitFlag>> = Shared.with_mutex(l.queue) { mut q => if q.withdrawn.contains(uid) { .Some(q.bell.share()) } else { .None } }
+        let .Some(until) = move bell else { return }
+        let _ = until.with { f => f.wait_timeout(3_600_000_000_000) }
+        Shared.release_with(move until) { move f => std.sync.WaitFlag.close(move f) }
+    }
+}
+
 /// Wakes all who sleep, once `safe` records are.
 priv fn Ledger.wake(l: Ledger, safe: u64) { ring(Shared.with_mutex(l.crew) { mut c => c.leave(safe) }) }
 
@@ -155,7 +174,7 @@ priv fn Ledger.check(l: Ledger) needs { std.sys.Fs } fails { Error } {
 
 /// Adds a task and tells its uid and when it was enqueued. `make` is given the uid and the queue, to
 /// refuse the task or to finish what it's about. `body` has its documents if they're to be in the log. If this fails, the task
-/// isn't there and won't be.
+/// isn't there. Only a power cut soon after can bring it back, as one that waits.
 fn Ledger.add(l: Ledger, metadata: Option<str>, body: [u8], make: |Queue, u32| -> Job fails E) -> (u32, i64, Job) needs { std.sys.Fs, std.sys.Clock } fails { Error, E } {
     let (uid, n, at, job) = l.propose(metadata, body, make)?
     l.confirm(uid, n)?
@@ -180,9 +199,12 @@ fn Ledger.propose(l: Ledger, metadata: Option<str>, body: [u8], plain: u32 = 0, 
     }
 }
 
-/// Waits until a task is safe, which was the last one of `n` records. If this fails, the task isn't there and won't be.
+/// Waits until a task is safe, which was the last one of `n` records. If this fails, the task isn't there, as in [[Ledger.add]],
+/// and nobody finds what a batch has done of it.
 fn Ledger.confirm(l: Ledger, uid: u32, n: u64) needs { std.sys.Fs } fails { Error } {
-    l.settle(n)?
+    let safe = try l.settle(n)
+    l.await_return(uid)
+    safe?
     // A sync that failed for somebody else may have taken it along, and a later one that didn't fail says nothing about it.
     if (Shared.with_mutex(l.queue) { mut q => q.refused.contains(uid) }) { fail Error.new("io_error", "The disk refused to make the task safe.") }
 }
@@ -212,7 +234,7 @@ fn Ledger.note(l: Ledger, make: |Catalog| -> Vec<Change>) needs { std.sys.Fs } f
         Shared.with_mutex(l.catalog) { mut c =>
             let changes: Vec<Change> = make(c)
             Shared.with_mutex(l.queue) { mut q =>
-                q.log_commits(true)?
+                q.log_commits()?
                 q.logged()
                 for x in changes { let _ = q.append(change_record(c.shorten(x)))? }
             }
@@ -250,7 +272,8 @@ fn Ledger.finish(l: Ledger, endings: [Ending], effects: Effects, finished: i64, 
         l.settle(n)?
         Shared.with_mutex(l.catalog) { mut c =>
             Shared.with_mutex(l.queue) { mut q =>
-                let .Some((record, at)) = std.mem.take(mut q.ended) else { fail internal("The batch that ends wasn't written down.") }
+                // If a task of the batch was refused meanwhile, its end went along, and what's safe now is only that.
+                let .Some((record, at)) = std.mem.take(mut q.ended) else { fail withdrawn() }
                 c.apply_all(q.publish(record, at)?)
                 // Whoever asks for the task from here on may expect to find what it did.
                 move_on(l.turns)
@@ -261,6 +284,9 @@ fn Ledger.finish(l: Ledger, endings: [Ending], effects: Effects, finished: i64, 
 
 /// Bytes of the log, and of those the ones that still count.
 fn Ledger.size(l: Ledger) -> (u64, u64) { Shared.with_mutex(l.queue) { mut q => (q.log.end, q.living()) } }
+
+/// Where what the disk may still refuse begins in the log.
+fn Ledger.safe(l: Ledger) -> u64 { Shared.with_mutex(l.queue) { mut q => q.log.safe } }
 
 /// How many logs there were before this one.
 fn Ledger.turn(l: Ledger) -> u64 { Shared.with_mutex(l.queue) { mut q => q.log.turn } }
@@ -344,13 +370,19 @@ priv fn Ledger.rewrite_to(l: Ledger, next: str, keep: u64, mark: Option<u64>, st
         Shared.with_mutex(l.flusher) { mut f =>
             // If a sync has failed the file may lack what only memory has.
             if f.lost { f.reach(Shared.with_mutex(l.queue) { mut q => q.written }, l.queue)? }
+            // A power cut can bring the old one back, so the end of a batch that was refused meanwhile has to go from there first.
+            Shared.with_mutex(l.queue) { mut q => q.log.clear()? }
             // What isn't safe in the old log is made safe in the new one, so those who wait for that wait for one sync and not for two.
             // Nobody takes it back meanwhile, since only the one who syncs does that. If the new one can't be synced they aren't
             // refused: that says nothing about the old one, which they sync themselves then.
-            let (before, safe, records): (u64, u64, u64) = Shared.with_mutex(l.queue) { mut q =>
+            let (known, before, safe, records): (u64, u64, u64, u64) = Shared.with_mutex(l.queue) { mut q =>
                 if q.ended is .Some(_) { fail internal("A batch is just ending.") }
-                (q.log.before_tasks(), q.log.end, q.written)
+                (q.log.safe, q.log.before_tasks(), q.log.end, q.written)
             }
+            // What the old one has safe can't get lost, whichever of the two a power cut leaves.
+            fresh.follow(mut c, from, at, known)?
+            at = known
+            let sound: u64 = fresh.log.end
             // Until the name is safe a task that only the new log synced can still be refused. Keep its frame and
             // don't vouch for it yet, since writing over it can be interrupted.
             fresh.follow(mut c, from, at, before)?
@@ -373,9 +405,11 @@ priv fn Ledger.rewrite_to(l: Ledger, next: str, keep: u64, mark: Option<u64>, st
             }
             again.path = l.path.clone()
             again.moved = true
-            // Both logs have this many records. Their byte offsets differ, so no offset can be given out yet.
+            // Both logs have this many records. Whoever makes a backup meanwhile, or after the disk has refused the name, takes the
+            // log up to there.
             again.safe = f.safe
-            fresh.log.safe = 0
+            fresh.log.safe = sound
+            fresh.log.moved = true
             Shared.with_mutex(l.queue) { mut q =>
                 fresh.follow(mut c, from, at, q.log.end)?
                 if fresh.log.filled < fresh.log.end + keep { fail Error.new(FULL, "There's no room for a new log.") }
@@ -430,7 +464,7 @@ priv fn shortened(path: str, safe: u64, own: u64, next: str, keep: u64, mark: Op
 
 /// The same for a log that's damaged where nobody may need it. Then the queue is what tells what counts, and nobody may change
 /// that before the new log is there: whoever sends a task, or asks if an index is busy, waits for it.
-priv fn Ledger.rewrite_at_once(l: Ledger, next: str, keep: u64, mark: Option<u64>) needs { std.sys.Fs } fails { Error } {
+fn Ledger.rewrite_at_once(l: Ledger, next: str, keep: u64, mark: Option<u64>) needs { std.sys.Fs } fails { Error } {
     Shared.with_mutex(l.turn) { mut _ =>
         // Searches read the catalog, so they don't wait for the disk. This only holds what counts because all who change the
         // catalog need the `turn` for it.
@@ -438,6 +472,8 @@ priv fn Ledger.rewrite_at_once(l: Ledger, next: str, keep: u64, mark: Option<u64
         let sound = whole_records(l.path)
         Shared.with_mutex(l.flusher) { mut f =>
             f.reach(Shared.with_mutex(l.queue) { mut q => q.written }, l.queue)?
+            // As in `rewrite_to`.
+            Shared.with_mutex(l.queue) { mut q => q.log.clear()? }
             let (end, records): (u64, u64) = Shared.with_mutex(l.queue) { mut q =>
                 if q.ended is .Some(_) { fail internal("A batch is just ending.") }
                 // This path rebuilds from rows, losing which tasks can be refused. Make safe any that came during reach.
@@ -457,6 +493,9 @@ priv fn Ledger.rewrite_at_once(l: Ledger, next: str, keep: u64, mark: Option<u64
                 again.path = l.path.clone()
                 again.moved = true
                 again.safe = f.safe
+                // The old one has all of it too.
+                fresh.log.safe = fresh.log.end
+                fresh.log.moved = true
                 fresh.replace(mut q)
                 std.mem.swap(mut again, mut f)
                 Queue.close(move fresh)
