@@ -4,7 +4,7 @@ Ten jobs for sic (https://github.com/sickerine/sic), each a file with what it de
 
 | order | job | decides | cores, GB | hours | SU at most | when |
 |---|---|---|---:|---:|---:|---|
-| 1 | `uploads-6.sh` with one case, alone | whether a job of full size ends well and in its time | 8, 16 | 0.35 | 2.1 | first, once nightly.31 is out |
+| 1 | `uploads-6.sh` with one case, alone | whether a job of full size ends well and in its time | 8, 16 | 0.35 | 2.1 | first |
 | | `uploads-1.sh` to `uploads-6.sh`, side by side | what the README says about small uploads | 8, 16 | 1 to 1.4 each | 42.5 together | after that has been read |
 | 2 | `capacity-1.sh`, 1M papers | how much one machine serves; whether step 2 has room for Meilisearch | 16, 32 | 1.75 | 21 | after 1 |
 | 3 | `capacity-2.sh`, 10.3M | the same, ten times the papers | 16, 32 | 5.75 | 69 | after 2 has been read |
@@ -25,7 +25,7 @@ Four jobs in the same folder, sent apart from the ten above and not in their sum
 
 **79.5 SU at most.** Hours are reckoned from runs on another machine with two million products, not measured here.
 
-    ./fetch.sh 31 && ./products-fetch.sh           # where there's internet
+    ./fetch.sh 33 && ./products-fetch.sh           # where there's internet
     sbatch products-try.sh                         # read it, then
     sbatch products-b.sh; sbatch products-a.sh     # read a, then
     sbatch products-c.sh
@@ -40,14 +40,14 @@ Four jobs in the same folder, sent apart from the ten above and not in their sum
 ## Before
 `SHARE` is lasting storage, `NODE` the node's own disk if neither `$SLURM_TMPDIR` nor `$TMPDIR` is, `OPENALEX` the folder with the 103 files of 10,300,310 papers, `PAPERS` the one with Semantic Scholar's papers-000.jsonl.gz to papers-127.jsonl.gz. `LIBRARIES` is only needed on nodes with a glibc older than 2.39, for Meilisearch: the folder with Ubuntu 24.04's libraries, `ld-linux-x86-64.so.2` among them, the same as for batch 1. The jobs make their own wrapper from it. All are exported and whole paths. In this folder, where there's internet:
 
-    ./fetch.sh 31 && CASES=default,1000,8 MINUTES=14 sbatch --time=00:21:00 uploads-6.sh
+    ./fetch.sh 33 && CASES=default,1000,8 MINUTES=14 sbatch --time=00:21:00 uploads-6.sh
     for i in 1 2 3 4 5 6; do sbatch uploads-$i.sh; done    # once that has been read
     sbatch capacity-1.sh                           # then
     ./seekstorm-fetch.sh && mkdir -p $SHARE/batch-2/one && ln -sf "$(ls "$OPENALEX"/*.ndjson.* | head -1)" $SHARE/batch-2/one/
     OPENALEX=$SHARE/batch-2/one TURNS=1 MINUTES=13 sbatch --time=00:45:00 seekstorm.sh
     sbatch seekstorm.sh                            # last, once that has been read
 
-The numbers are for nightly.31, which has to be out before `fetch.sh 31`. To prove the scripts earlier: `./fetch.sh 30`, and `NIGHTLY=30` in front of `sbatch`; nothing from that is published.
+The numbers are for nightly.33. No other version of sic goes into a table with it.
 
 ## First: at most 2.1, 5 and 9 SU, each read before the others of its kind go out
 

@@ -1,5 +1,5 @@
 #!/bin/bash
-# products-fetch.sh: the public product data for the jobs products-*.sh, once. 1.2 GB, a minute or two. The only step of them that needs the internet, with fetch.sh 31.
+# products-fetch.sh: the public product data for the jobs products-*.sh, once. 1.2 GB, a minute or two. The only step of them that needs the internet, with fetch.sh 33.
 # Amazon's Shopping Queries set (github.com/amazon-science/esci-data, Apache-2.0), and pyarrow for the Python that the jobs will use: run it with the same one.
 set -euo pipefail; m=${SHARE:?say where the lasting storage is}/batch-2/shop; mkdir -p "$m"; cd "$m"
 from=https://media.githubusercontent.com/media/amazon-science/esci-data/main/shopping_queries_dataset/shopping_queries_dataset_
