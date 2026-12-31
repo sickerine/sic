@@ -216,6 +216,21 @@ class Side:
         return "never finished"
 
 
+    def renew(self):
+        """Goes on with a new server that gets the settings and documents of now at once. False if that can't be."""
+        steps = []
+        for side, to in ((self, {}), (self.far, {"to": "far"})):
+            listed = side and side.send("GET", "/indexes?limit=100").get("body")
+            for index in listed["results"] if listed else ():
+                path, key = f"/indexes/{index['uid']}", index["primaryKey"]
+                settings = side.send("GET", f"{path}/settings")["body"]
+                documents = side.send("POST", f"{path}/documents/fetch", b'{"limit": 1000000, "retrieveVectors": true}')["body"]["results"]
+                steps += [{"method": "PATCH", "path": f"{path}/settings", "body": settings, **to}]
+                steps += [{"method": "POST", "path": f"{path}/documents", "query": {"primaryKey": key}, "body": documents, **to}] if key and documents else []
+        self.start()
+        return all(isinstance(task := self.ask(step).get("task"), dict) and task["status"] == "succeeded" for step in steps)
+
+
 def differences(real, other, tolerance=0, at="", found=None):
     """Where two values differ, as (path, expected, got)."""
     found = [] if found is None else found
@@ -347,6 +362,18 @@ class Pair:
             raise Ended(differences(real, other) or [("ended", real["status"], other["status"])], real, other)
         return real, other, found
 
+    def outlived(self, step, ours):
+        """Whether only what Meilisearch kept from before makes the difference: a new index with the same settings and documents answers
+        in both as the old one does in ours."""
+        try:
+            if not is_question(step) or not all(self.both(Side.renew)):
+                return False
+            real, other = self.both(lambda side: side.ask(step))
+        except (KeyError, TypeError):
+            # One of them doesn't tell what it has.
+            return False
+        return real.get("status") == 200 and not differences(real, untie(real, ours) if self.ties else ours, self.tolerance) and not differences(ours, other, self.tolerance)
+
     def ask_for_more(self, step, real):
         """Meilisearch's search for the nearest vectors may miss one that it finds with a larger `limit`: its answer
         with the hits it has then."""
@@ -429,6 +456,9 @@ def read_known(path=Path(__file__).resolve().parent / "known.txt"):
 
 
 KNOWN = read_known()
+
+
+OUTLIVED = "what it kept from before, Meilisearch's: a new index with the same settings and documents answers as sic does. not-tested.md, part 3."
 
 
 def came_before(earlier, before, then):
@@ -777,7 +807,7 @@ class Search:
             for _, *last in pair.run(small):
                 pass
             told = last[0] if sure and last else first[0]
-            if not (told and self.excused(small, told, kind, taken, not sure)) and (taken or self.wants(kind)):
+            if not (told and self.excused(small, told, kind, taken, not sure, lambda: sure and last and pair.outlived(small[-1], last[2]))) and (taken or self.wants(kind)):
                 self.report(case, kind, small, first, last if sure else None)
         for ending in pair.endings:
             self.ended.tell(f"case {self.options.seed}:{case}", *ending)
@@ -793,9 +823,9 @@ class Search:
             self.taken += wanted
             return wanted
 
-    def excused(self, steps, found, kind, taken, once=False):
+    def excused(self, steps, found, kind, taken, once=False, outlived=lambda: False):
         """Counts a known difference, if it is one, and no longer as a new one that was taken for reporting."""
-        name = known(steps, found, once)
+        name = known(steps, found, once) or outlived() and OUTLIVED
         if name:
             with self.lock:
                 self.known[name] = self.known.get(name, 0) + 1
@@ -880,6 +910,8 @@ def main():
                 for place, found, real, other in pair.run(steps):
                     differed += 1
                     name = changed(pair, steps[place], found, other) or known(steps[: place + 1], found)
+                    if not name and place == len(steps) - 1 and pair.outlived(steps[place], other):
+                        name = OUTLIVED
                     print(describe([steps[place]], found, real, other) + (f"\n  known: {name}" if name else ""))
                     print(f"  all expected {json.dumps(real, ensure_ascii=False)}\n  all got      {json.dumps(other, ensure_ascii=False)}")
             finally:

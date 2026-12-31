@@ -29,6 +29,14 @@ class KnownDifferences(unittest.TestCase):
         self.assertIsNone(known(steps, [("body.results[0]", {"id": 2, "genre": None}, "<missing>"), missing[1]]))
         self.assertIsNone(known(steps, [("body.results[0]", "<missing>", {"id": 2}), ("body.total", 0, 1)]))
 
+    def test_mistake_after_an_empty_area_of_another_instance(self):
+        shape = {"path": "/indexes/a/documents", "body": [{"id": 1, "_geojson": {}}], "to": "far"}
+        ask = {"path": "/multi-search", "body": {"queries": [{"filter": "_geoBoundingBox([0, 1], [0, 0]) AND _geoBoundingBox([5, 935], [5, 5])"}]}}
+        for message, fits in [("Bad longitude `935`.", True), ("Something else.", False)]:
+            told = {"message": f'response from remote: {{"message":"{message}"}}'}
+            for pair in [("<missing>", told), (told, "<missing>")]:
+                self.assertEqual(bool(known([shape, ask], [("body.estimatedTotalHits", 7, 5), ("body.remoteErrors.far", *pair)])), fits)
+
     def test_hybrid_retry(self):
         step = {"method": "POST", "path": "/indexes/a/search", "body": {"q": "moon", "hybrid": {"semanticRatio": 0.2}}}
 
