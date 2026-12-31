@@ -730,6 +730,46 @@ priv fn Term.in_fields(t: Term, f: Form, cursor: sic.index.Postings, disk: sic.i
     cursor.fields_bitmap(disk, w, fields, bits)
 }
 
+// The same for documents from all over the index, of which `rows` has the ones to look at if it isn't empty.
+priv fn Term.listed_in(t: Term, f: Form, begins: bool, cursor: sic.index.Postings, disk: sic.index.Snapshot, w: sic.index.Window, fields: [u16], ids: [u32], rows: [u64]) -> Vec<u64> {
+    let marks = Vec.filled<u64>(mask_width(ids), 0)
+    if !begins {
+        // Hardly any of them have a misspelling at all.
+        cursor.mark_ids(disk, ids, mut marks)
+        let some = 0u64
+        for j in 0..marks.len() { if rows.len != 0 { marks[j] &= rows[j] }; some |= marks[j] }
+        return if some == 0 { marks } else { edited(cursor, disk, w, ids, fields, marks) }
+    }
+    let left: Vec<u64> = [i for i in 0..ids.len if rows.len == 0 || rows[i >> 6] >> (i & 63) & 1 != 0]
+    if left.is_empty() { return marks }
+    if fields.len == 1 && f.indexed_prefix && t.prefix && t.parts.len() == 1 && !cursor.has_field_set() && cursor.spread() {
+        let at = 0u64
+        let read = try disk.replay([ids[i] for i in left], t.parts[0], true, left.len() * 16384, { id, tag, _, _, _ =>
+            while ids[left[at]] != id { at += 1 }
+            if tag != 0 { marks[left[at] >> 6] |= 1u64 << (left[at] & 63) }
+        }, fields)
+        if read is .Ok(true) { return marks }
+        for j in 0..marks.len() { marks[j] = 0 }
+    }
+    let next = 0u64
+    while next < left.len() {
+        let part = wider(sic.index.Window.new(ids[left[next]].to_u64() >> 16), disk)
+        let first = next
+        let bits = Vec.filled<u64>((part.end - part.start.to_u64() + 63) >> 6, 0)
+        while next < left.len() && ids[left[next]].to_u64() < part.end {
+            let bit = (ids[left[next]] - part.start).to_u64()
+            bits[bit >> 6] |= 1u64 << (bit & 63)
+            next += 1
+        }
+        let hits = cursor.fields_bitmap(disk, part, fields, bits)
+        for i in left[first..next] {
+            let bit = (ids[i] - part.start).to_u64()
+            if hits[bit >> 6] >> (bit & 63) & 1 != 0 { marks[i >> 6] |= 1u64 << (i & 63) }
+        }
+    }
+    marks
+}
+
 // Which of these rows have a word as it was typed, anywhere or in some of the fields. `endings` has the words that begin with the last one.
 priv fn Plan.typed_rows(p: Plan, term: u64, endings: Option<sic.index.Postings>, mut suffix: Suffix, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64], fields: Option<Vec<u16>>, stop: () -> bool) -> Vec<u64> {
     let forms = p.terms[term].forms.view_of()
@@ -783,12 +823,14 @@ fn Membership.add(mut m: Membership, more: Membership) {
 priv fn Term.possible(t: Term, width: u64, slots: [Vec<u64>]) -> Membership {
     let m = Membership { any: Vec.filled<u64>(width, 0) }
     for f in t.forms {
-        let first = f.words[0]
-        for j in 0..width {
-            let mask = slots[first][j]
-            if f.words.len() == 2 { mask &= slots[f.words[1]][j] }
-            m.any[j] |= mask
-        }
+        // Most misspellings are in none of a window's documents.
+        let hits: [u64] = slots[f.words[0]][..width]
+        let some = 0u64
+        for x in hits { some |= x }
+        if some == 0 { continue }
+        if f.words.len() != 2 { for j in 0..width { m.any[j] |= hits[j] }; continue }
+        let next: [u64] = slots[f.words[1]][..width]
+        for j in 0..width { m.any[j] |= hits[j] & next[j] }
     }
     m
 }
@@ -948,7 +990,11 @@ fn Plan.batch(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix
         }
         if !ids.is_empty() && disk.missed() {
             let next: Vec<u64> = []
-            for f in t.forms { for i in f.words { if slots[i].is_empty() && !found.knows(i) && !next.contains(i) { next.push(i) } } }
+            for f in t.forms {
+                // Their records are read instead.
+                if fields.is_some() && p.begins(f) { continue }
+                for i in f.words { if slots[i].is_empty() && !found.knows(i) && !next.contains(i) { next.push(i) } }
+            }
             if !next.is_empty() { let _ = disk.expect_lists(p.cursors, next, ids, false, false, true) }
         }
         for f in t.forms {
@@ -971,9 +1017,12 @@ fn Plan.batch(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix
                     continue
                 }
                 if !ids.is_empty() {
-                    let mask = Vec.filled<u64>(width, 0)
-                    p.cursors[i].mark_ids(disk, ids, mut mask)
-                    slots[i] = move mask
+                    let rows: [u64] = if joined && at != 0 { possible } else { open[if ordered { t.first } else { 0 }] }
+                    slots[i] = if fields is .Some(some) { t.listed_in(f, p.begins(f), p.cursors[i], disk, w, some, ids, rows) } else {
+                        let mask = Vec.filled<u64>(width, 0)
+                        p.cursors[i].mark_ids(disk, ids, mut mask)
+                        mask
+                    }
                     continue
                 }
                 // A joined ending is read for all rows, so the same fields apply to the windows ahead as well.
@@ -1160,6 +1209,25 @@ priv fn bar(buckets: [Bucket], choices: [u64; 10], spelled: [bool], together: bo
     .None
 }
 
+// The lists of the word that the fewest documents have, with all its spellings. None if there's none without thousands of them.
+priv fn Plan.rarest_lists(p: Plan, disk: sic.index.Snapshot) -> Option<sic.index.Postings> {
+    if p.count < 2 { return .None }
+    let drivers = p.drivers(disk, true, .Some(std.u64.MAX))
+    let pick = GAP
+    for i in 0..p.count {
+        if (pick == GAP || drivers.costs[i] < drivers.costs[pick]) && !drivers.slots[i].any({ slot => p.cursors[slot].spread() }) { pick = i }
+    }
+    if pick == GAP { return .None }
+    let slots = drivers.slots[pick].clone()
+    slots.sort_unstable()
+    slots.dedup()
+    disk.either(p.cursors, slots)
+}
+
+// About so many documents with a rare word are looked up together, unless a window has more than a few on average.
+priv const GATHERED: u64 = 4096
+priv const FEW_A_WINDOW: u64 = 64
+
 // So many documents are looked up at a time.
 const PART: u64 = 32768
 // Once the page is full, going through so many of the rarest word in a window is less than joining the lists of all words.
@@ -1222,6 +1290,8 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
         if job.outright(s, disk, settings, q, false, { _, _ => () }) is .Some(answer) { return .Some(answer) }
     }
     let found = Found {}
+    let gather: Option<sic.index.Postings> = if q.fields.is_some() && q.strategy == "all" && !facets && seen.windows == 0 && seen.candidates.is_none() && selection is .All { job.plan.rarest_lists(disk) } else { .None }
+    let span = 1u64
     let required = if q.strategy == "all" { job.plan.count } else { 1u64 }
     // Once the page is full, what a later document needs to get on it, and the plan with just the spellings for that.
     let needs: Option<Bar> = .None
@@ -1294,6 +1364,25 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
                 if q.strategy == "all" { let _ = job.plan.intersect(disk, drivers, pick - 1, required, mut found, 0, false, { => settings.over(job.start) }, false) }
             }
             if found.ids.is_empty() { continue }
+        } else if gather is .Some(lists) && !expired {
+            // How many documents have the rarest word in these fields shows only as they're read. While they're few,
+            // those of many windows are looked up in the other lists together.
+            let from = n
+            let few = true
+            while few && from < disk.windows() && found.ids.len() < GATHERED && !settings.over(job.start) {
+                let part = wider(sic.index.Window.new(from), disk, span)
+                let some = lists.fields_bitmap(disk, part, q.fields ?? [])
+                few = row_count(some) <= FEW_A_WINDOW * span
+                // Any match is among them.
+                if !few && from == n && span == 1 { allowed = move some; from = n + 1; break }
+                if !few { break }
+                sic.filter.push_documents(some, part, mut found.ids)
+                from = part.end >> 16
+                span = std.num.min(span * 4, 4 * BATCH)
+            }
+            if !few { gather = .None }
+            next = std.num.max(from, if found.ids.is_empty() && allowed.is_empty() { n } else { n + 1 })
+            if found.ids.is_empty() && allowed.is_empty() { continue }
         }
         let sparse = found.ids.view_of()
         if expired && !facets && unranked.len() >= k && sparse.is_empty() {
@@ -1698,11 +1787,48 @@ fn Plan.spelled_within(p: Plan, typos: u64, joined: bool) -> Vec<u64> {
 
 fn Plan.these_or_all(p: Plan, only: [u64]) -> Vec<u64> { if only.len == 0 { [i for i in 0..p.cursors.len()] } else { only.to_vec() } }
 
+// Where some documents, which are in order, have the words that begin with the last one, from their records. None if the lists take less.
+priv fn Plan.endings_of(p: Plan, disk: sic.index.Snapshot, slot: u64, ids: [u32], settings: Settings) -> Option<Vec<(u32, sic.index.Position)>> {
+    let t: view Term = p.terms[p.terms.len() - 1]
+    let lists: view sic.index.Postings = p.cursors[slot]
+    // Records are all over the disk. Until they're in memory the lists take fewer waits.
+    if ids.is_empty() || t.size != 1 || !t.prefix || lists.summarized() || !lists.spread() || disk.missed() { return .None }
+    // One long record can take more than hundreds of others.
+    let words = 0u64
+    for id in ids {
+        for field in settings.fields { words += disk.word_count(id, field).to_u64() }
+        if !lists.many(words * settings.lists_two_words / 2) { return .None }
+    }
+    let out: Vec<(u32, sic.index.Position)> = []
+    let read = try disk.replay(ids.to_vec(), t.parts[0], true, ids.len * 16384 + words * 64) { id, tag, field, at, _ =>
+        if tag != 0 { out.push((id, sic.index.Position { field, at })) }
+    }
+    if read is .Ok(true) { .Some(move out) } else { .None }
+}
+
+// Puts what was read of this document's record with the word.
+fn Document.take(mut d: Document, word: u64, places: [(u32, sic.index.Position)]) {
+    let i = places.partition_point({ x => x.0 < d.id })
+    while i < places.len && places[i].0 == d.id { d.put(word, places[i].1); i += 1 }
+}
+
 // The places of the words in some documents, of which the first ones dropped no word. With `only` no other words are looked for.
 // None if time ran out.
-fn Search.pooled(job: Search, disk: sic.index.Snapshot, settings: Settings, q: Query, some: [u32], complete: u64, only: [u64] = []) -> Option<Pool> {
+fn Search.pooled(job: Search, disk: sic.index.Snapshot, settings: Settings, q: Query, some: [u32], complete: u64, given: [u64] = []) -> Option<Pool> {
     let pool = Pool {}
+    let only = given.to_vec()
     let words = job.plan.these_or_all(only)
+    let selected = some.to_vec()
+    selected.sort_unstable()
+    // A search can also have no words at all.
+    let ending = if job.plan.terms.is_empty() { GAP } else { job.plan.extension() }
+    let places: Vec<(u32, sic.index.Position)> = []
+    if ending != GAP && words.len() > 1 && words.contains(ending) && (q.strategy != "last" || complete == some.len) &&
+        job.plan.endings_of(disk, ending, selected, settings) is .Some(read) {
+        places = move read
+        words.retain { i => i != ending }
+        only = words.clone()
+    } else { ending = GAP }
     // With chosen fields the spellings have separate lists for proximity. Read the
     // lists once instead of seeking each one anew for every document on a long page.
     let bulk = q.fields.is_some() && some.len >= 128 && words.len() >= 4
@@ -1719,8 +1845,6 @@ fn Search.pooled(job: Search, disk: sic.index.Snapshot, settings: Settings, q: Q
     let terminal = if bulk && q.strategy == "last" && complete < some.len { job.plan.extension() } else { GAP }
     let full = Set.new<u32>()
     if terminal != GAP { for i in 0..complete { let _ = full.insert(some[i]) } }
-    let selected = some.to_vec()
-    selected.sort_unstable()
     let _ = disk.expect_lists(job.plan.cursors, only, selected, true, true)
     if bulk {
         let many = words.any({ i => job.plan.cursors[i].many() })
@@ -1753,7 +1877,7 @@ fn Search.pooled(job: Search, disk: sic.index.Snapshot, settings: Settings, q: Q
                 if terminal != GAP && full.contains(selected[i]) { ends[at >> 6] |= 1u64 << (at & 63) }
                 i += 1
             }
-            if !pool.load(job.plan, disk, w, bits, terminal, ends, settings, q, job.start, only) { return .None }
+            if !pool.load(job.plan, disk, w, bits, terminal, ends, settings, q, job.start, only, ending, places) { return .None }
         }
     } else {
         let cursors = job.plan.cursors.clone()
@@ -1765,6 +1889,7 @@ fn Search.pooled(job: Search, disk: sic.index.Snapshot, settings: Settings, q: Q
                 if cursors[i].seek(disk, id) == .Some(id) { cursors[i].positions(disk, mut positions) }
                 if !d.sparse { d.positions[i] = positions } else { for place in positions { d.put(i, place) } }
             }
+            d.take(ending, places)
             d.match_terms(job.plan, settings, q)
             pool.add(move d, some.len)
         }
