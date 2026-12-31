@@ -4,11 +4,12 @@
     candidate.py WORK BASE NEW PAPERS [--stores FOLDER] [--load] [--cores N] [--minutes N] [--each N] [--records N]
 
 BASE and NEW are server programs, best with their commit as file name. PAPERS has the packed files that openalex.py --sample makes. Everything is
-written to WORK, which has to be on a disk of this computer. FOLDER keeps one store for each format, that of the build which
-loaded it first, for all builds that write this format: only the three newest stay. If the files change and their format keeps its name, delete it there.
+written to WORK, which has to be on a disk of this computer. FOLDER keeps the stores that were loaded, each by its format and the commit that wrote it,
+like sic-9-f52e0da2, since two commits can write one format differently. The five that were used last stay.
 
-1. BASE loads the papers, unless FOLDER has a store of its format. NEW searches the same store. It loads its own if it writes another format or can't open
-   that one, and with --load, for a change to loading. Then BASE's own load is needed too, and the instructions of both are compared.
+1. FOLDER's store of BASE is searched by both. Without one it's the store of its format that was finished last, and the result says that it isn't BASE's own.
+   Without that either, BASE loads the papers. NEW loads its own if it writes another format or can't open that one, and with --load, for a change to loading.
+   Then BASE's own load is needed too, and the instructions of both are compared.
 2. 560 searches of 27 kinds, as large.py asks them, with everything in memory: the lowest count of 3 rounds, and of 6 if something seems dearer.
    All replies are compared whole.
 3. 3 (--each) searches of each kind, each asked of a server that has just started with nothing of the store in memory: bytes, rounds of the disk and the
@@ -95,6 +96,27 @@ def load(server, place, papers, a):
     write(place / "load.json", json.dumps({"program": Path(server).name, "build": build(server), "instructions": count if starts == 1 else None, "processor": processor(), **json.loads((place / "store/at-rest.json").read_text())}))
 
 
+def finished(store):
+    return (store / "at-rest.json").stat().st_mtime
+
+
+def same(one, other):
+    """Whether two names of commits, cut short anywhere, are of the same one."""
+    return one.startswith(other) or other.startswith(one)
+
+
+def chosen(stores, kind, commits=(), checked=False):
+    """Of the finished stores of this format under `stores`, the one that the first of these commits wrote, else the second and so on, else the one that was
+    finished last, and how many there are. Only those that a check left, if `checked`."""
+    found = [f.parent.parent for f in stores.glob("*/store/data/VERSION") if f.read_text().strip() == kind and (f.parent.parent / "at-rest.json").exists()
+             and ".new" not in (name := f.parent.parent.parent.name) and not name.startswith("new-") and (not checked or (f.parent.parent.parent / "load.json").exists())]
+    by = {store: str(json.loads((store / "at-rest.json").read_text()).get("written by") or "?") for store in found}
+    for commit in commits:
+        if own := [store for store in found if same(by[store], commit)]:
+            return max(own, key=finished), len(found)
+    return max(found, key=finished, default=None), len(found)
+
+
 def fetched(kept, place):
     if not (kept / "load.json").exists() or (place / "load.json").exists():
         return
@@ -104,7 +126,7 @@ def fetched(kept, place):
 
 
 def keep(place, kept):
-    """Puts a store where the next check finds it, unless one of its format is there, and lets go of the oldest."""
+    """Puts a store where the next check finds it, unless this commit's is there, and lets go of the oldest."""
     folder = kept.parent
     if (kept / "load.json").exists():
         return os.utime(kept)
@@ -118,7 +140,7 @@ def keep(place, kept):
     except OSError:
         shutil.rmtree(new, ignore_errors=True)  # Another check was faster.
     stores = sorted((f for f in folder.iterdir() if (f / "load.json").exists() and not f.name.startswith("new-")), key=os.path.getmtime)
-    for old in stores[:-3]:
+    for old in stores[:-5]:
         shutil.rmtree(old, ignore_errors=True)
 
 
@@ -257,6 +279,8 @@ def told(state, pair, names):
     for name, one in zip(names if len(loads) == 2 else [f"{loads[0]['program'][:9]}, for both"], loads):
         taken = f"{one['instructions'] / 1e9:,.0f} billion instructions to load" if one["instructions"] else "load not counted, as it was stopped once"
         out.append(f"store of {name}: {state['formats'].get(name, state['formats'][names[0]])}, {one['documents']:,} papers, {one['segments']} segments, {one['bytes']:,} bytes, {taken}")
+    if len(loads) == 1 and state.get("lent"):
+        out.append(f"  THAT ISN'T THE BASE'S OWN STORE: what {names[0]} and {names[1]} write themselves shows only with --load")
     if len(loads) == 2:
         size = (loads[1]["bytes"] / loads[0]["bytes"] - 1) * 100
         line = f"load: {size:+.2f}% bytes"
@@ -332,17 +356,23 @@ def main():
     state = json.loads((work / "state.json").read_text()) if (work / "state.json").exists() else {}
     state |= {"cores": a.cores, "formats": {n: format_of(s, work) for n, s in zip(names, servers)}}
     base, own = work / "base", work / "new"
-    kept = [a.stores / state["formats"][n].replace(" ", "-") if a.stores else None for n in names]
+    kept = [a.stores / f"{state['formats'][n].replace(' ', '-')}-{n.split()[0]}" if a.stores else None for n in names]
     apart = a.load or len(set(state["formats"].values())) > 1
     if a.stores:
-        fetched(kept[0], base)
+        lent = None if apart or (kept[0] / "load.json").exists() else chosen(a.stores, state["formats"][names[0]], [names[0].split()[0]], checked=True)[0]
+        fetched(lent.parent if lent else kept[0], base)
+        if lent:
+            os.utime(lent.parent)
         if not apart and (base / "load.json").exists():
             apart = not opens(servers[1], base / "store/data", work)
         # A load is compared only with that of BASE itself.
         if apart and (base / "load.json").exists() and json.loads((base / "load.json").read_text()).get("build") != build(servers[0]):
             shutil.rmtree(base)
     load(servers[0], base, a.papers, a)
-    if a.stores:
+    # Kept under its writer's name, and a store that was lent has that already.
+    wrote = json.loads((base / "load.json").read_text())["program"]
+    state["lent"] = wrote != Path(servers[0]).name
+    if a.stores and not state["lent"]:
         keep(base, kept[0])
     apart = apart or not opens(servers[1], base / "store/data", work)
     if apart:

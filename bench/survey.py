@@ -4,8 +4,8 @@
     survey.py WORK BASE NEW STORE QUESTIONS [--small STORE] [--cores N] [--minutes N] [--first N] [--rounds N]
 
 STORE is the folder of a finished load, with data/ and at-rest.json, on a disk of this computer, and both builds have to read it. Or it's a folder with
-several loads, each with its store/, on any disk: of those in BASE's format, the one that was finished last is brought to WORK, and it's said which. The papers of --small are fewer, of the same kind: the
-same searches go there too. QUESTIONS is a file as large.py --questions takes it, with settings only if they don't change the index, or has a search a line; kinds that begin with "ask" go to /ask.
+several loads, each with its store/, on any disk: of those in BASE's format, the one that BASE wrote is brought to WORK, else NEW's, else the one that was finished last. The result says which. The papers of
+--small are fewer, of the same kind: the same searches go there too. QUESTIONS is a file as large.py --questions takes it, with settings only if they don't change the index, or has a search a line; kinds that begin with "ask" go to /ask.
 WORK has to be on the disk of a STORE that's given itself, as its segments are linked.
 
 Each core gets its share of the searches, and two servers that take turns. There are two (--rounds) rounds with new servers, and in the second the other build goes first.
@@ -22,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bench import start, stop
 from bring import bring
-from candidate import format_of, opens
+from candidate import chosen, format_of, opens, same
 from count import opened
 from grow import processor, write
 from large import NEW, compared, program, short, small
@@ -138,24 +138,20 @@ def read(file, settings=None):
     return [one if isinstance(one, list) else [file.stem, one] for one in some]
 
 
-def finished(store):
-    return (store / "at-rest.json").stat().st_mtime
-
-
-def kept(stores, server, place, minutes):
-    """Brings the store of this server's format that was finished last to `place`, out of a folder with several loads. Or it's the folder itself, if that's a store."""
+def kept(stores, server, place, minutes, commits):
+    """Brings a store of this server's format to `place`, best one of these commits, out of a folder with several loads. Or it's the folder itself, if that's a store."""
     if (stores / "at-rest.json").exists():
         return stores
     kind = format_of(server, place.parent)
-    found = [f.parent.parent for f in stores.glob("*/store/data/VERSION") if f.read_text().strip() == kind and (f.parent.parent / "at-rest.json").exists()]
-    if not found:
+    one, found = chosen(stores, kind, commits)
+    if not one:
         print(f"no store of the format {kind} in {stores.name}", flush=True)
         return None
     if not place.exists():
         # It may move on while this runs, if it's a link.
-        one = max(found, key=finished).resolve()
+        one = one.resolve()
         rested = json.loads((one / "at-rest.json").read_text())
-        print(f"taken: {one}, {kind}, {rested['documents']:,} papers, written by {rested.get('written by', '?')}, 1 of {len(found)}", flush=True)
+        print(f"taken: {one}, {kind}, {rested['documents']:,} papers, written by {rested.get('written by', '?')}, 1 of {found}", flush=True)
         try:
             try:
                 bring(one, place, link=True)
@@ -165,7 +161,7 @@ def kept(stores, server, place, minutes):
         except OSError as error:
             print(f"NOT COPIED: {error}", flush=True)
             return None
-        shutil.copyfile(one / "at-rest.json", place / "at-rest.json")
+        write(place / "at-rest.json", json.dumps({**rested, "store": one.parent.name}))
     return place
 
 
@@ -185,7 +181,8 @@ def told(known, asked, abouts, names, missing):
     row = lambda n: f"{big[n][0] / 1e6:10,.1f} -> {big[n][1] / 1e6:,.1f}"
     beside = lambda n: f"{percent(big[n]):+.0f}%" + (f", {percent(few[n]):+.0f}% in the small one" if n in few else "")
     out = [f"sic {names[1]} against {names[0]}; {processor()}",
-           *(f"{one['documents']:,} papers, {one['segments']} segments, {one['bytes']:,} bytes, written by {one['written by']}" for one in abouts),
+           *(f"{one['documents']:,} papers, {one['segments']} segments, {one['bytes']:,} bytes, written by {one['written by']}" + (f", store {one['store']}" if "store" in one else "") for one in abouts),
+           *([] if any(same(str(abouts[0]["written by"]), name) for name in names) else [f"  THAT STORE IS NEITHER SIDE'S OWN: what {names[0]} and {names[1]} write themselves doesn't show here"]),
            f"{len(big):,} searches: {percent(total):+.2f}% instructions together, {len(dearer)} dearer by over {DEARER}%, " + (f"{len(only)} of them only at this size, " if few else "") +
            f"{sum(percent(both) < -DEARER for both in big.values())} cheaper",
            "replies: " + (f"{len(failed)} DIFFER" + (f", {len(also)} in the small store" if few else "") if failed or also else "all the same in IDs, order, scores and totals")]
@@ -218,11 +215,11 @@ def main():
     a.work.mkdir(parents=True, exist_ok=True)
     known = [program(name, a.work) for name in (a.base, a.new)]
     servers, names = [path for path, _ in known], [short(about) for _, about in known]
-    a.store = kept(a.store, servers[0], a.work / "large", a.minutes / 2)
+    a.store = kept(a.store, servers[0], a.work / "large", a.minutes / 2, names)
     if not a.store:
         print("NO ANSWER: nothing to search")
         sys.exit(2)
-    a.small = a.small and kept(a.small, servers[0], a.work / "small", a.minutes / 4)
+    a.small = a.small and kept(a.small, servers[0], a.work / "small", a.minutes / 4, names)
     stores = {"large": a.store.resolve(), **({"small": a.small.resolve()} if a.small else {})}
     for server, name in zip(servers, names):
         for store in stores.values():
