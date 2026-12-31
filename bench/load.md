@@ -70,7 +70,7 @@ After a crash sic reads from its log which prices and other numbers changed. In 
 
 ## 93 million papers
 
-Every fifth file of OpenAlex's snapshot of 14 October 2026, 135 GB as OpenAlex packs them, so a fair part of all 465 million works. They have all their fields. Titles, abstracts and the names of authors are searched.
+Every fifth file of OpenAlex's snapshot of 14 October 2026, 135 GB as OpenAlex packs them, so a fair part of all 465 million works. They have all their fields. Titles, abstracts and the names of authors are searched. There's also [an index with all of them](all-of-openalex.md).
 
 <!-- large_load -->
 sic nightly.29, 2026-12-30.

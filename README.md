@@ -32,7 +32,8 @@ A search engine written from scratch in [Blood](https://github.com/anomalyco/blo
 <!-- end -->
 
 - **The same answers.** sic passes 1,174 of Meilisearch's own 1,180 tests and 1,763 of the 1,765 of its JavaScript SDK. In 54,000 ordinary searches every document, order, score and total was the same. [All results](conformance/README.md#results)
-- **93 million papers on one machine.** A fifth of OpenAlex, with every field, could be searched after 53 minutes, on 16 cores and with 1.5 GB of memory. [How it loads](bench/load.md#93-million-papers) and [what 100 million smaller records take](bench/goals.md#100-million-papers)
+- **All of OpenAlex, 465 million papers, in one index on one machine.** 277 GB on the disk, loaded in 5.9 hours in two parts, on 8 cores and with 1.6 GB of memory. Short searches take 84 ms in the middle there, and the hardest one we tried 19 s. [What it took, and what's slow](bench/all-of-openalex.md)
+- **A fifth of it in 53 minutes.** That long it took until 93 million papers could be searched, on 16 cores and with 1.5 GB of memory. [How they load](bench/load.md#93-million-papers) and [what 100 million smaller records take](bench/goals.md#100-million-papers)
 - **Other languages too.** With Chinese, Japanese, Korean, Thai and German texts sic gives Meilisearch's answers, and loading takes 7 to 27 times fewer instructions. German compounds are the exception. [Six languages](bench/languages.md)
 - **Moving is quick.** A Meilisearch dump of 1 million papers takes 25 seconds and 0.4 GB of memory to import. Meilisearch needs 187 seconds and 5.3 GB. [How to move](server/README.md#moving-from-meilisearch)
 
@@ -178,7 +179,7 @@ Give a search `boolean` in place of `q`, and it takes brackets, phrases, wildcar
 ## More
 
 - **Every number:** against [Meilisearch](bench/meilisearch.md), [Elasticsearch](bench/elasticsearch.md) and [six other engines](bench/engines.md), in [Boolean search](bench/boolean.md), and [at rest and with many clients](bench/load.md)
-- **[Where it's going](bench/goals.md):** all 465 million papers of OpenAlex on a small machine
+- **[Where it's going](bench/goals.md):** fast searches among all 465 million papers of OpenAlex, on a small machine
 - **[How it works](DESIGN.md)**
 - **[What differs from Meilisearch](conformance/not-tested.md)**, and [what its files survive](server/README.md#what-it-needs-and-after-a-crash)
 - **[Build it, test it, report a problem](CONTRIBUTING.md)**
