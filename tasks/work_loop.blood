@@ -5,6 +5,7 @@ namespace sic.tasks
 
 /// What came of a batch: how its tasks ended and what changed besides.
 struct Result {
+    shown: u64 = 0
     endings: Vec<Ending> = []
     effects: Effects = Effects {}
     /// What the batch tells about itself besides what the queue knows.
@@ -29,6 +30,7 @@ priv fn Result.all_failed(mut r: Result, g: Group, x: Error) {
 /// Does the tasks as they come, until `stop`. `room` tells whether the disk has room for so many bytes, and `long` after how long
 /// a pause the memory of new columns is given back.
 pub fn Engine.work(e: Engine, long: u64 = LONG_REST, room: (u64) -> bool) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+    sic.index.trial_point("worker")
     if (Shared.with_mutex(e.busy) { mut b => std.mem.take(mut b.unswept) }) is .Some(why) {
         std.Log.error("The disk refused to make the log safe at the start, so nothing was removed that may be left over, and changes are refused: $why")
     }
@@ -230,6 +232,8 @@ fn Engine.puts_learning_off(e: Engine, dir: Option<u32> = .None) -> bool needs {
 // The queue is empty and the last batch is durable. An enqueue or shutdown
 // rings the same bell that wakes the worker from its wait.
 fn Engine.rest(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool, chore: Chore = .Learning) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let trial_span_start = std.perf.now_ns()
+    defer { sic.index.trial_delay("rest", trial_span_start) }
     let open = Shared.with_mutex(e.shelf) { mut s => s.numbers() }
     // At the end of a long pause learning has had its turn, and an index that couldn't isn't left out.
     let waits: bool = chore != .Learning && chore != .Whole && e.waits_to_learn()
@@ -349,6 +353,8 @@ priv fn Engine.overdue(e: Engine, store: sic.index.Store, snap: sic.index.Snapsh
 /// Merges what batches leave, as long as tasks keep coming. An index that has outgrown its model learns a new one, however few segments
 /// it has, for a load may bring no pause at all.
 fn Engine.thin_out(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
+    let trial_span_start = std.perf.now_ns()
+    defer { sic.index.trial_delay("thin_out", trial_span_start) }
     let (.Some(dir), written) = Shared.with_mutex(e.busy) { mut b => (b.dir, b.written) } else { return }
     let held = Shared.with_mutex(e.shelf) { mut s => s.held_store(dir) }
     if move held is .Some(store) {
@@ -593,6 +599,15 @@ fn Engine.note_merge(e: Engine, store: sic.index.Store, dir: u32) needs { std.sy
 /// A batch that's over, but may not have been written down yet. `dir` is the index that it was about.
 struct Done { group: Group, result: Result, started: i64, dir: Option<u32> }
 
+/// A single, successful, logged whole upload to an existing keyed index.
+priv fn Engine.share_end(e: Engine, d: Done) -> bool {
+    if d.result.made is .Some(_) || d.group.jobs.len() != 1 || d.result.endings.len() != 1 ||
+        d.result.endings[0].status != .Succeeded { return false }
+    let .Do { work } = d.group.jobs[0] else { return false }
+    let .Add { count, partial, .. } = work else { return false }
+    count == 1 && !partial && e.may_go_ahead(d.group.jobs[0], e.logged_size(d.group.uids[0])) && e.hooks().is_empty()
+}
+
 /// Does a batch, unless it's to be given up.
 fn Engine.outcome(e: Engine, g: Group) -> Option<Done> needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
     let started: i64 = now()
@@ -688,9 +703,9 @@ priv fn Engine.lacks_documents(e: Engine, g: Group) -> bool needs { std.sys.Fs }
 /// Writes down how a batch ended, and tells the directories of the indexes that go. On a full disk the log may have no room for
 /// what the batch left in its index. Then the files of that are made safe where they are, and if what's left to write is still
 /// too much, nothing of the batch stays and its tasks fail. If it couldn't end, no task that makes room would get its turn.
-priv fn Engine.write_down(e: Engine, mut d: Done, mut gone: Vec<u32>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { Error } {
+priv fn Engine.write_down(e: Engine, mut d: Done, mut gone: Vec<u32>, pause: bool = false) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { Error } {
     let waiting = e.has_abandoned() || e.is_joining()
-    let end = try e.end(d, mut gone)
+    let end = try e.end(d, mut gone, false, pause)
     // Trying again wouldn't help, and nothing of it is written.
     if end is .Err(x) && x == too_deep() {
         e.take_back(d.dir)
@@ -722,11 +737,11 @@ priv fn Engine.write_down(e: Engine, mut d: Done, mut gone: Vec<u32>) needs { st
     }
 }
 
-priv fn Engine.end(e: Engine, d: Done, mut gone: Vec<u32>, together: bool = false) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn Engine.end(e: Engine, d: Done, mut gone: Vec<u32>, together: bool = false, pause: bool = false) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     // Afterwards the catalog doesn't know them any more.
     gone = e.dropped(d.result.effects)
     // The clock may have been set back.
-    e.ledger.finish(d.result.endings, d.result.effects, std.num.max(now(), d.started), object_of(d.result.stats.clone()), together)?
+    e.ledger.finish(d.result.endings, d.result.effects, std.num.max(now(), d.started), object_of(d.result.stats.clone()), together, pause)?
 }
 
 /// Whether the log had no room for the end of a batch, of which nothing is written then.
@@ -751,18 +766,28 @@ fn Engine.step_with_room(e: Engine, room: (u64) -> bool) -> bool needs { std.sys
             let next = e.next_group()?
             if whole is .Some((dir, left)) && e.join_before(dir, left, next, room) { next = e.next_group()? }
             let .Some(g) = move next else { return false }
+            let chosen_at = std.perf.now_ns()
+            defer { sic.index.trial_span("batch", chosen_at, std.perf.now_ns()) }
             let .Some(d) = e.outcome(g) else { return true }
             d
         },
     }
     let gone: Vec<u32> = []
-    if (try e.write_down(mut d, mut gone)) is .Err(x) {
+    let allow = e.share_end(d)
+    let pause = allow && (std.sys.Env.var("SIC_SHARE_END") ?? "") == "1"
+    if (try e.write_down(mut d, mut gone, pause)) is .Err(x) {
         if e.withdraw(d.dir) { return true }
         // What was done isn't done again. The next step tries once more to write down how it ended.
         Shared.with_mutex(e.busy) { mut b => b.unfinished = .Some(d) }
         fail x
     }
     let Done { group: g, result: r, dir, .. } = d
+    let completed = std.perf.now_ns()
+    let (calls, ends, joint, waits, slept) = Shared.with_mutex(e.ledger.queue) { mut q =>
+        (q.trial_syncs, q.trial_ends, q.trial_joint, q.trial_pauses, q.trial_slept)
+    }
+    std.Log.error("TRIAL finish $completed $calls $ends $joint $waits $slept ${g.uids}")
+    if r.shown > 0 { std.Log.error("TRIAL shown ${r.shown} false ${g.uids}") }
     if dir is .Some(n) { e.accept(n) }
     // Whoever looks at the index from here on finds them.
     Shared.with_mutex(e.busy) { mut b => b.unseen += b.written }
@@ -911,6 +936,8 @@ priv const TOO_MANY: u64 = 100_000
 
 /// Makes a task that removes the oldest tasks if there are too many.
 priv fn Engine.make_room(e: Engine) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let trial_span_start = std.perf.now_ns()
+    defer { sic.index.trial_delay("make_room", trial_span_start) }
     let old: Vec<u32> = []
     let last: i64 = 0
     Shared.with_mutex(e.ledger.queue) { mut q =>
@@ -932,6 +959,8 @@ priv fn Engine.make_room(e: Engine) needs { std.sys.Fs, std.sys.Clock } fails { 
 
 /// The tasks to do next. The last cancelation comes first, then what's about more than one index.
 fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails { Error } {
+    let trial_span_start = std.perf.now_ns()
+    defer { sic.index.trial_delay("select", trial_span_start) }
     let .Some((open, safe)) = e.ledger.last_ready() else { return .None }
     // What goes first isn't overtaken by what was sent after it.
     let early: bool = Shared.with_mutex(e.ledger.queue) { mut q =>
@@ -1229,6 +1258,7 @@ priv fn Engine.commit(e: Engine, store: sic.index.Store, batch: sic.index.Batch,
     let course = Shared.new_mutex(e.desk.course(filed))
     defer Shared.release_mutex(move course)
     let change = provide { StoredFiles(read, sampled, queue, logged, course, far, ledger) } { filler.write(store, batch, e.asked, e.options.memory) catch { x => fail about(entry.uid, x) } }
+    r.shown = change.published
     let written: u64 = 0
     for o in change.outcomes { written += o.documents }
     let grew: bool = written > 0 && 2 * change.documents.saturating_sub(entry.documents) >= written
