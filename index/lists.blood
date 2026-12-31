@@ -1,6 +1,7 @@
 namespace sic.index
 
-// A list over 128 rows starts with a form byte, then a skip per block:
+// At 4096 rows a list starts with a WordRange. Above 128 rows there's
+// a form byte after any range, then a skip per block:
 // last row (u32), ends in rows and positions (both
 // from the start of their blocks), and the bound. The low two bits of the
 // form choose offsets of 2, 4 or 8 bytes. Bit 3 says there's a bound.
@@ -40,6 +41,9 @@ priv struct ListBlock {
     start: u64 = 0
     offset: u64 = 0
     ruled_out: u8 = 0
+    range: WordRange = WordRange {}
+    // The first posting covered by the current input's range.
+    covered_from: u64 = std.u64.MAX
 }
 
 struct WordWriter {
@@ -90,8 +94,16 @@ priv fn ListBlock.block(mut p: ListBlock, n: u64, word: [u8], plan: PrefixPlan,
     mut positions: Spooled, mut prefixes: Prefixes) {
     let (docs, places) = (p.docs.len(), positions.len())
     let flags = if p.steps.len() == n { 0u8 } else { REPEATS }
+    let single = false
     if p.df >= POSTING_BLOCK && !plan.singles.is_empty() {
-        flags |= prefixes.exclusions(plan, word, p.ruled_out, p.start, p.gaps[..n], p.ends[..n], p.steps)
+        // Give up for good if the word is sparse in the rows seen so far.
+        let track = plan.singles.len() >= RANGE_ROWS && p.next <= 8 * p.df && (p.start == 0 || p.range.fields != 0)
+        if !track { p.range.fields = 0 }
+        // At an input boundary a block can also hold rows of a list
+        // without a range. Check the whole block if so.
+        track = track && p.df - n < p.covered_from
+        single = track && !plan.several
+        flags |= prefixes.exclusions(plan, word, p.ruled_out, p.start, p.gaps[..n], p.ends[..n], p.steps, track && plan.several, mut p.range)
     }
     p.gap_block(n, flags)
     if p.steps.len() > n {
@@ -100,15 +112,23 @@ priv fn ListBlock.block(mut p: ListBlock, n: u64, word: [u8], plan: PrefixPlan,
         let end = at + ((p.steps.len() + 7) >> 3)
         p.docs.bytes.resize(end, 0)
         let bits = p.docs.bytes.slice_mut(at, end)
+        // Only the first step in a row is a position. Keep its minimum
+        // as we mark the ends and leave the upper end of the range open.
+        let (first, low) = (0u64, 255u32)
         for i in 0..n {
             let k = p.ends[i] - 1
             bits[k >> 3] |= 1u8 << (k & 7).to_u8()
+            if single { low = std.num.min(low, p.steps[first]); first = k + 1 }
         }
+        if single { p.range.include(plan, 1, low, 255); single = false }
     }
     let first: u64 = 0
     while first < p.steps.len() {
         let end = std.num.min(first + POSTING_BLOCK, p.steps.len())
-        store_steps(p.steps[first..end], mut positions.bytes)
+        if single {
+            let (low, high) = store_limits(p.steps[first..end], mut positions.bytes)
+            p.range.include(plan, 1, low, high)
+        } else { store_steps(p.steps[first..end], mut positions.bytes) }
         first = end
     }
     if p.df >= POSTING_BLOCK {
@@ -188,7 +208,7 @@ fn WordWriter.add(mut w: WordWriter, word: [u8], uses: [u64], plan: PrefixPlan, 
     if w.list.df == 0 && uses.len() == 1 {
         push_var(mut w.docs.bytes, uses[0] >> 32)
         push_var(mut w.positions.bytes, uses[0] & 0xffff_ffff)
-        w.lexicon.add(word, docs, places, 1, w.docs.len() - docs, w.positions.len() - places, true)
+        w.lexicon.add(word, 1, w.docs.len() - docs, w.positions.len() - places, true)
         w.list.offset = w.positions.len()
         return
     }
@@ -209,10 +229,12 @@ priv fn WordWriter.end_word(mut w: WordWriter, word: [u8], plan: PrefixPlan) {
     } else {
         if df % POSTING_BLOCK != 0 { w.list.block(df % POSTING_BLOCK, word, plan, mut w.positions, mut w.prefixes) }
         w.prefixes.literal(plan, word, df)
+        if range_bytes(df) != 0 { w.list.range.write(mut w.docs.bytes) }
+        if df >= POSTING_BLOCK { w.list.range = WordRange {} }
         if df > POSTING_BLOCK { w.list.write_skips(w.positions.len() - places, mut w.docs.bytes) }
         w.docs.append(w.list.docs)
     }
-    w.lexicon.add(word, docs, places, df, w.docs.len() - docs, w.positions.len() - places, single)
+    w.lexicon.add(word, df, w.docs.len() - docs, w.positions.len() - places, single)
     w.list.df = 0
     w.list.ruled_out = 0
     w.list.next = 0
@@ -231,7 +253,7 @@ fn WordWriter.spill(mut w: WordWriter, side: Side) needs { std.sys.Fs } fails { 
 
 fn WordWriter.append(mut w: WordWriter, mut other: WordWriter) {
     w.prefixes.append(mut other.prefixes)
-    w.lexicon.append(mut other.lexicon, w.docs.len(), w.positions.len())
+    w.lexicon.append(other.lexicon)
     w.docs.append(other.docs)
     w.positions.append(other.positions)
     w.list.offset = w.positions.len()
@@ -243,10 +265,10 @@ const LIST_PADDING: [u8; 48] = [0u8; 48]
 fn WordWriter.pick_beginnings(mut w: WordWriter, rows: u64, pending: || -> bool) -> bool fails { Error } {
     if !w.lexicon.initial.ranges.is_empty() {
         let b: Beginnings = std.mem.take(mut w.lexicon.initial)
-        w.lexicon.close()
+        w.lexicon.close()?
         let n = w.docs.len()
         w.docs.bytes.push_bytes(LIST_PADDING)
-        let .Some(found) = b.pick(w.lexicon, w.lexicon.entries, w.docs.bytes, [], rows, pending)? else { return false }
+        let .Some(found) = b.pick(w.lexicon.table(w.lexicon.tree.ready()), w.docs.bytes, [], rows, pending)? else { return false }
         w.prefixes.beginnings = move found
         w.docs.bytes.resize(n, 0)
     }
@@ -270,7 +292,7 @@ fn WordWriter.finish_rows(mut w: WordWriter, rows: u64, mut out: std.bytes.Bytes
     out.push_bytes(w.docs.bytes)
     let positions = out.len()
     out.push_bytes(w.positions.bytes)
-    w.lexicon.finish(start, start + lengths, docs, positions, mut out)
+    w.lexicon.finish(start, start + lengths, docs, positions, mut out)?
     true
 }
 
@@ -304,7 +326,7 @@ priv fn WordWriter.short_list(mut w: WordWriter, word: [u8], list: List, b: [u8]
         w.list.next = 0
     }
     w.positions.bytes.push_bytes(b[list.places..places])
-    w.lexicon.add(word, at, w.list.offset, list.df, w.docs.len() - at, places - list.places, list.single)
+    w.lexicon.add(word, list.df, w.docs.len() - at, places - list.places, list.single)
     w.list.offset = w.positions.len()
 }
 
@@ -348,6 +370,8 @@ fn WordWriter.join_list(mut w: WordWriter, word: [u8], plan: PrefixPlan, list: L
         let steps: [u32; 128] = [0; 128]
         let c = list.cursor(0)
         let same = plan.same_fields(s.layout.field, s.layout.single)
+        if list.df >= RANGE_ROWS && map.starts.is_empty() && (w.list.start == 0 || w.list.range.fields != 0) &&
+            list.include_range(b, mut w.list.range) { w.list.covered_from = w.list.df }
         for block in 0..list.blocks() {
             if block % 32 == 31 && bell.is_set() { return false }
             let n = c.read_rows(b, block, mut rows)
@@ -388,5 +412,6 @@ fn WordWriter.join_list(mut w: WordWriter, word: [u8], plan: PrefixPlan, list: L
         }
     }
     if last { w.end_word(word, plan) }
+    w.list.covered_from = std.u64.MAX
     true
 }

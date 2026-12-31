@@ -69,7 +69,7 @@ pub struct Segment {
     /// What they had.
     pub gone: Gone
     priv file: [u8]
-    anchors: [u8] = []
+    top: [u8] = []
     layout: FieldLayout = FieldLayout {}
     trained: bool
     /// The file with columns that replace some of its own, if there's one.
@@ -186,8 +186,8 @@ fn Piece.encode(id: u64, rows: [Row], st: Generation, mut parts: Parts, mut out:
     let words = out.len()
     parts.words.finish(mut out)?
     let vectors = out.len()
-    let pairs = piece.word_pairs(out.view_range(words, vectors))
-    store_attachments(parts.vectors, mut parts.shapes, pairs, st, mut out, mut extra)?
+    let (pairs, close) = piece.word_pairs(out.view_range(words, vectors), parts.words.lexicon.often)?
+    store_attachments(parts.vectors, mut parts.shapes, pairs, close, st, mut out, mut extra)?
     let sums = Sums {}
     sums.add(out)
     piece.finish(mut sums, documents, columns, words, vectors, format, mut out)
@@ -208,7 +208,7 @@ struct Sections {
     counts: u64
     lists: u64
     entries: u64
-    heads: u64
+    top: u64
     end: u64
 }
 
@@ -216,7 +216,8 @@ linear struct MappedPiece {
     file: std.ReadMap
     is: std.sys.Stat
     sections: Sections
-    anchors: std.bytes.Bytes
+    /// The top of its words, which every search goes through.
+    top: std.bytes.Bytes
     /// Which shared file that is.
     renewed: Option<u64> = .None
     /// The hash of that file once it was compared as a whole.
@@ -231,15 +232,15 @@ fn Piece.map(p: Piece, path: str, checked: [Checked]) -> MappedPiece needs { std
     let (file, is) = map_known(path)?
     errdefer unmap(move file)
     let sections = p.check(file.view_of())?
-    let anchors = std.bytes.Bytes.new()
+    let top = std.bytes.Bytes.new()
     let d = dictionary(file.view_of()[sections.words..sections.end])
-    anchors.push_bytes(d.anchors)
+    top.push_bytes(d.words.top)
     let sums = body_end(file.view_of()) / SUMMED + 1
     let compared = match compared_of(checked, p.id, is) {
         .Some(c) => move c,
         .None => Shared.new(Compared { blocks: Vec.zeroed_atomic_u64((sums + 63) / 64), keys: std.sync.Atomic.new(false) }),
     }
-    MappedPiece { file: move file, is, sections, anchors, compared: move compared }
+    MappedPiece { file: move file, is, sections, top, compared: move compared }
 }
 
 fn MappedPiece.close(move piece: MappedPiece) {
@@ -309,7 +310,7 @@ fn Piece.check(p: Piece, file: [u8]) -> Sections fails { Error } {
         layout, record_lengths, count_lengths
         records: documents, table: documents + table, columns, words
         counts: if layout.spans == 0 { words + start } else { layout.spans }
-        lists: words + d.docs, entries: words + d.entries, heads: words + d.heads, end: vectors
+        lists: words + d.docs, entries: words + d.entries, top: words + d.top(), end: vectors
     }
 }
 
@@ -322,12 +323,13 @@ priv fn Piece.compare_directories(p: Piece, file: [u8], keys: u64, documents: u6
     p.compare_unseen(file, columns - 8, columns, mut seen)?
     p.compare_unseen(file, words - 4, words, mut seen)?
     p.compare_unseen(file, words - 12 - 10 * load32(file, words - 4), words, mut seen)?
-    p.compare_unseen(file, vectors - WORD_FOOTER, vectors, mut seen)?
+    if vectors - words < WORD_END { fail damaged("word section") }
+    p.compare_unseen(file, vectors - WORD_END, vectors, mut seen)?
     let d = dictionary(file[words..vectors])
     p.compare_unseen(file, words, words + std.num.min(WORD_START, d.docs), mut seen)?
     if d.lengths < STATS || d.lengths > d.docs || d.docs > vectors - words { fail damaged("count table") }
     p.compare_unseen(file, words + d.lengths - STATS, words + std.num.min(d.lengths + 1024, d.docs), mut seen)?
-    p.compare_unseen(file, words + d.directory, vectors, mut seen)?
+    p.compare_unseen(file, words + d.top(), vectors, mut seen)?
     if vectors < end {
         p.compare_unseen(file, end - 8, end, mut seen)?
         let start = attachment_directory(file[vectors..end]) ?? fail damaged("attachments")
@@ -336,10 +338,10 @@ priv fn Piece.compare_directories(p: Piece, file: [u8], keys: u64, documents: u6
 }
 
 @inline(always)
-fn Piece.view(p: Piece, file: [u8], anchors: [u8] = [], layout: FieldLayout = FieldLayout {}, renewed: [u8] = [],
+fn Piece.view(p: Piece, file: [u8], top: [u8] = [], layout: FieldLayout = FieldLayout {}, renewed: [u8] = [],
     full: Option<view Shared<Manifest>> = .None, piece: u64 = 0) -> Segment {
     let dead = RemovedRows { own: p.dead, full, piece, words: if p.removed > 0 { (p.docs.to_u64() + 63) / 64 } else { 0 } }
-    Segment { docs: p.docs, first: p.first, last: p.last, dead, removed_rows: p.removed, gone: p.gone, file, anchors, layout, trained: p.model != 0, renewed, id: p.id }
+    Segment { docs: p.docs, first: p.first, last: p.last, dead, removed_rows: p.removed, gone: p.gone, file, top, layout, trained: p.model != 0, renewed, id: p.id }
 }
 
 /// Whether it could have documents from `start` until before `end`.
@@ -709,10 +711,14 @@ fn Piece.view_words(p: Piece, words: [u8]) -> Option<Segment> {
     .Some(p.view(words, [], d.layout(0, p.docs, start)))
 }
 
-fn Piece.word_pairs(p: Piece, bytes: [u8]) -> std.bytes.Bytes {
-    if p.docs.to_u64() < PAIR_MINIMUM { return std.bytes.Bytes.new() }
-    let .Some(s) = p.view_words(bytes) else { return std.bytes.Bytes.new() }
-    pair_lists(s, PAIR_MINIMUM, pair_room(p.docs.to_u64()))
+/// The counts of adjacent words and the lists of near ones.
+fn Piece.word_pairs(p: Piece, bytes: [u8], often: [Often]) -> (std.bytes.Bytes, std.bytes.Bytes) fails { Error } {
+    let rows = p.docs.to_u64()
+    if rows < CLOSE_MINIMUM { return (std.bytes.Bytes.new(), std.bytes.Bytes.new()) }
+    let .Some(s) = p.view_words(bytes) else { return (std.bytes.Bytes.new(), std.bytes.Bytes.new()) }
+    let common = s.frequent(often)
+    let pairs = if rows < PAIR_MINIMUM { std.bytes.Bytes.new() } else { pair_lists(s, PAIR_MINIMUM, pair_room(rows), common) }
+    (pairs, if s.wants_close() { close_lists(s, common)? } else { std.bytes.Bytes.new() })
 }
 
 fn Segment.has_deletions(s: Segment) -> bool { s.dead.len() != 0 }
