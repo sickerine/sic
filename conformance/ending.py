@@ -154,7 +154,7 @@ def learns(folder):
     try:
         with open(f"{folder}/data/indexes/0/joining") as file:
             note = json.load(file)
-            return note["tries"] if 0 in note["now"] else 0
+            return note["tries"] if any(0 in group for group in note["now"]) else 0
     except FileNotFoundError:
         return 0
 

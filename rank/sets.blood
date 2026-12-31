@@ -204,10 +204,13 @@ fn bucketed<S: Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capac
     let before: Vec<Top> = []
     let counted = false
     // From a cold disk the other ways ask for what they read ahead. If a filter leaves too few it would go through every window for nothing.
-    let near = q.fields.is_none() && enough && !rare && x.sort == MOST_RULES && settings.fields.len() == 1 && x.k <= 1024 &&
-        x.position < x.exact && x.exact < MOST_RULES && x.position < x.words && !disk.missed() &&
+    // With several fields a word of two letters soon has a page of titles that start with it or a longer one.
+    let one = settings.fields.len() == 1
+    let near = q.fields.is_none() && enough && !rare && x.sort == MOST_RULES && x.k <= 1024 &&
+        x.position < x.exact && x.exact < MOST_RULES && x.position < x.words && !disk.missed() && (one || word.len() > 2 && x.titles(settings)) &&
         leaves(s, disk, disk.postings(word).df(), settings.maximum)
     let unstored = false
+    let titles: Option<Vec<Candidate>> = .None
     if q.fields.is_none() && enough && !rare {
         let first = x.opening(job, s, disk, settings, word, settings.maximum, .None, .None, near)
         if first.best.len() == x.k && first.count >= settings.maximum { return .Some(first.answer(job, settings, page)) }
@@ -215,6 +218,7 @@ fn bucketed<S: Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capac
         // A full page whose prefix ran out before the cap still needs a count of the other spellings.
         counted = first.best.len() == x.k && first.count != 0
         unstored = first.unstored
+        if first.titled { titles = .Some(first.best.clone()) }
         before.push(move first)
         let top = if unstored { Top {} } else { x.early(job, s, disk, settings, word, near) }
         if top.unstored { unstored = true }
@@ -223,13 +227,13 @@ fn bucketed<S: Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capac
         before.push(move top)
     }
     if near {
-        if unstored && x.k <= 64 {
+        if unstored && one && x.k <= 64 {
             let top = x.first(job, s, disk, settings, disk.postings(word), true)
             if settings.over(start) { return job.cut_word(s, disk, settings, q, parsed, move top, before) }
             if top.best.len() == x.k { return .Some(top.answer(job, settings, page)) }
             before.push(move top)
         }
-        let top = x.nearest(job, s, disk, settings, disk.postings(word), lists_of(disk, word, parsed.parts[0].prefix))
+        let top = x.nearest(job, s, disk, settings, disk.postings(word), lists_of(disk, word, parsed.parts[0].prefix), move titles)
         if settings.over(start) { return job.cut_word(s, disk, settings, q, parsed, move top, before) }
         if top.best.len() == x.k && top.count >= settings.maximum { return .Some(top.answer(job, settings, page)) }
         before.push(move top)
@@ -1060,13 +1064,15 @@ fn Plan.batch(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix
 
 // A join counts towards every word it covers. A document contributes
 // at most once per word even when several spellings or joins match it.
-fn Plan.frequencies(p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query) -> [u64; 10] {
+// Only the words with a bit in `asked` are counted.
+fn Plan.frequencies(p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query, asked: u64 = std.u64.MAX) -> [u64; 10] {
     let counts: [u64; 10] = [0; 10]
     let x = Slots.through(p)
     for n in 0..disk.windows() {
         x.next(n)
-        let members: Vec<Vec<u64>> = [x.term(p, disk, settings, q, t) for t in p.terms]
+        let members: Vec<Vec<u64>> = [if (asked >> t.first) & ((1 << t.size) - 1) == 0 { [] } else { x.term(p, disk, settings, q, t) } for t in p.terms]
         for i in 0..p.count {
+            if (asked >> i) & 1 == 0 { continue }
             let seen = Vec.filled<u64>(1024, 0)
             for j in 0..p.terms.len() {
                 if i < p.terms[j].first || i >= p.terms[j].first + p.terms[j].size { continue }
@@ -1075,6 +1081,33 @@ fn Plan.frequencies(p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Qu
             for bits in seen { counts[i] += bits.popcount() }
         }
     }
+    counts
+}
+
+/// Numbers in the same order as `frequencies`, for a plan with all its lists and no chosen fields. How long the lists are often tells it, so
+/// only the words for which it doesn't are counted.
+fn Plan.drop_order(p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query) -> [u64; 10] {
+    let least: [u64; 10] = [0; 10]
+    let most: [u64; 10] = [0; 10]
+    for t in p.terms {
+        let sure = 0u64
+        for f in t.forms {
+            if f.words.len() == 1 && f.words[0] != GAP && !f.derived(t) { sure = std.num.max(sure, p.cursors[f.words[0]].at_least(disk)) }
+        }
+        for i in t.first..t.first + t.size {
+            least[i] = std.num.max(least[i], sure)
+            most[i] += p.rarest(t)
+        }
+    }
+    let unclear = 0u64
+    for i in 0..p.count {
+        // A word in no document is left out first.
+        if least[i] == 0 && most[i] != 0 { unclear |= 1 << i }
+        for j in 0..i { if least[i] <= most[j] && least[j] <= most[i] { unclear |= (1 << i) | (1 << j) } }
+    }
+    if unclear == 0 { return most }
+    let counts = p.frequencies(disk, settings, q, unclear)
+    for i in 0..p.count { if (unclear >> i) & 1 == 0 { counts[i] = most[i] } }
     counts
 }
 
@@ -1287,6 +1320,8 @@ priv const FEW_A_WINDOW: u64 = 64
 const PART: u64 = 32768
 // Once the page is full, going through so many of the rarest word in a window is less than joining the lists of all words.
 const RARE: u64 = 128
+/// Where any word but the rarest can be left out, looking up so many of it in a window takes less than all paths through the whole window.
+const KEPT: u64 = 1024
 /// If no word is rare, every window's lists are joined in full. Looking up what a filter leaves takes less up to so many times the usual limit.
 priv const FILTERED: u64 = 16
 
@@ -1348,6 +1383,15 @@ fn Search.buckets<S: Source>(job: Search, s: S, disk: sic.index.Snapshot, settin
         return job.by_level(s, disk, settings, q, move suffix, apart)
     }
     let drivers = job.plan.drivers(disk, follows && (!facets || selection is .Filter(_)))
+    // The rarest word is never left out, whichever others are, so every match is in one of its lists.
+    if q.strategy == "frequency" && job.plan.count > 1 && q.fields.is_none() && !facets && seen.windows == 0 && seen.candidates.is_none() {
+        let some = job.plan.drivers(disk, true, .Some(disk.windows() * KEPT))
+        let pick = some.kept(job.plan, job.initial)
+        if pick != 0 {
+            some.least = [pick; 10]
+            drivers = move some
+        }
+    }
     // Then the levels have to do it in the end. A list to follow is still faster, and for facets everything is gone through anyway.
     // In chosen fields they'd check the places of every spelling, so there the walk is tried first, unless what it could tell apart can't
     // fill the page and the levels would have to do it after all.
@@ -1473,7 +1517,8 @@ fn Search.buckets<S: Source>(job: Search, s: S, disk: sic.index.Snapshot, settin
             continue
         }
         if !sparse.is_empty() && !filtered && !(selection is .All) {
-            if selection is .Filter(f) {
+            // Whichever words are left out, all of these have the one that's kept.
+            if selection is .Filter(f) && q.strategy != "frequency" {
                 job.plan.matching_ids(f, disk, sparse, members, last, mut allowed)
             } else { sparse_filter(s, sparse, mut allowed) }
         }

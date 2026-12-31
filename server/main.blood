@@ -74,7 +74,7 @@ priv const SPEAKERS: u64 = 4
 /// How many threads ask the disk for what searches say they'll read.
 priv const READERS: u64 = 4
 
-/// At least as many as the threads of which there's only one: those for the duties that `serve` lists first, the one that saves
+/// At least as many as the threads of which there's only one: those for the duties that `serve` lists together, the one that saves
 /// snapshots, and the one that starts all the others.
 priv const SINGLE: u64 = 16
 
@@ -150,20 +150,13 @@ priv fn serve(move options: Options, variables: std.sync.Shared<std.sys.EnvMap>,
     defer sic.tasks.Engine.close(move engine)
     let (every, greeting) = (options.snapshot_every, options.greeting()?)
     let app = std.sync.Shared.new(move App.new(move options, std.tasks.Tasks.width())?)
-    let quick = std.sync.Shared.with(app) { a => a.quick }
     defer std.sync.Shared.release_with(move app) { move a => App.close(move a) }
     let jobs = std.sync.Channel.unbounded<Job>()
     defer std.sync.Channel.release(move jobs)
     let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
     defer Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
-    // Until the pool has had something to do, each thread that waits looks up once a second.
-    let _ = std.tasks.run_workers(2) { _ => () }
-    let duties: Vec<Duty> = [.Work, .Join, .Settle, .Tell, .Host, .Hurry, .Log, .Batches, .Number, .Look]
-    for _ in 0..THREADS { duties.push(.Patient) }
-    for _ in 0..quick { duties.push(.Quick) }
-    for _ in 0..READERS { duties.push(.Ahead) }
-    for _ in 0..sic.tasks.CALLERS { duties.push(.Call) }
-    if every is .Some(n) { duties.push(.Save { every: n }) }
+    // One of each can answer the first request. The host brings the rest when a client arrives.
+    let duties: Vec<Duty> = [.Quick, .Patient]
     for l in listeners {
         let listener = l.borrow().raw_fd()
         if secure.len() > 0 {
@@ -172,22 +165,27 @@ priv fn serve(move options: Options, variables: std.sync.Shared<std.sys.EnvMap>,
             for _ in 0..SPEAKERS { duties.push(.Speak { listener }) }
         } else { duties.push(.Accept { listener }) }
     }
+    // Work left by the last process and scheduled work must go on even without clients.
+    for duty in [Duty.Work, .Join, .Settle, .Tell, .Host, .Hurry, .Log, .Batches, .Number, .Look] { duties.push(duty) }
+    for _ in 0..READERS { duties.push(.Ahead) }
+    for _ in 0..sic.tasks.CALLERS { duties.push(.Call) }
+    if every is .Some(n) { duties.push(.Save { every: n }) }
     // Said before any task is begun, for a breakdown in the first one is a reason to start again.
     tell_parent(READY)
     std.sync.Shared.with(app) { a => a.unasked.store(true, .SeqCst) }
     std.os.write_stderr(greeting)
     let encoder = std.sync.Shared.with(ending) { e => register_encoder(e.signals) }
     defer unregister_encoder(encoder)
+    // A signal after the first answer must give the engine time to stop in order.
+    std.sync.Shared.with(ending) { x => x.up.store(true, .SeqCst) }
     for duty in duties {
         let own = engine.share()
-        own.hurries = duty is .Quick || duty is .Patient
         let post = Post {
             app: app.share(), engine: move own, put: jobs.sink(), take: jobs.with_receiver({ r => r.share() }), variables: variables.share(), encoder, duty
             tls: if duty is .Speak { .. } { match try secure.swap_remove(0) { .Ok(t) => .Some(move t), .Err(_) => .None } } else { .None }
         }
         if start_thread(move post) is .Some(t) { threads.push_linear(move t) }
     }
-    std.sync.Shared.with(ending) { x => x.up.store(true, .SeqCst) }
     let ended = std.sync.Shared.with(ending) { x => supervise(x.signals) }
     // What was promised is on the disk, so there's nothing to wait for.
     engine.stop()
@@ -251,8 +249,25 @@ priv fn App.run(a: App, mut post: Post) needs { std.sys.Stdio, std.sys.Fs, std.s
     }
 }
 
-/// Gives each chat a thread as it comes. It doesn't return.
+/// A thread to help answer requests or to see to a chat.
+priv fn Post.helper(p: Post, duty: Duty, move talk: Option<Talk>) -> Post {
+    Post {
+        app: p.app.share(), engine: p.engine.share(), put: p.put.share(), take: p.take.share(), variables: p.variables.share(), encoder: p.encoder, duty, talk: move talk
+    }
+}
+
+/// Brings the rest of the threads for requests, then gives each chat a thread as it comes. It doesn't return.
 priv fn App.host(a: App, post: Post) needs { std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads, std.tasks.Tasks, std.Log } {
+    if !a.first.wait_cancel(.None) { return }
+    let helpers: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    defer Vec.drain_with(move helpers) { move t => std.sys.Thread.join(move t) }
+    for (duty, total) in [(Duty.Quick, a.quick), (.Patient, THREADS)] {
+        for _ in 1..total {
+            if start_thread(post.helper(duty, .None)) is .Some(t) { helpers.push_linear(move t) }
+        }
+    }
+    // Until the pool has had something to do, each thread that waits looks up once a second.
+    let _ = std.tasks.run_workers(2) { _ => () }
     let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
     defer Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
     while true {
@@ -263,9 +278,7 @@ priv fn App.host(a: App, post: Post) needs { std.sys.Stdio, std.sys.Fs, std.sys.
             if threads[k].is_finished() { if (try threads.swap_remove(k)) is .Ok(t) { std.sys.Thread.join(move t) } }
         }
         let socket = talk.socket
-        let next = Post {
-            app: post.app.share(), engine: post.engine.share(), put: post.put.share(), take: post.take.share(), variables: post.variables.share(), encoder: post.encoder, duty: .Talk, talk: .Some(move talk)
-        }
+        let next = post.helper(.Talk, .Some(move talk))
         if start_thread(move next) is .Some(t) { threads.push_linear(move t) } else {
             a.stand_up()
             a.hang_up(std.os.from_raw(socket))
@@ -276,6 +289,7 @@ priv fn App.host(a: App, post: Post) needs { std.sys.Stdio, std.sys.Fs, std.sys.
 priv fn start_thread(move post: Post) -> Option<std.sys.Thread<()>>
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads, std.tasks.Tasks, std.Log }
 {
+    post.engine.hurries = post.duty is .Quick || post.duty is .Patient
     let made = std.sys.Thread.spawn(move post, std.sys.Thread.Options {}, { move post => {
         // The thread takes the certificates out of its post, so it holds the app by itself.
         let app = post.app.share()
