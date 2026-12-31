@@ -220,3 +220,79 @@ priv fn snapshot_without(e: Engine, path: str, status: str) needs { std.sys.Fs, 
     assert !is_there(path)? && e.task(uid, Access {})?.contains("\"status\":\"$status\"")
     std.sys.Fs.write(path, whole) catch { x => fail from_io(x) }
 }
+
+test "a backup lets uploads finish and keeps the documents and queued tasks from before them" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for snapshot in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let options = Options { dir: "/db", snapshots: "/kept", dumps: "/kept" }
+            let n = 1 + rng.below(6)
+            let batch: u32 = 0
+            {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                send(e, "films", 1, "first")?
+                while e.step()? { }
+                if rng.below(2) == 0 { e.settle_index(0)? }
+                send(e, "films", 2, "waiting")?
+                let _ = e.enqueue(if snapshot { .Snapshot } else { .Dump }, .None)?
+                // Stop the archive writer after the capture, until even the index has gone.
+                Shared.with_mutex(e.busy) { mut b => b.saver = true }
+                assert e.step()?
+                batch = Shared.with_mutex(e.ledger.queue) { mut q => q.rows[2].batch }
+                assert e.task(2, Access {})?.contains("\"status\":\"processing\"")
+                for i in 0..n {
+                    send(e, "films", 3 + i, "later")?
+                    while e.step()? { }
+                    assert contents(e, "films")?.len() == i + 3
+                    if rng.below(2) == 0 { e.rewrite_log()? }
+                }
+                let _ = e.enqueue(.DropIndex { index: "films" }, .None)?
+                while e.step()? { }
+                assert e.entry("films").is_none()
+                assert e.batch(batch, Access {})?.contains("\"finishedAt\":null")
+                e.save_next()
+                while e.step()? { }
+                assert e.task(2, Access {})?.contains("\"status\":\"succeeded\"")
+            }
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            assert e.task(2, Access {})?.contains("\"batchUid\":$batch,")
+            assert !e.batch(batch, Access {})?.contains("\"finishedAt\":null")
+            assert e.entry("films").is_none()
+            let files = names_of("/kept")?
+            assert files.len() == 1
+            let file = "/kept/${files[0]}"
+            let old = Engine.open(if snapshot { Options { dir: "/old", snapshot: .Some(file) } } else { Options { dir: "/old", dump: .Some(file) } })?
+            defer Engine.close(move old)
+            assert contents(old, "films")?.map({ x => x.0.clone() }) == ["1"]
+            assert old.task(1, Access {})?.contains("\"status\":\"enqueued\"")
+            while old.step()? { }
+            assert contents(old, "films")?.map({ x => x.0.clone() }) == ["1", "2"]
+        }
+    }
+}
+
+test "canceling the backup while uploads run leaves the previous file in place" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db", snapshots: "/kept" })?
+        defer Engine.close(move e)
+        send(e, "films", 1, "first")?
+        while e.step()? { }
+        let _ = e.enqueue(.Snapshot, .None)?
+        while e.step()? { }
+        let before = std.sys.Fs.read("/kept/db.snapshot")?
+        Shared.with_mutex(e.busy) { mut b => b.saver = true }
+        let _ = e.enqueue(.Snapshot, .None)?
+        assert e.step()?
+        send(e, "films", 2, "second")?
+        assert e.step()?
+        let _ = e.cancel(Query { uids: .Some([2]) }, "?uids=2", Access {})?
+        assert !e.step()?
+        e.save_next()
+        while e.step()? { }
+        assert e.task(2, Access {})?.contains("\"status\":\"canceled\"")
+        assert contents(e, "films")?.len() == 2
+        assert std.sys.Fs.read("/kept/db.snapshot")? == before
+    }
+}
