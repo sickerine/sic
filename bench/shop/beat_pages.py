@@ -35,6 +35,9 @@ class Pages:
                 report.append([p.name,[(start,end,pages[start:end].count(1)) for start,end in zip([x//page for x in bounds],[x//page for x in bounds[1:-1]]+[n])]])
         self.event(where,report)
     def ask(self):
+        def reads():
+            return int(next(s.split()[1] for s in Path('/proc/thread-self/io').read_text().splitlines() if s.startswith('read_bytes:')))
+        was=reads()
         began=time.monotonic_ns();calls=size=0
         for p,bounds in self.segments:
             if not p.is_file():continue
@@ -43,7 +46,7 @@ class Pages:
                     n=min(bounds[1]-i,128*1024)
                     os.posix_fadvise(f.fileno(),i,n,os.POSIX_FADV_WILLNEED)
                     size+=n;calls+=1
-        self.event('ask',[began,calls,size])
+        self.event('ask',[began,calls,size,reads()-was])
     def time_it(self,origin,now,folder):
         def run():
             time.sleep(max(0,origin-now()-.25))

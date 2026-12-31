@@ -40,8 +40,7 @@ class TimedWatch(Watch):
     def look(self,files=False,*,pages=False):
         t=time.monotonic_ns()
         result=super().look(files,pages=pages)
-        if not pages:return result
-        with open(out+".watch","a") as f:
+        with open(out+(".watch" if pages else ".status"),"a") as f:
             print(t,time.monotonic_ns(),file=f)
         return result
 def step(kind, rate, questions, pages):
@@ -70,7 +69,7 @@ def step(kind, rate, questions, pages):
             p["seen"] = now() - origin; assert got == ([] if p["vanish"] else [p["id"]]), (p, got)
     import hashlib
     Path(out+".body-hash").write_text(hashlib.sha256(b"\n".join(files)).hexdigest())
-    if pages.mode=="natural":
+    if pages.mode=="natural" and "01-even" in out:
         import re,csv
         with open(out+".sizes","w") as z:
             writer=csv.writer(z)
@@ -164,16 +163,21 @@ def main():
     engine.stop()
     # All runs restart from copies of the same completed load, with identical file, offer and query sequences.
     from beat_pages import Pages
-    for mode in ["natural","before","beside"]:
-        dest=Path(store)/mode
+    first=None
+    plans=[(number,schedule,mode) for number in range(1,6)
+        for schedule in (("even","uneven") if number%2 else ("uneven","even"))
+        for mode in (("natural","beside") if number%2 else ("beside","natural"))]
+    for number,schedule,mode in plans:
+        label=f"{number:02}-{schedule}-{mode}"
+        dest=Path(store)/label
         dest.mkdir()
         shutil.copytree(Path(store)/"data",dest/"data")
         engine=make(name,str(dest))
         local=threading.local()
-        out=os.path.join(os.path.dirname(start_path),mode,"shop")
+        out=os.path.join(os.path.dirname(start_path),label,"shop")
         os.makedirs(os.path.dirname(out),exist_ok=True)
         os.environ["SIC_SHARE_END"]="0"
-        os.environ["UNEVEN"]="1"
+        os.environ["UNEVEN"]=str(int(schedule=="uneven"))
         pages=Pages(dest,mode,out)
         # Run the usual eviction once here, so it cannot discard advice issued before exec.
         assert engine.cold
@@ -182,10 +186,17 @@ def main():
         pages.event("cache_left",left)
         pages.observe("evicted")
         entered=time.monotonic_ns()
-        if mode=="before":pages.ask()
+        up=engine.up
+        first_answer=[]
+        def answering():
+            ok=up()
+            if ok and not first_answer:first_answer.append(time.monotonic_ns())
+            return ok
+        engine.up=answering
         start(engine)
         try:
-            pages.event("answer",[entered,engine.took])
+            pages.event("answer",[entered,engine.took,first_answer[0]])
+            assert not left
             for q in questions[-500:]:engine.search(client(),q)
             # Reload price changes from the immutable source before generating the second request stream.
             for k,v in changed.items():price[k]=v
@@ -204,9 +215,11 @@ def main():
         assert (Path(out).parent/"marks").stat().st_size>0
         import subprocess
         subprocess.run([sys.executable,str(Path(__file__).with_name("beat_report.py")),str(Path(out).parent)],check=True)
-        assert Path(out+".body-hash").read_text()==(Path(start_path).parent/"natural"/"shop.body-hash").read_text()
+        current=Path(out+".body-hash").read_text()
+        if first is None:first=current
+        assert first==current
         shutil.rmtree(dest)
-        say(complete=True,mode=mode,at=time.strftime("%F %T UTC",time.gmtime()))
+        say(complete=True,mode=label,at=time.strftime("%F %T UTC",time.gmtime()))
 def stop(*_):
     if engine.process and engine.process.poll() is None: os.killpg(engine.process.pid, signal.SIGKILL); engine.process.wait()
     os._exit(3)
