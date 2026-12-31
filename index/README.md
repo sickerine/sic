@@ -70,8 +70,7 @@ store. A snapshot and its segment views must stay together with any cursors made
   only for the new columns. See [recolumn.blood](recolumn.blood).
   If searchable fields drop out or another one comes first, [refield.blood](refield.blood) writes each segment's words
   once more from its lists, and no document is read. Any other order only matters to searches. With embedders or shapes,
-  or if a name such as `a.b` can also come from inside `a`, the writer reindexes, as then only the documents tell which
-  words fit before the position limit. It also does if there's too little memory for the words of the largest segment.
+  or too little memory for the words of the largest segment, the writer reindexes.
   `filterable` has legacy field names, `patterns` has attribute patterns from rules.
   Other settings and validation of settings belong to the caller.
 
