@@ -81,10 +81,12 @@ When both `title` and `abstract` are searchable, the reply includes this field.
 | PubMed | from left to right | `AND`, a phrase before a code | |
 | Scopus | `OR`, then `AND`, then `AND NOT` | `AND` | three words between |
 | Web of Science | `AND` | `AND` | three words between |
-| Embase | from left to right | `AND` | three words between |
+| Embase | from left to right | `AND` | two words between |
 | Cochrane Library | `AND` | `AND` | three words between |
 | EBSCO | `AND` | a phrase | three words between |
 | ACM Digital Library | `AND` | `OR` | |
+
+[Embase](https://www.elsevier.support/embase/answer/can-i-use-boolean-operators-wildcards-and-proximity-operators-in-embase) counts adjacent words as one apart. In a search read as Embase, `NEAR/1` becomes `NEAR/0` and `NEXT/1` becomes `PRE/0`. The note gives the conversion. Without the signs of another database, `NEAR/1` still allows one word between.
 
 The ACM Digital Library shows a search as `[[Abstract: heart] OR [All: lung]] AND [Publication Title: care]`. It doesn't say what goes first there, and guides disagree about words side by side, so a note says so where it matters.
 
