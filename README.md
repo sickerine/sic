@@ -21,12 +21,12 @@ A search engine written from scratch in [Blood](https://github.com/anomalyco/blo
 | most memory while loading | **14× less** | **2.1× less** |
 | on disk | **27× smaller** | **2.7× smaller** |
 | *paper pages a second, 64 clients* | *1 million* | *1 million* |
-| a paper by its ID | 3.3× fewer | **1.1× more** |
 | 20 papers by ID | **2.9× more** | **4.5× more** |
+| a paper, 20 others by ID and 20 similar | **3.2× more** | **1.1× more** |
+| the same with nothing in memory | **1.3× more** | **3.6× more** |
 | 20 similar papers | **3.2× more** | 1.4× fewer |
-| all three on one page | **3.2× more** | **1.1× more** |
-| nothing in memory: a paper by its ID | **1.7× more** | 1.4× fewer |
-| nothing in memory: all three | **1.3× more** | **3.6× more** |
+| a paper by its ID | 3.3× fewer | **1.1× more** |
+| a paper by its ID, nothing in memory | **1.7× more** | 1.4× fewer |
 
 <sub>[Titles](bench/load.md): sic c9d9038f, Meilisearch 1.60.1 and Elasticsearch 9.5.5, the size of the program from sic nightly.30. Papers: sic nightly.19 and Meilisearch 1.60.1 ([numbers](bench/meilisearch.md)), sic 129870fd and Elasticsearch 9.5.5 ([numbers](bench/elasticsearch.md#five-runs-in-turns)). Paper pages: sic nightly.31, Meilisearch 1.60.2 and Elasticsearch 9.5.5, the others tuned to find 95% of the similar papers, where sic finds 99.8% ([numbers](bench/pages.md)).</sub>
 <!-- end -->

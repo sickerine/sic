@@ -211,8 +211,8 @@ def short():
         rows = [r for r in papers_asked if (r["kind"], r["engine"], r["cold"], r["clients"]) == (kind, engine, cold, 64)]
         return statistics.median(r["rate"] for r in ([r for r in rows if r["tuned"]] or rows))
     out.append(["*paper pages a second, 64 clients*", *["*1 million*"] * 2])
-    for name, kind, cold in (("a paper by its ID", "paper", False), ("20 papers by ID", "references", False), ("20 similar papers", "similar", False),
-                             ("all three on one page", "page", False), ("nothing in memory: a paper by its ID", "paper", True), ("nothing in memory: all three", "page", True)):
+    for name, kind, cold in (("20 papers by ID", "references", False), ("a paper, 20 others by ID and 20 similar", "page", False), ("the same with nothing in memory", "page", True),
+                             ("20 similar papers", "similar", False), ("a paper by its ID", "paper", False), ("a paper by its ID, nothing in memory", "paper", True)):
         out.append([name, *(than(asked_for(kind, "sic", cold), asked_for(kind, e, cold), ("more", "fewer"), True) for e in engines)])
     return "\n\n".join([
         table(["sic against", *(ENGINES[e] for e in engines)], out),
