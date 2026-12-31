@@ -8,9 +8,9 @@ namespace sic.tasks
 //            with `PACKED` added if they're packed and u32 how long they're unpacked, the documents
 //   PAST     what TASK has but no documents, then u8 status, u32 canceled by, i64 started, i64 finished, u32 batch,
 //            text details, text error: a task that was over when this was written
-//   BATCH    u32 uid, i64 started, i64 finished, i64 first and last enqueued, u32 kinds, u8 statuses,
-//            u32 how many indexes, their texts, text effects as JSON, text shown, u32 how many
-//            entries, the entries
+//   BATCH    what it committed, as in COMMITS, u32 uid, i64 started, i64 finished, i64 first and last enqueued,
+//            u32 kinds, u8 statuses, u32 how many indexes, their texts, text effects as JSON, text shown,
+//            u32 how many entries, the entries
 //   With empty shown the batch failed as one. Instead of entries it has text strategy, text extra
 //   statistics, text error and the task uids as runs or bits. The tasks still have their own details and
 //   the names of their indexes, which can be too many as well.
@@ -149,9 +149,6 @@ linear struct Queue {
     refused: Vec<u32> = []
     /// Those of them that the batch has which is being done. Nothing of it may stay then, see `abandon`.
     withdrawn: Vec<u32> = []
-    /// As far as the log is read: the tasks that were written over, and whether that's so of what the next batch committed.
-    voided: Vec<u32> = []
-    undone: bool = false
     /// Set at the next change, then replaced.
     bell: Shared<std.sync.WaitFlag>
 }
@@ -271,7 +268,7 @@ fn Queue.take_back(mut q: Queue, sync: bool) needs { std.sys.Fs } fails { Error 
     if sync { q.log.sync()? }
 }
 
-/// Takes back all tasks that aren't safe, after the disk refused to make them so. If a batch has one of them, its end goes too.
+/// Takes back all tasks that aren't safe, after the disk refused to make them so. If a batch has one of them, its end doesn't count.
 fn Queue.refuse_unsafe(mut q: Queue) {
     let places: Vec<u64> = [x.0 for x in q.log.pending() if x.1 == TASK]
     if places.is_empty() { return }
@@ -279,9 +276,8 @@ fn Queue.refuse_unsafe(mut q: Queue) {
     q.refused.append_copy(uids)
     if q.doing is .Some(d) { for u in d.uids { if uids.contains(u) { q.withdrawn.push(u) } } }
     if !q.withdrawn.is_empty() && std.mem.take(mut q.ended) is .Some(_) {
-        places.append_move(q.log.pending_end())
         q.commits.awaiting.clear()
-        // The disk may have it nevertheless.
+        // A power cut can still bring back the tasks, and then it counts.
         q.log.left = true
     }
     q.log.void(places)
@@ -491,27 +487,22 @@ fn Queue.finish(mut q: Queue, endings: [Ending], effects: Effects, finished: i64
     if together {
         // Only after all_failed, so the one change there may be is the new index.
         batch.indexes = []
-        q.push_batch(mut b, batch, told, "")
+        q.push_batch(mut b, batch, told, "", q.commits.new)
         push_text(mut b, d.strategy)
         push_text(mut b, object_of(move known).encode())
         push_text(mut b, encoded_error(endings[0].error))
         push_uids(mut b, d.uids)
     } else {
         let amended: Vec<Ending> = q.amended(effects)?
-        q.push_batch(mut b, batch, told, q.shown(rows, details, d.strategy, true, object_of(move known)))
+        q.push_batch(mut b, batch, told, q.shown(rows, details, d.strategy, true, object_of(move known)), q.commits.new)
         b.push_u32_le((endings.len() + amended.len()).to_u32())
         for e in endings { push_entry(mut b, e, 0) }
         for e in amended { push_entry(mut b, e, AMENDED) }
     }
-    let before: u64 = q.log.end
-    q.log_commits(false)?
-    let at: u64 = q.append(b) catch { x => {
-        // The commits are written again at the next try.
-        q.log.rewind(before)
-        q.log.loose = true
-        q.commits.awaiting.clear()
-        fail x
-    } }
+    // The end itself may use what's kept for it.
+    let own: u64 = b.len() - std.bytes.load_u32_le(b, 1).to_u64()
+    let at: u64 = q.append(b, q.commits.keep().saturating_sub(own))?
+    let _ = q.commits.take(b, at)?
     (b, at)
 }
 
@@ -537,46 +528,26 @@ priv fn Queue.close_tasks(mut q: Queue, over: [u32]) {
     for u in over { if q.find(u) is .Some(i) { q.waiting[q.rows[i].kind.number()] -= 1 } }
 }
 
-/// Notes what a record was that the disk refused.
-priv fn Queue.take_void(mut q: Queue, record: [u8]) {
-    if record.len() < 2 { return }
-    match record[1] {
-        TASK => if record.len() > 5 { q.voided.push(std.bytes.load_u32_le(record, 2)) },
-        COMMITS => q.undone = true,
-        BATCH => {
-            q.undone = false
-            // What it committed may still be there, and isn't the next one's.
-            q.commits.awaiting.clear()
-        },
-        _ => {},
-    }
-}
-
 /// Takes in a record that the log has at `at`, as a start does, with what it changes of the catalog, and tells which tasks are
 /// over by that.
 fn Queue.take(mut q: Queue, mut c: Catalog, record: [u8], at: u64) -> Vec<u32> fails { Error } {
-    if record[0] == SAFE { return [] }
-    if record[0] == VOID {
-        q.take_void(record)
-        return []
-    }
+    if record[0] == SAFE || record[0] == VOID { return [] }
     if record[0] == TRIED {
         q.tried = tried_of(record)?
         return []
     }
-    if record[0] == BATCH && (q.undone || !q.voided.is_empty() && batch_uids(record, q.rows.len() + q.voided.len())?.any({ u => q.voided.contains(u) })) {
-        q.undone = false
-        q.commits.awaiting.clear()
+    // The disk has refused one of its tasks, so nothing of it counts. Those that are left are done again.
+    if record[0] == BATCH && !q.all_open(ended_in(record, at / HEAD)?) {
         return []
     }
-    if record[0] != COMMITS { q.undone = false }
-    // After a start the uid may be given to another.
-    if record[0] == TASK && !q.voided.is_empty() { q.voided.retain { u => u != std.bytes.load_u32_le(record, 1) } }
-    // What a batch committed counts only with the batch.
-    if record[0] == BATCH { q.commits.accept() } else { q.commits.awaiting.clear() }
     match record[0] {
-        COMMITS => q.commits.take(record, at)?,
+        COMMITS => {
+            if q.commits.take(record, at)? != record.len() { fail bad_record() }
+            q.commits.accept()
+        },
         BATCH => {
+            let _ = q.commits.take(record, at)?
+            q.commits.accept()
             let (effects, over) = q.take_batch(record, at)?
             c.apply_all(effects)
             return over
@@ -711,8 +682,9 @@ priv fn Queue.ending_text(q: Queue, r: Row) -> (str, str) needs { std.sys.Fs } f
     (f.text()?, f.text()?)
 }
 
-priv fn Queue.push_batch(q: Queue, mut b: std.bytes.Bytes, row: BatchRow, effects: str, shown: str) {
+priv fn Queue.push_batch(q: Queue, mut b: std.bytes.Bytes, row: BatchRow, effects: str, shown: str, commits: [(u32, std.bytes.Bytes)] = []) {
     b.push_byte(BATCH)
+    push_commits(mut b, commits)
     b.push_u32_le(row.uid)
     for t in [row.started, row.finished, row.first, row.last] { b.push_u64_le(t.to_u64()) }
     b.push_u32_le(row.kinds)
@@ -735,11 +707,16 @@ priv fn encoded(v: Option<std.json.Value>) -> str { match v { .Some(x) => x.enco
 
 priv fn encoded_error(e: Option<Error>) -> str { match e { .Some(x) => x.json(), .None => "" } }
 
-/// The tasks that a `BATCH` record is about, of which there are so many at most.
-priv fn batch_uids(record: [u8], tasks: u64) -> Vec<u32> fails { Error } {
+/// Whether all these tasks are there and not over.
+priv fn Queue.all_open(q: Queue, uids: [u32]) -> bool { uids.all({ u => match q.find(u) { .Some(i) => !q.rows[i].is_over(), .None => false } }) }
+
+/// The tasks that ended with a `BATCH` record, of which there are so many at most.
+priv fn ended_in(record: [u8], tasks: u64) -> Vec<u32> fails { Error } {
     let f = Fields.new(record)
+    let _ = f.byte()
+    f.skip_text()?
     // Its uid, four moments, and which kinds and statuses it has.
-    let _ = f.r.skip(1 + 4 + 4 * 8 + 4 + 1)
+    let _ = f.r.skip(4 + 4 * 8 + 4 + 1)
     for _ in 0..f.count(4)? { f.skip_text()? }
     f.skip_text()?
     let size: u32 = f.count(1)?
@@ -750,8 +727,10 @@ priv fn batch_uids(record: [u8], tasks: u64) -> Vec<u32> fails { Error } {
     }
     let out: Vec<u32> = []
     for _ in 0..f.count(17)? {
-        out.push(f.small())
-        let _ = (f.byte(), f.small())
+        let uid: u32 = f.small()
+        // One that was amended was over before.
+        if f.byte() < AMENDED { out.push(uid) }
+        let _ = f.small()
         f.skip_text()?
         f.skip_text()?
     }
@@ -763,6 +742,8 @@ priv fn batch_uids(record: [u8], tasks: u64) -> Vec<u32> fails { Error } {
 fn Queue.take_batch(mut q: Queue, record: [u8], at: u64) -> (Effects, Vec<u32>) fails { Error } {
     let f = Fields.new(record)
     let _ = f.byte()
+    // Those are for `Commits.take`.
+    f.skip_text()?
     let row = BatchRow { uid: f.small(), started: f.moment(), finished: f.moment(), first: f.moment(), last: f.moment(), kinds: f.small(), indexes: [] }
     row.statuses = f.byte()
     for _ in 0..f.count(4)? { row.indexes.push(q.place(f.text()?)) }
