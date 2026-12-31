@@ -15,7 +15,7 @@ loaded it first, for all builds that write this format: only the three newest st
    most pages that one thread waited for. Twice, and six times for kinds that seem worse. The replies have to be those of step 2's kind of search again.
 
 It says GOOD if the replies are the same, the load and each kind take at most 1% more instructions, each search at most 5%, and no kind reads more when
-cold. Else NOT GOOD and why, and it ends with 1. With 2 there's no answer. WORK/result.txt has at most 50 lines, WORK/result.json everything.
+cold. A few more rounds with the same bytes and waits are told but don't count. Else NOT GOOD and why, and it ends with 1. With 2 there's no answer. WORK/result.txt has at most 50 lines, WORK/result.json everything.
 After --minutes (80) it asks nothing new and says what's missing. The same command goes on after a stop.
 """
 import argparse, collections, glob, json, os, shutil, statistics, struct, subprocess, sys, tempfile, time
@@ -38,6 +38,9 @@ ROUNDS, MORE = 3, 6
 TURNS, SURE, AGREE = 2, 6, .9
 # Name, title, unit, and from what on it's worse: this much, and this many percent.
 COLD = (("bytes", "MB", 1e6, .05, 3), ("rounds", "rounds", 1, 1, 8), ("in_a_row", "waits", 1, 1, 8))
+# Rounds also depend on when the disk answers and on where the small files happen to lie, which stays the same for a whole run: one run had 23% more in all of its
+# turns, with the same bytes and waits, and another run of the same programs none. So more rounds alone count only from this on.
+ALONE = 1.5
 LINES, WIDE = 50, 170
 
 
@@ -204,7 +207,7 @@ def cold(work, places, servers, asked, each, until, state):
 
         whole = turns(range(TURNS), chosen)
         if whole:
-            again = [n for n in chosen if asked[n][0] in worse_cold(state, asked, 0)]
+            again = [n for n in chosen if any(asked[n][0] in some for some in worse_cold(state, asked, 0))]
             whole = turns(range(TURNS, SURE), again)
         state["cold_whole"] = whole
     finally:
@@ -226,8 +229,8 @@ def cold_kinds(state, asked):
 
 
 def worse_cold(state, asked, agree=AGREE):
-    """The kinds that read more, with the middle of both sides."""
-    found = {}
+    """The kinds that read more, with the middle of both sides, and apart from them those with a few more rounds and nothing else."""
+    found, few = collections.defaultdict(list), set()
     for kind, name, (was, now) in cold_kinds(state, asked):
         _, title, unit, least, percent = next(c for c in COLD if c[0] == name)
         if not was or not now:
@@ -235,8 +238,10 @@ def worse_cold(state, asked, agree=AGREE):
         a, b = statistics.mean(was) / unit, statistics.mean(now) / unit
         above = statistics.mean((y > x) + (y == x) / 2 for x in was for y in now)
         if b - a > least and b > a * (1 + percent / 100) and above >= agree:
-            found.setdefault(kind, []).append(f"{title} {a:.3g} -> {b:.3g}")
-    return found
+            found[kind].append(f"{title} {a:.3g} -> {b:.3g}")
+            if name == "rounds" and b < a * ALONE:
+                few.add(kind)
+    return tuple({kind: what for kind, what in found.items() if (kind in few and len(what) == 1) == apart} for apart in (False, True))
 
 
 def told(state, pair, names):
@@ -270,7 +275,7 @@ def told(state, pair, names):
         why.append(f"{len(dearer)} kinds over {KIND}%")
     if apart := [n for n, c in single.items() if c > SINGLE]:
         why.append(f"{len(apart)} searches over {SINGLE}%")
-    worse = worse_cold(state, asked) if runs else {}
+    worse, few = worse_cold(state, asked) if runs else ({}, {})
     if worse:
         why.append(f"{len(worse)} kinds read more when cold")
     missing = [] if state.get("cold_whole") else ["cold searches not all asked, time was up"]
@@ -300,6 +305,8 @@ def told(state, pair, names):
         out += ["", f"cold, {len(state['cold_searches'])} searches, a search on average: {', '.join(parts)}"
                 + (f"; rounds unknown for {unknown} kinds, as others used the disk" if unknown else "")]
         out += [f"  {kind}: {', '.join(what)}" for kind, what in list(worse.items())[:10]] or ["  no kind reads more"]
+        if few:
+            out.append(f"  only more rounds, by less than {ALONE - 1:.0%}, which can be the disk's doing and doesn't count: " + "; ".join(f"{kind} {what[0][7:]}" for kind, what in few.items()))
     out += [f"MISSING: {what}" for what in missing if why]
     return [line[:WIDE] for line in out][:LINES], bool(why), bool(missing)
 
