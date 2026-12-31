@@ -134,7 +134,8 @@ fn bucketed<S: Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capac
             !apart && !settings.limits(q) && !settings.typos && !settings.prefix && !settings.by_attribute &&
             order.view_of() == ["typo", "proximity", "attributeRank", "wordPosition", "exactness", "exactWords"] && Source.selection(s) is .All
         if settings.over(start) || (!all && q.strategy != "last") ||
-            !p.settled(s, disk, settings, k, start, mut counts, mut seen, capacity, all, count_rest, q.fields, q.again) {
+            !p.settled(s, disk, settings, k, start, mut counts, mut seen, capacity, all, count_rest, q.fields, q.again,
+                !early && !all && !q.again && q.fields.is_none() && q.sort.is_empty() && Source.selection(s) is .All) {
             if early { return .None }
             // The sparse and dense walks below can check edits separately when the first word leads.
             if settings.limits_typos() && (q.strategy != "last" || q.fields.is_some() || k == 0 || !(Source.selection(s) is .All) || settings.over(start)) { return .None }
@@ -521,14 +522,21 @@ priv fn Plan.rows_until(p: Plan, slot: u64, disk: sic.index.Snapshot, w: sic.ind
 // each joined term allows at most one edit in addition to its join cost.
 // With trailing drops, the first word can fill the capped total on
 // its own. With every word required, only the intersection counts.
-fn Plan.settled<S: Source>(mut p: Plan, s: S, disk: sic.index.Snapshot, settings: Settings, k: u64, start: u64, mut counts: Counts, mut seen: Intersections, capacity: u64, all: bool, count_rest: bool = false, fields: Option<Vec<u16>> = .None, again: bool = false) -> bool {
+fn Plan.settled<S: Source>(mut p: Plan, s: S, disk: sic.index.Snapshot, settings: Settings, k: u64, start: u64, mut counts: Counts, mut seen: Intersections, capacity: u64, all: bool, count_rest: bool = false, fields: Option<Vec<u16>> = .None, again: bool = false, completions: bool = false) -> bool {
     let required = if all { settings.maximum } else { k }
     let words: Vec<u64> = []
     for i in 0..p.terms.len() {
         if p.terms[i].size != 1 { continue }
         if required == 0 && i != 0 { break }
         let minimum = if i == 0 { settings.maximum } else { required }
-        if !disk.reaches(p.terms[i].parts[0], minimum) { return false }
+        let word = p.terms[i].parts[0]
+        if !disk.reaches(word, minimum) {
+            // Completions also cost zero. Once the first word proves the cap,
+            // try up to two intersections to prove the page. With a short first
+            // list, looking up its rows beats opening a broad prefix twice.
+            if !completions || !settings.typos || i == 0 || !p.terms[i].prefix || p.count > 3 || disk.missed() { return false }
+            if word.len() < 4 && disk.at_most(p.terms[0].parts[0]) <= most_asked(disk, 1) { return false }
+        }
         words.push(i)
     }
     for i in words {
@@ -862,28 +870,45 @@ priv fn edited(cursor: sic.index.Postings, disk: sic.index.Snapshot, w: sic.inde
     bits
 }
 
+// Read the old union once. A hit already in it matched at a lower cost or at this one.
+priv fn merge_spellings(mut any: [u64], mut edits: Vec<u64>, hits: [u64]) {
+    if edits.is_empty() { edits = Vec.filled<u64>(hits.len, 0) }
+    for j in 0..hits.len {
+        let old = any[j]
+        edits[j] |= hits[j] & ~old
+        any[j] = old | hits[j]
+    }
+}
+
 // One membership set per term. A split's two halves must also be adjacent.
 fn Term.members(t: Term, ids: [u32], p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, slots: [Vec<u64>], earlier: [Membership], later: [Membership] = [], tolerant: Option<Vec<u16>> = .None, within: [u64] = []) -> Membership {
     let width = mask_width(ids)
-    let result = Membership { any: Vec.filled<u64>(width, 0) }
+    let result = Membership { any: [] }
     for f in t.forms {
         let i = f.words[0]
-        if f.edits == 1 && result.one.is_empty() { result.one = Vec.filled<u64>(width, 0) }
-        if f.edits == 2 && result.two.is_empty() { result.two = Vec.filled<u64>(width, 0) }
         if !f.phrase || f.words.len() == 1 {
             // Forms are in edit order. Every bit enters at its cheapest cost.
             let restricted: Vec<u64> = []
             if tolerant is .Some(fields) && f.derived(t) { restricted = edited(p.cursors[i], disk, w, ids, fields, within) }
             let hits = if restricted.is_empty() { slots[i][..width] } else { restricted.view_of() }
-            // Most misspellings are in none of a window's documents.
-            let some = 0u64
-            for x in hits { some |= x }
-            if some == 0 { continue }
-            if f.edits == 1 { for j in 0..width { result.one[j] |= hits[j] & ~result.any[j] } }
-            if f.edits == 2 { for j in 0..width { result.two[j] |= hits[j] & ~result.any[j] } }
-            for j in 0..width { result.any[j] |= hits[j] }
+            // A full window spans 65,536 rows. An empty alternative is common
+            // after field selection, and a scan costs less than updating two sets.
+            if ids.is_empty() && !result.any.is_empty() {
+                let some = 0u64
+                for x in hits { some |= x }
+                if some == 0 { continue }
+            }
+            if result.any.is_empty() {
+                result.any = hits.to_vec()
+                if f.edits == 1 { result.one = hits.to_vec() }
+                if f.edits == 2 { result.two = hits.to_vec() }
+            } else if f.edits == 0 { unite(mut result.any, hits) }
+            else if f.edits == 1 { merge_spellings(mut result.any, mut result.one, hits) }
+            else { merge_spellings(mut result.any, mut result.two, hits) }
             continue
         }
+        if result.any.is_empty() { result.any = Vec.filled<u64>(width, 0) }
+        if result.one.is_empty() { result.one = Vec.filled<u64>(width, 0) }
         let other = f.words[1]
         let some = Vec.filled<u64>(width, 0)
         let found = 0u64
@@ -918,6 +943,7 @@ fn Term.members(t: Term, ids: [u32], p: Plan, disk: sic.index.Snapshot, w: sic.i
             true
         }
     }
+    if result.any.is_empty() { result.any = Vec.filled<u64>(width, 0) }
     result
 }
 
