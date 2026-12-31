@@ -78,7 +78,8 @@ The big shop has two million products and 10,000 changes a second, for ten minut
 - **Memory:** 32 GB. Each engine is meant to have 8 GB, by its own setting: sic and Meilisearch may use two thirds of it for indexing, Elasticsearch half of it for its heap. Where control groups can be made they also hold it to that.
 - **Used:** while an engine runs, the summary's figures for memory, disk, the machine's load, and what else ran on its cores are looked at each second, or less often if looking takes long.
 - **A round counts** if every engine came to the end of its run or fell behind by the rule, everything that was read back is right, the clients used under 80% of their cores, and others took under 5% of the time of its cores in each run. The summary says so for each round. `race` ends with 0 only if all of them count.
-- **After a stop** the same command goes on after the last finished run.
+- **After a stop** the same command goes on after the last finished run. With `--whole-rounds` all engines run a round again that was stopped in the middle, and what it had is kept in `thrown-away.jsonl`.
+- **`--times`** keeps when each search and each looked-for change was due, how long it took, and the bytes the engine read from the disk by second. So a moment at which something else disturbed the machine can be found.
 
 Each kind of change by itself, at 2,000 a second:
 

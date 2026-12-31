@@ -300,20 +300,6 @@ def start(engine):
     os.sched_setaffinity(0, clients)
 
 
-def written(engine):
-    """Bytes its processes had written to the disk, less those of files removed before."""
-    total = 0
-    for pid in engine.group.processes():
-        try:
-            x = dict(line.split(": ") for line in open(f"/proc/{pid}/io").read().splitlines())
-            total += int(x["write_bytes"]) - int(x["cancelled_write_bytes"])
-        except PermissionError:
-            raise SystemExit("may not read what the engine writes: run as root with all rights, or as the same user as the engine")
-        except OSError:
-            pass
-    return total
-
-
 def quiet(engine, most=20):
     """Waits until its processes together take less than a fifth of a core for three seconds, and returns when that began. Elasticsearch
     never takes much less than a tenth as long as it looks for changes ten times a second."""
@@ -341,7 +327,7 @@ def idle_tasks(engine, me, seconds, begin, out):
 def tasks_alone(engine, a):
     engine.wait(engine.http.ask("POST", "/indexes", {"uid": "empty", "primaryKey": "id"}))
     quiet(engine)
-    begin, out, cpu, b = now() + 0.3, mp.Queue(), engine.group.cpu(), written(engine)
+    begin, out, cpu, b = now() + 0.3, mp.Queue(), engine.group.cpu(), machine.written(engine.group)
     jobs = [mp.Process(target=idle_tasks, args=(engine, i, a.seconds, begin, out)) for i in range(a.senders)]
     [j.start() for j in jobs]
     n = sum(out.get() for _ in jobs)
@@ -349,7 +335,7 @@ def tasks_alone(engine, a):
     while engine.waiting(engine.http):
         time.sleep(0.002)
     took, cpu = now() - begin, engine.group.cpu() - cpu
-    return {"tasks": n, "a second": round(n / took), "cpu us each": round(cpu / n * 1e6), "bytes each": round((written(engine) - b) / n)}
+    return {"tasks": n, "a second": round(n / took), "cpu us each": round(cpu / n * 1e6), "bytes each": round((machine.written(engine.group) - b) / n)}
 
 
 def shares(times):
@@ -592,13 +578,15 @@ def phase(engine, a, table, products, questions, seconds, kind="mix", rate=None,
         client("s", searcher, engine, i, a, questions, begin, seconds, stop, out["s"])
     if probe:
         client("p", prober, engine, a, table, products, kind, begin, seconds, stop, out["p"])
-    cpu, b, http = engine.group.cpu(), written(engine), Http(engine.port, engine.headers)
+    cpu, b, http = engine.group.cpu(), machine.written(engine.group), Http(engine.port, engine.headers)
     for _, j in jobs:
         j.start()
-    behind, result, minutes = [], {}, []
+    behind, result, minutes, reads, clock = [], {}, [], [], time.time() - now() + begin
     wait_until(begin)
     while updates and now() < begin + seconds:
         time.sleep(1)
+        if a.times:
+            reads.append((round(now() - begin, 2), machine.loaded(engine.group)))
         if not memory and now() > begin + seconds * 0.8:
             memory = held_by([mp.current_process(), *(j for _, j in jobs)])
         # Changes that were due but aren't done.
@@ -608,7 +596,7 @@ def phase(engine, a, table, products, questions, seconds, kind="mix", rate=None,
             engine.group.look()
             of = behind[-round(MINUTE):]
             waited.append(sum(of) / len(of))
-            minutes.append({"behind": max(of), "behind on average": round(waited[-1]), "cpu": round(engine.group.cpu() - cpu), "written": written(engine) - b,
+            minutes.append({"behind": max(of), "behind on average": round(waited[-1]), "cpu": round(engine.group.cpu() - cpu), "written": machine.written(engine.group) - b,
                             "disk": sum(machine.sizes(engine.files()).values())})
             if ruled and falls_behind(waited, rate):
                 ended = now()
@@ -651,10 +639,10 @@ def phase(engine, a, table, products, questions, seconds, kind="mix", rate=None,
         result["answered"] = shares([x for _, late in got["u"] for x in late])
         for last, _ in got["u"]:
             table.update(last)
-    result["cpu until done"], result["written until done"] = round(engine.group.cpu() - cpu, 2), written(engine) - b
+    result["cpu until done"], result["written until done"] = round(engine.group.cpu() - cpu, 2), machine.written(engine.group) - b
     if updates and not searches:
         quiet(engine)
-        result["cpu"], result["written"] = round(engine.group.cpu() - cpu, 2), written(engine) - b
+        result["cpu"], result["written"] = round(engine.group.cpu() - cpu, 2), machine.written(engine.group) - b
     if searches:
         all = {}
         for took, _ in got["s"]:
@@ -673,6 +661,11 @@ def phase(engine, a, table, products, questions, seconds, kind="mix", rate=None,
             m["visible"] = shares([x for at_, x, _ in took if at_ // MINUTE == i])
     if minutes:
         result["minute by minute"] = minutes
+    if a.times:
+        # When each was due, in seconds since the part began, and the milliseconds it took.
+        short = lambda some: sorted((round(at_, 2), round(x * 1000, 2)) for at_, x in some)
+        result["times"] = {"began": round(clock, 2), "read": reads, "searches": short(x for t in all.values() for x in t) if searches else [],
+                           "visible": short((at_, x) for at_, x, _ in took) if probe else []}
     print(f"{now() - begin:.0f} s: {rate or 'most'} changes a second, {result.get('changes', 0)} made", file=sys.stderr, flush=True)
     return result
 
@@ -827,6 +820,7 @@ def main():
     x.add_argument("--most", type=float, help="seconds of looking for the most changes a second, if not --seconds")
     x.add_argument("--alone", type=float, help="seconds of searches without changes, if not --seconds")
     x.add_argument("--parts", nargs="*", default=["searches", "most", "both"]), x.add_argument("--seed", type=int, default=1)
+    x.add_argument("--times", action="store_true", help="keep when each search and each change that was looked for was due and how long it took, and the bytes read from the disk by second")
     x.add_argument("--changed", help="a file that keeps what the store has now, for a further run on it")
     a = p.parse_args()
     a.go(a)
