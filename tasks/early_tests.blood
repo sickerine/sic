@@ -1,0 +1,403 @@
+namespace sic.tasks
+
+// A batch may begin on documents before their task is safe, and searches see them then. What's promised is only told once it is,
+// and nothing may be left of a task that the disk refused.
+
+priv linear struct Client { engine: Engine, gate: Shared<Mutex<Gate>>, work: Work, documents: Vec<u8> }
+
+/// Sends one task and notes what becomes of it. If it's refused, nothing of it may be found from that moment on.
+priv fn Client.run(move c: Client) needs { std.sys.Fs, std.sys.Clock } {
+    let Client { engine, gate, work, documents } = move c
+    provide { Gated(gate) } {
+        let end: std.Result<str, Error> = try engine.enqueue(work, .None, documents)
+        let left: str = if end is .Err(_) { films(engine) catch { _ => "unreadable" } } else { "safe" }
+        Shared.with_mutex(gate) { mut g => if end is .Ok(_) { g.safe.push(left) } else { g.refused.push(left) } }
+    }
+    Engine.close(move engine)
+    Shared.release_mutex(move gate)
+}
+
+/// Looks at what searches find while the worker has a task whose sync is held up, lets that go, and stops the worker.
+priv linear struct Watcher { engine: Engine, gate: Shared<Mutex<Gate>>, before: str, refused: bool, stopped: bool, fault: Shared<Mutex<str>> }
+
+priv fn Watcher.run(move w: Watcher) needs { std.sys.Fs, std.sys.Clock } {
+    let Watcher { engine, gate, before, refused, stopped, fault } = move w
+    let why: str = watch(engine, gate, before, refused, stopped)
+    Shared.with_mutex(fault) { mut f => f = why }
+    Shared.with_mutex(gate) { mut g => { g.fails = 0; g.open = std.u64.MAX } }
+    engine.stop()
+    Engine.close(move engine)
+    Shared.release_mutex(move gate)
+    Shared.release_mutex(move fault)
+}
+
+/// What's wrong, or nothing.
+priv fn watch(e: Engine, gate: Shared<Mutex<Gate>>, before: str, refused: bool, stopped: bool) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if !comes({ => (try films(e)) is .Ok(now) && now != before }) { return "nobody finds it before it's safe" }
+    std.sys.Clock.sleep(std.time.millis(10))
+    if Shared.with_mutex(gate, { mut g => g.safe.len() + g.refused.len() > 0 }) { return "the sender was told before the sync" }
+    let uid: u32 = e.next_uid() - 1
+    if !((try e.task(uid, Access {})) is .Ok(t) && t.contains("\"status\":\"processing\"")) { return "the task isn't being done" }
+    let after: str = films(e) catch { x => return x.message }
+    if stopped { e.stop() }
+    // A sync is tried twice before the disk is taken to have refused.
+    Shared.with_mutex(gate) { mut g =>
+        if refused { g.fails = 1; g.most = 2 }
+        g.open += 1
+    }
+    if refused {
+        if !comes({ => Shared.with_mutex(gate) { mut g => g.begun > g.open } }) { return "the sync isn't tried again" }
+        Shared.with_mutex(gate) { mut g => g.open += 1 }
+        if !comes({ => e.ledger.is_withdrawn() || Shared.with_mutex(gate) { mut g => !g.refused.is_empty() } }) { return "nobody learns that it was refused" }
+    }
+    Shared.with_mutex(gate) { mut g => { g.fails = 0; g.open = std.u64.MAX } }
+    if !comes({ => Shared.with_mutex(gate) { mut g => g.safe.len() + g.refused.len() == 1 } }) { return "the sender is never told" }
+    let (safe, not): (Vec<str>, Vec<str>) = Shared.with_mutex(gate) { mut g => (g.safe.clone(), g.refused.clone()) }
+    if safe.is_empty() != refused { return "the sender was told the wrong thing" }
+    if refused && not != [before.clone()] { return "it's still found when the sender hears that it was refused" }
+    if !refused && !stopped && !comes({ => (try e.task(uid, Access {})) is .Ok(t) && t.contains("\"status\":\"succeeded\"") }) { return "the task doesn't end" }
+    let now: str = films(e) catch { x => return x.message }
+    if now != (if refused { before.clone() } else { after }) { return "searches find something else at the end: $now" }
+    if refused && !comes({ => Shared.with_mutex(e.ledger.queue) { mut q => q.open.is_empty() } }) { return "the refused task is still there" }
+    ""
+}
+
+/// All documents of the index `films`, in the order of what they say.
+priv fn films(e: Engine) -> str needs { std.sys.Fs } fails { Error } {
+    let all: Vec<str> = all_texts(e, "films")?
+    all.sort()
+    "$all"
+}
+
+priv fn add(uid: str, line: str) -> (Work, Vec<u8>) { (.Add { index: uid.clone(), file: "", count: 1, primary: .None, partial: false, create: true, new_index: true }, std.bytes.of_str("$line\n")) }
+
+/// What isn't about documents by their ids in an index that's there. None of it may begin before it's safe.
+priv fn others() -> Vec<Work> {
+    [
+        add("books", "{\"id\":1}").0,
+        .DeleteBy { index: "films", filter: text("id = 1") },
+        .Clear { index: "films" },
+        .Configure { index: "films", settings: object_of([("searchableAttributes", texts(["text"]))]), reset: false, new_index: true },
+        .CreateIndex { index: "books", primary: .None },
+        .UpdateIndex { index: "films", primary: .None, name: .Some("movies") },
+        .DropIndex { index: "films" },
+        .Swap { swaps: [Exchange { a: "films", b: "songs" }] },
+        .Dump,
+        .Snapshot,
+    ]
+}
+
+test "documents are found before their task is safe, whoever sent them is told only then, and if the disk refuses they're gone by that time" {
+    // What's sent, whether the disk refuses it, and whether the server is stopped meanwhile.
+    for way in 0..3 { for refused in [false, true] { for stopped in [false, true] {
+        let gate: Shared<Mutex<Gate>> = Shared.new_mutex(Gate {})
+        defer Shared.release_mutex(move gate)
+        provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move dir) }
+            let e = Engine.open(Options { dir: dir.join("db")? })?
+            defer Engine.close(move e)
+            for i in 0..2 { send(e, "films", i, "old")? }
+            while e.step()? { }
+            let before: str = films(e)?
+            let (work, documents): (Work, Vec<u8>) = match way {
+                0 => add("films", "{\"id\":1,\"text\":\"new\"}"),
+                1 => add("films", "{\"id\":7,\"text\":\"new\"}"),
+                _ => (.Delete { index: "films", keys: ["1"] }, []),
+            }
+            let fault: Shared<Mutex<str>> = Shared.new_mutex("the watcher didn't run")
+            defer Shared.release_mutex(move fault)
+            {
+                let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+                defer Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+                Shared.with_mutex(gate) { mut g => g.open = g.begun }
+                launch(e, gate, work, documents, mut threads)
+                assert comes({ => Shared.with_mutex(gate) { mut g => g.begun > g.open } })
+                match move std.sys.Thread.spawn(Watcher { engine: e.share(), gate: gate.share(), before: before.clone(), refused, stopped, fault: fault.share() }, std.sys.Thread.Options {}, { move w => Watcher.run(move w) }) {
+                    .Ok(t) => threads.push_linear(move t),
+                    .Err(x) => {
+                        let std.sys.Thread.SpawnError { arg, .. } = move x
+                        let Watcher { engine, gate: g, fault: f, .. } = move arg
+                        Engine.close(move engine)
+                        Shared.release_mutex(move g)
+                        Shared.release_mutex(move f)
+                        std.test.fail_msg("no thread")
+                    },
+                }
+                provide { Gated(gate) } { e.work { _ => true } }
+            }
+            let why: str = Shared.with_mutex(fault) { mut f => f.clone() }
+            if why != "" { std.test.fail_msg("way $way, refused $refused, stopped $stopped: $why") }
+        }
+    } } }
+}
+
+/// Starts a client on a thread of its own.
+priv fn launch(e: Engine, gate: Shared<Mutex<Gate>>, work: Work, documents: Vec<u8>, mut all: Vec<std.sys.Thread<()>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, std.test.Asserts } {
+    match move std.sys.Thread.spawn(Client { engine: e.share(), gate: gate.share(), work: work.clone(), documents: documents.clone() }, std.sys.Thread.Options {}, { move c => Client.run(move c) }) {
+        .Ok(t) => all.push_linear(move t),
+        .Err(x) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move x
+            let Client { engine, gate: g, .. } = move arg
+            Engine.close(move engine)
+            Shared.release_mutex(move g)
+            std.test.fail_msg("no thread")
+        },
+    }
+}
+
+test "nothing but documents by their ids, in an index without embedders, begins before its task is safe" {
+    let all: Vec<(Work, Vec<u8>, bool)> = [(w.clone(), [], false) for w in others()]
+    all[0].1 = std.bytes.of_str("{\"id\":1}\n")
+    let (work, documents) = add("films", "{\"id\":1,\"text\":\"new\"}")
+    // The last one shows that the test would notice.
+    for embeds in [true, false] { all.push((work.clone(), documents.clone(), embeds)) }
+    for i in 0..all.len() {
+        let gate: Shared<Mutex<Gate>> = Shared.new_mutex(Gate {})
+        defer Shared.release_mutex(move gate)
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/data/db" })?
+            defer Engine.close(move e)
+            for uid in ["films", "songs"] { send(e, uid, 1, "old")? }
+            let settings: Vec<(str, std.json.Value)> = [("filterableAttributes", texts(["id"]))]
+            if all[i].2 { settings.push(("embedders", object_of([("own", object_of([("source", text("userProvided")), ("dimensions", number(2))]))]))) }
+            let _ = e.enqueue(.Configure { index: "films", settings: object_of(move settings), reset: false, new_index: true }, .None)?
+            while e.step()? { }
+            let batches: u32 = Shared.with_mutex(e.ledger.queue) { mut q => q.next_batch() }
+            let pledge: Pledge = e.propose(all[i].0, .None, all[i].1)?.0
+            Shared.with_mutex(gate) { mut g => { g.fails = 1; g.most = 2 } }
+            let done = provide { Gated(gate) } { try e.step() }
+            Shared.with_mutex(gate) { mut g => g.fails = 0 }
+            // One that began was taken back. The others were never begun, for the wait for their sync failed.
+            if done is .Ok(_) != (i == all.len() - 1) { std.test.fail_msg("work $i: ${done is .Ok(_)}") }
+            assert Shared.with_mutex(e.ledger.queue) { mut q => q.next_batch() == batches && q.open.is_empty() }
+            assert (try e.confirm(pledge)) is .Err(_)
+            assert !e.step()?
+        }
+    }
+}
+
+/// The disk refuses the tasks that aren't safe yet when a batch gives its next file a name. `left` counts them down.
+priv layer WhileNaming(ledger: Shared<Mutex<Ledger>>, gate: Shared<Mutex<Gate>>, left: Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let now: bool = std.path.OsPath.display_safe(to).contains("/indexes/") && Shared.with_mutex(left) { mut n =>
+            n = n.saturating_sub(1)
+            n == 0
+        }
+        if now {
+            Shared.with_mutex(left) { mut n => n = std.u64.MAX }
+            Shared.with_mutex(ledger) { mut l => refuse_all(l, gate) }
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+/// Has the disk refuse every task that isn't safe.
+priv fn refuse_all(l: Ledger, gate: Shared<Mutex<Gate>>) needs { std.sys.Fs, std.sys.Clock } {
+    Shared.with_mutex(gate) { mut g => { g.fails = 1; g.most = 2; g.row = 0 } }
+    provide { Gated(gate) } { let _ = try l.settle(written(l)) }
+    Shared.with_mutex(gate) { mut g => g.fails = 0 }
+}
+
+/// What the uploads that were accepted leave of the documents, done one after the other in the plainest way.
+priv fn plainly(ops: [(u64, Option<str>)]) -> str {
+    let all: std.OrderedMap<u64, str> = std.OrderedMap.new()
+    for (id, word) in ops { if word is .Some(w) { all.insert(id, "{\"id\":$id,\"text\":\"$w\"}") } else { let _ = all.remove(id) } }
+    let out: Vec<str> = [v.clone() for (_, v) in all.entries()]
+    out.sort()
+    "$out"
+}
+
+test "whatever the disk refuses and whenever, what was accepted is found and nothing else, also after a power cut" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let (accepted, denied, early): (u64, u64, u64) = (0, 0, 0)
+    for _ in 0..12 {
+        let gate: Shared<Mutex<Gate>> = Shared.new_mutex(Gate { dice: rng.next() | 1 })
+        defer Shared.release_mutex(move gate)
+        let left: Shared<Mutex<u64>> = Shared.new_mutex(std.u64.MAX)
+        defer Shared.release_mutex(move left)
+        let disk: Shared<Mutex<sic.index.Illness>> = sic.index.Illness.new(rng.below(3))
+        defer Shared.release_mutex(move disk)
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let options = Options { dir: "/data" }
+            // What was accepted, in the order of the tasks.
+            let done: Vec<(u64, Option<str>)> = []
+            provide { sic.index.Ill(disk) } {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                send(e, "films", 0, "first")?
+                done.push((0, .Some("first")))
+                while e.step()? { }
+                let ledger = Shared.new_mutex(move e.ledger.share())
+                defer Shared.release_mutex_with(move ledger) { move l => Ledger.close(move l) }
+                // Those of which nobody was told anything yet: the pledge, and what's sent.
+                let open: Vec<(Pledge, u64, Option<str>)> = []
+                for i in 0..40 {
+                    match rng.below(8) {
+                        0 | 1 | 2 | 3 => {
+                            let (id, word): (u64, str) = (rng.below(6), "w$i")
+                            let (work, documents) = add("films", "{\"id\":$id,\"text\":\"$word\"}")
+                            if (try e.propose(work, .None, documents)) is .Ok((p, _)) { open.push((p, id, .Some(word))) }
+                        },
+                        4 => {
+                            let id: u64 = rng.below(6)
+                            if (try e.propose(.Delete { index: "films", keys: ["$id"] }, .None)) is .Ok((p, _)) { open.push((p, id, .None)) }
+                        },
+                        5 => refuse_all(e.ledger, gate),
+                        6 => sic.index.fail_after(disk, 1 + rng.below(12)),
+                        _ => if rng.below(2) == 0 { idle(e) },
+                    }
+                    let waits: bool = Shared.with_mutex(e.ledger.queue) { mut q => q.open.any({ u => q.find(u) is .Some(r) && q.rows[r].at >= q.log.safe }) }
+                    if rng.below(2) == 0 {
+                        if rng.below(3) == 0 { Shared.with_mutex(left) { mut n => n = 1 + rng.below(2) } }
+                        let end = provide { WhileNaming(ledger, gate, left) } { try e.step() }
+                        Shared.with_mutex(left) { mut n => n = std.u64.MAX }
+                        if waits && end is .Ok(true) { early += 1 }
+                        // As the worker does it.
+                        if end is .Err(_) { e.recover() }
+                    }
+                    // Whoever is told is told the truth, and nobody sleeps, for there's nobody else to wake them.
+                    if rng.below(3) == 0 || i == 39 {
+                        sic.index.heal(disk)
+                        if Shared.with_mutex(e.busy, { mut b => b.unfinished.is_some() }) { let _ = try e.step() }
+                        assert !e.ledger.is_withdrawn()
+                        let refused: Vec<str> = []
+                        for (p, id, word) in move std.mem.take(mut open) {
+                            if (try e.confirm(p)) is .Ok(_) { done.push((id, word.clone())); accepted += 1 } else {
+                                denied += 1
+                                if word is .Some(w) { refused.push(w.clone()) }
+                            }
+                        }
+                        let now: str = films(e)?
+                        for w in refused { assert !now.contains("\"$w\"") }
+                        if rng.below(2) == 0 {
+                            while e.step()? { }
+                            assert films(e)? == plainly(done)
+                        }
+                    }
+                }
+                // That a task was taken back is only safe with the next sync.
+                send(e, "films", 9, "last")?
+                done.push((9, .Some("last")))
+                if rng.below(2) == 0 { while e.step()? { } }
+            }
+            if rng.below(4) > 0 { sic.index.cut_power(disk, rng.next())? }
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            while e.step()? { }
+            assert films(e)? == plainly(done)
+            let all: str = e.tasks(Query { limit: .Some(1000) }, Access {})?
+            assert results(all).len() == done.len() && !all.contains("\"status\":\"enqueued\"") && !all.contains("\"status\":\"failed\"")
+        }
+    }
+    assert accepted > 0 && denied > 0 && early > 0
+}
+
+/// Notes how often something else than the log was made safe while a batch with a task that wasn't is being done, and while one is at all.
+priv layer Keeping(queue: Shared<Mutex<Queue>>, log: u64, seen: Shared<Mutex<(u64, u64)>>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if std.sys.Fs.stat_fd(fd)?.inode != log {
+            let (doing, open): (bool, bool) = Shared.with_mutex(queue) { mut q =>
+                let .Some(d) = q.doing else { return (false, false) }
+                (true, d.uids.any({ u => q.find(u) is .Some(i) && q.rows[i].at >= q.log.safe }))
+            }
+            Shared.with_mutex(seen) { mut s => { if open { s.0 += 1 }; if doing { s.1 += 1 } } }
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "a batch that's too large for the log keeps no file before all its tasks are safe, and none if the disk refuses one" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let words: str = many_words(mut rng)
+    for refused in [false, true] {
+        let gate: Shared<Mutex<Gate>> = Shared.new_mutex(Gate {})
+        defer Shared.release_mutex(move gate)
+        let seen: Shared<Mutex<(u64, u64)>> = Shared.new_mutex((0, 0))
+        defer Shared.release_mutex(move seen)
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/data" })?
+            defer Engine.close(move e)
+            send(e, "films", 0, "first")?
+            while e.step()? { }
+            let before: str = films(e)?
+            let all: Vec<Pledge> = []
+            for k in 0..4 {
+                let lines: str = ""
+                for i in 0..50 { lines.push("{\"id\":${k * 50 + i},\"text\":\"${words[(k * 50 + i) * 2000..(k * 50 + i) * 2000 + 8000]}\"}\n") }
+                all.push(e.propose(.Add { index: "films", file: "", count: 50, primary: .None, partial: false, create: true, new_index: true }, .None, std.bytes.of_str(lines))?.0)
+            }
+            if refused { Shared.with_mutex(gate) { mut g => { g.fails = 1; g.most = 2 } } }
+            let log: u64 = std.sys.Fs.stat("/data/log")?.inode
+            provide { Gated(gate), Keeping(e.ledger.queue, log, seen) } { assert e.step()? }
+            Shared.with_mutex(gate) { mut g => g.fails = 0 }
+            let (bad, some): (u64, u64) = Shared.with_mutex(seen) { mut s => s }
+            assert bad == 0 && (some > 0) == !refused
+            assert !e.ledger.is_withdrawn()
+            for p in all { assert (try e.confirm(p)) is .Ok(_) == !refused }
+            while e.step()? { }
+            assert (films(e)? == before) == refused
+        }
+    }
+}
+
+/// The disk has no room for the ends of batches.
+priv layer Endless: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if bytes.len() > HEAD && (bytes[HEAD] == BATCH || bytes[HEAD] == COMMITS) { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/missing"))? }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+test "a worker that ends before it could write down how a batch ended leaves nobody waiting, and nothing of what the disk refuses" {
+    for refused in [false, true] {
+        let gate: Shared<Mutex<Gate>> = Shared.new_mutex(Gate {})
+        defer Shared.release_mutex(move gate)
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let options = Options { dir: "/data" }
+            {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                send(e, "films", 1, "old")?
+                while e.step()? { }
+                let before: str = films(e)?
+                let (work, documents) = add("films", "{\"id\":1,\"text\":\"new\"}")
+                let pledge: Pledge = e.propose(work, .None, documents)?.0
+                assert (provide { Endless } { try e.step() }) is .Err(_)
+                assert Shared.with_mutex(e.busy) { mut b => b.unfinished.is_some() }
+                assert films(e)? != before
+                e.stop()
+                if refused { Shared.with_mutex(gate) { mut g => { g.fails = 1; g.most = 2 } } }
+                provide { Gated(gate) } { e.work { _ => true } }
+                Shared.with_mutex(gate) { mut g => g.fails = 0 }
+                assert !e.ledger.is_withdrawn()
+                assert (try e.confirm(pledge)) is .Ok(_) == !refused
+                assert (films(e)? == before) == refused
+            }
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            while e.step()? { }
+            assert films(e)?.contains(if refused { "old" } else { "new" })
+        }
+    }
+}
+
+test "documents that were sent after a dump aren't done before it, and it has none of them" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        send(e, "films", 1, "old")?
+        while e.step()? { }
+        let before: str = films(e)?
+        let (work, documents) = add("films", "{\"id\":1,\"text\":\"new\"}")
+        let _ = e.propose(.Dump, .None)?
+        let _ = e.propose(work, .None, documents)?
+        assert e.step()?
+        assert films(e)? == before && e.task(1, Access {})?.contains("\"status\":\"succeeded\"")
+        assert e.step()?
+        assert films(e)? != before
+    }
+}
