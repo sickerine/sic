@@ -1,0 +1,130 @@
+namespace sic.index
+
+// A field can be spelled in two ways in one document, `"a.b": 1` and `"a": {"b": 2}`. Its words then have the order in which these were
+// sent, but the document is stored with its fields in the index's order. So a segment notes for such rows what the order was, for when
+// they are indexed again:
+//
+//   how many rows there are, then for each
+//   the difference from the row before, how many fields follow, and for each its place among the outer fields of the stored document
+//
+// Numbers of fields would be other ones in another index. Most segments have no such rows, and then nothing is stored.
+
+/// The attachment with the orders.
+pub const SENT: str = "\u{0}sent"
+
+fn sent_bytes(sent: [(u32, Vec<u32>)]) -> std.bytes.Bytes {
+    let (out, last) = (std.bytes.Bytes.new(), 0u64)
+    if sent.is_empty() { return out }
+    push_var(mut out, sent.len())
+    for (row, places) in sent { push_order(mut out, row.to_u64() - last, places); last = row.to_u64() }
+    out
+}
+
+priv fn push_order(mut out: std.bytes.Bytes, more: u64, places: [u32]) {
+    push_var(mut out, more)
+    push_var(mut out, places.len)
+    for p in places { push_var(mut out, p.to_u64()) }
+}
+
+/// Goes through the orders of a segment, whose bytes it's given each time, and has one of them in memory. A segment can have one for each row.
+struct Orders { at: u64 = 0, left: u64 = 0, row: u64 = 0, places: Vec<u32> = [], ready: bool = false }
+
+/// A segment's orders as they're stored, compared with what was written.
+fn Generation.sound_sent(st: Generation, i: u64) -> [u8] from { st } fails { Error } {
+    let file: [u8] = st.files[i].file.view_of()
+    let .Some((from, to)) = st.segment(i).attachment_range(SENT) else { return file[0..0] }
+    st.trust(i, from, to)?
+    file[from..to]
+}
+
+fn Orders.new(b: [u8]) -> Orders {
+    let at = 0u64
+    let left = if b.len == 0 { 0u64 } else { read_var(b, mut at) }
+    Orders { at, left }
+}
+
+/// Goes on to the next row that has such an order, if there's one.
+priv fn Orders.next(mut o: Orders, b: [u8]) -> bool {
+    o.ready = o.left > 0
+    if !o.ready { return false }
+    let at = o.at
+    o.left -= 1
+    o.row += read_var(b, mut at)
+    o.places.clear()
+    for _ in 0..read_var(b, mut at) { o.places.push(read_var(b, mut at).to_u32()) }
+    o.at = at
+    true
+}
+
+/// The order of a row, or nothing if it's the stored one. Rows are asked for from the first to the last.
+fn Orders.take(mut o: Orders, b: [u8], local: u32) -> Vec<u32> {
+    while (!o.ready || o.row < local.to_u64()) && o.next(b) {}
+    if o.ready && o.row == local.to_u64() { o.places.clone() } else { [] }
+}
+
+/// All rows that have such an order.
+fn rows_sent(b: [u8]) -> Vec<u32> {
+    let (o, out): (Orders, Vec<u32>) = (Orders.new(b), [])
+    while o.next(b) { out.push(o.row.to_u32()) }
+    out
+}
+
+/// The number that the next row gets that has an order and is left, or the largest there is after the last one.
+priv fn Orders.next_number(mut o: Orders, s: Segment, numbers: NewRows) -> u64 {
+    let b = s.attachment(SENT) ?? []
+    while o.next(b) { if s.alive(o.row.to_u32()) { return numbers.number(s, o.row.to_u32()) } }
+    std.u64.MAX
+}
+
+priv fn Fields.outer(f: Fields, root: std.json.DocNode) -> Vec<u16> fails { Error } {
+    let ids: Vec<u16> = []
+    let it = root.fields()
+    while it.next(root) is .Some(k) { ids.push(f.ids.lookup_bytes(k.key()) ?? fail damaged("field name")) }
+    ids
+}
+
+/// The places that the fields of `order` have in the stored document. `_vectors` may have come with it and not be there any more.
+fn Fields.places(f: Fields, root: std.json.DocNode, order: [u16]) -> Vec<u32> fails { Error } {
+    let ids = f.outer(root)?
+    let out: Vec<u32> = []
+    for id in order { if ids.find_index({ x => x == id }) is .Some(at) { out.push(at.to_u32()) } }
+    out
+}
+
+/// The fields that have these places.
+fn Fields.at_places(f: Fields, json: str, places: [u32]) -> Vec<u16> fails { Error } {
+    let doc = std.json.Doc.new()
+    parse_object(mut doc, json)?
+    let ids = f.outer(doc.root())?
+    let out: Vec<u16> = []
+    for p in places {
+        if p.to_u64() >= ids.len() { fail damaged("field order") }
+        out.push(ids[p.to_u64()])
+    }
+    out
+}
+
+/// The orders of all rows that are left, under their new numbers. Whoever calls this has compared them. None if interrupted.
+fn join_sent(segments: [Segment], numbers: [NewRows], pending: || -> bool) -> Option<std.bytes.Bytes> {
+    let (orders, next): (Vec<Orders>, Vec<u64>) = ([], [])
+    for i in 0..segments.len {
+        let o = Orders.new(segments[i].attachment(SENT) ?? [])
+        next.push(o.next_number(segments[i], numbers[i]))
+        orders.push(move o)
+    }
+    let (rows, n, last) = (std.bytes.Bytes.new(), 0u64, 0u64)
+    loop {
+        // Rows of one segment may lie between those of another.
+        let k = 0u64
+        for i in 1..next.len() { if next[i] < next[k] { k = i } }
+        if next.is_empty() || next[k] == std.u64.MAX { break }
+        if n % 4096 == 0 && pending() { return .None }
+        push_order(mut rows, next[k] - last, orders[k].places)
+        last = next[k]
+        n += 1
+        next[k] = orders[k].next_number(segments[k], numbers[k])
+    }
+    let out = std.bytes.Bytes.new()
+    if n > 0 { push_var(mut out, n); out.push_bytes(rows) }
+    .Some(move out)
+}

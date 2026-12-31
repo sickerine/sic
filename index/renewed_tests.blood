@@ -147,7 +147,8 @@ test "numbers that change without their documents survive joins, every power cut
         for _ in 0..16 {
             provide { std.sys.SimFs } {
                 if in_memory { std.sys.Fs.make_dir_all("/dev/shm")? }
-                let store = Store.open_logged("/data/db", log)?
+                // A join whose record can still get lost may have replaced files that the records before it need, so they stay.
+                let store = Store.open_logged("/data/db", log, false, .None, synced >= log.len())?
                 defer Store.close(move store)
                 assert agrees(store, model)?
                 // What's joined beside the batches.
@@ -168,7 +169,7 @@ test "numbers that change without their documents survive joins, every power cut
                         if rng.below(2) == 0 { log.clear(); synced = 0 }
                         continue
                     }
-                    if what == 1 { give_up(mut out); reopen(mut store, log)?; assert agrees(store, model)?; continue }
+                    if what == 1 { give_up(mut out); reopen(mut store, log, synced >= log.len())?; assert agrees(store, model)?; continue }
                     if what < 4 {
                         // The log doesn't have the files of a large commit. The engine makes them safe before it joins any.
                         if store.is_large() { store.settle()? }
@@ -260,7 +261,7 @@ test "numbers that change without their documents survive joins, every power cut
                         give_up(mut out)
                         // It never got into the log.
                         let _ = store.records()
-                        reopen(mut store, log)?
+                        reopen(mut store, log, synced >= log.len())?
                         model = move before
                         assert agrees(store, model)?
                         continue
@@ -274,6 +275,7 @@ test "numbers that change without their documents survive joins, every power cut
             if rng.below(2) == 0 {
                 std.sim.Disk.crash(rng.next())
                 log.truncate(synced + rng.below(log.len() - synced + 1))
+                synced = log.len()
             }
         }
         provide { std.sys.SimFs } {
@@ -742,6 +744,72 @@ test "documents that change fields which few change are written anew, and the ot
             let (price, others) = (if id < 20 || id == 21 { 2u64 } else { 1 }, if id == 20 || id == 21 { 2u64 } else { 1 })
             assert s.document(n)? == .Some("{\"id\":$id,\"text\":\"red\",\"price\":$price,${stocks(others)}}")
             assert ((s.state.place(n) ?? fail damaged("place")).piece == 0) == (others == 1)
+        }
+    }
+}
+
+test "changed numbers go into their documents when their field has no column any more, and the others stay" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open_logged("/data/db", [])?
+        defer Store.close(move store)
+        let (docs, log): (u64, Vec<std.bytes.Bytes>) = (9000, [])
+        for step in 0..5 {
+            let b = Batch.new()
+            if step == 0 { for id in 0..docs { b.put("{\"id\":$id,\"text\":\"red\",\"price\":1,\"stock\":1}") } }
+            if step == 1 { for id in 0..60 { b.update(if id < 40 { "{\"id\":$id,\"price\":2}" } else { "{\"id\":$id,\"stock\":2}" }) } }
+            if step != 1 { b.settings = .Some(Settings { searchable: ["text"], filterable: match step { 0 => ["price", "stock"], 2 => ["stock"], 3 => [], _ => ["price"] } }) }
+            let _ = store.write(b, 256 << 20)?
+            log.append_move(store.records())
+            store.accept()
+            for again in 0..2 {
+                if again == 1 { reopen(mut store, log)? }
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                assert s.df("red") == docs && (step != 1 || s.state.info.assets.any({ a => a.is_columns() }))
+                for id in 0..80u64 {
+                    let .Some(n) = s.number("$id") else { fail damaged("number") }
+                    let (price, stock) = (if step > 0 && id < 40 { 2u64 } else { 1 }, if step > 0 && id >= 40 && id < 60 { 2u64 } else { 1 })
+                    assert s.document(n)? == .Some("{\"id\":$id,\"text\":\"red\",\"price\":$price,\"stock\":$stock}")
+                    let own = step < 2 || id >= if step == 2 { 40 } else { 60 }
+                    assert ((s.state.place(n) ?? fail damaged("place")).piece == 0) == own
+                }
+            }
+        }
+    }
+}
+
+test "a field that has no column any more leaves nothing behind if the documents with changed numbers are gone" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open_logged("/data/db", [])?
+        defer Store.close(move store)
+        let (docs, log): (u64, Vec<std.bytes.Bytes>) = (9000, [])
+        for step in 0..5 {
+            let b = Batch.new()
+            if step == 0 { for id in 0..docs { b.put("{\"id\":$id,\"text\":\"red\",\"price\":1,\"stock\":1}") } }
+            if step == 1 { for id in 0..60 { b.update(if id < 40 { "{\"id\":$id,\"price\":2}" } else { "{\"id\":$id,\"stock\":2}" }) } }
+            if step == 2 { for id in 0..40 { b.delete("$id") } }
+            // Now all documents go in the batch that takes the other column.
+            if step == 4 {
+                b.settings = .Some(Settings { searchable: ["text"] })
+                b.clear()
+                b.put("{\"id\":50,\"stock\":3}")
+            }
+            if step % 3 == 0 { b.settings = .Some(Settings { searchable: ["text"], filterable: if step == 0 { ["price", "stock"] } else { ["stock"] } }) }
+            let _ = store.write(b, 256 << 20)?
+            log.append_move(store.records())
+            store.accept()
+            reopen(mut store, log)?
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            if step == 4 {
+                assert s.len() == 1 && s.document(s.number("50") ?? fail damaged("number"))? == .Some("{\"id\":50,\"stock\":3}")
+                break
+            }
+            assert s.len() == if step < 2 { docs } else { docs - 40 } && s.segments() == 1
+            for id in 40..80u64 {
+                let .Some(n) = s.number("$id") else { fail damaged("number") }
+                assert s.document(n)? == .Some("{\"id\":$id,\"text\":\"red\",\"price\":1,\"stock\":${if step > 0 && id < 60 { 2u64 } else { 1 }}}")
+            }
         }
     }
 }
