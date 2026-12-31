@@ -27,9 +27,16 @@ defer sic.tasks.Engine.close(move e)
   So is one that ran out of room because somebody else took it meanwhile. The log says so once, and again when another size is needed.
   After a no `has_room` remembers how much there was until the next batch, for a minute at most: on ext4 a no takes all the room for a moment.
   So the file of an upload is written with `write_patiently`, which tries once more, or an upload would fail that comes just then.
-- `e.stop()` gives up the current batch, which is done again after the next start.
+- `e.save_aside()` writes snapshots and dumps on its own thread. It needs `Fs`, `Clock`, `Tasks` and `std.os.Libc`.
+  It first waits for the task log to record and sync the attempt. If that fails, the task stays enqueued,
+  its error explains the delay and the worker can take uploads while it waits at least a second to retry.
+  The batch worker takes a copy of the log and links the files in `scratch/saving` before it starts the next batch.
+  Until the archive is finished, a merge or deletion may leave the old files taking space there. If an upload runs out
+  of space and removing those files or the unfinished archive would cover the failed write, the backup fails and
+  the upload tries again. On a disk without links, the batch worker copies the files before letting uploads through.
+- `e.stop()` gives up the current batches, which are done again after the next start.
 
-No call waits for a task, and none but `work` and `Engine.open` needs `Tasks`. Reads take a lock only long
+No call waits for a task, and the workers and `Engine.open` need `Tasks`. Reads take a lock only long
 enough to find the index or the task. `authorize` looks a key up in memory.
 
 ## Requests that become tasks
@@ -109,7 +116,7 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 | `models` | what `huggingFace` embedders run |
 | `attempt` | how far the log was safe about a second ago, and which files may be damaged, and whether the server was stopped in a pause, see [attempt.blood](attempt.blood). After any other end, indexes that have commits in the log get the files of those written again when they're opened, up to 4 MB each. It may be lost when the machine stops, and a hash tells if it's garbled |
 | `log.new` | the next log while it's written. Then the two files swap their names, and this one is the log before, up to 64 MB. While tasks keep coming the next log goes into it again, so that its blocks don't have to be written with zeros first. It's removed when the disk is full, at a start, and after five seconds in which nothing came. Then `log` gives back the room that it doesn't need either |
-| `scratch`, `attempt.new` | only there while something is made |
+| `scratch`, `attempt.new` | temporary files for imports, edits and backups. The empty scratch directory can stay |
 | `importing` | there while a start makes all this from a dump or a snapshot, so that the next one begins anew if that was cut short, or refuses to start if it isn't told to import |
 
 Only the log is synced for a small task: once when it's enqueued, with its documents if they are at most 1 MiB, and once
