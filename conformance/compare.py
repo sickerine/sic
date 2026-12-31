@@ -567,7 +567,7 @@ def as_json(step):
     if step.get("type") != "application/x-ndjson":
         return step
     try:
-        documents = [json.loads(line) for line in step["text"].splitlines()]
+        documents = [json.loads(line) for line in step["text"].split("\n") if line.strip()]
     except ValueError:
         return step
     return {name: value for name, value in step.items() if name not in ("text", "type")} | {"body": documents}
@@ -830,7 +830,8 @@ def read_documents(path):
     text = path.read_text()
     if text.lstrip().startswith("["):
         return json.loads(text)
-    return [json.loads(line) for line in text.splitlines() if line.strip()]
+    # Texts may hold other characters that end a line for Python, such as U+2028.
+    return [json.loads(line) for line in text.split("\n") if line.strip()]
 
 
 def main():
