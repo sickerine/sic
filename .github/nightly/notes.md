@@ -197,6 +197,8 @@ only the points that weren't there for the one before, of the others all. A poin
 
 - Many small uploads need 2 to 4% more processor instructions since 0.1.0-nightly.33, 0.02 to 0.03 ms for each batch of 50 documents. That's what faster reading by IDs costs.
 - A few single searches need over 5% more processor instructions since 0.1.0-nightly.33 among 10.3 million papers: `university of the` with the most cited first 5%, 367 million instead of 349, and `Anwendung geschlossener` 10%, 19 million instead of 18, if all matches are counted.
+- A few sorted searches get dearer since 0.1.0-nightly.33 while most get cheaper: `Eastern questionnaire a` with the most cited first needs 28% more processor instructions among 10.3 million papers, 1.15 billion instead of 0.90.
+- Searches that end in a very common beginning, such as `in` or `an`, depend on how an index happens to be split: ready lists of those are only kept in files with more than about a million documents. That's why 3 of 560 searches needed 21 to 66% more processor instructions with 0.1.0-nightly.33 than with 0.1.0-nightly.32 among the same 10.3 million papers, such as `Enteritiiis Infection in`.
 - The program is 0.7 MB larger since 0.1.0-nightly.33: 31.5 MB on x86-64 Linux instead of 30.8.
 - With a built-in model a filter that keeps one paper in 30 makes the comparing 3% dearer since 0.1.0-nightly.33, and sorting the vectors in while loading needs 0.8% more processor instructions.
 - With very little memory for loading (`MEILI_MAX_INDEXING_MEMORY=16MiB`) half-typed searches such as `discussed re` need up to 3.7 times the work since 0.1.0-nightly.32. With 256 MiB or more they need less than before.
@@ -236,6 +238,7 @@ only the points that weren't there for the one before, of the others all. A poin
 - A filter often makes a search dearer instead of cheaper, most of all a rare value together with a short word or a sort, and long lists of values. Among 10.3 million papers 80 of 100 searches needed more processor instructions with a filter than without, and `co` with the papers of one early year 0.9 billion instead of 2 million.
 - A search can give missing or garbled documents without an error if a file was damaged on disk and sic hasn't checked it yet.
 - A nested Boolean `NEAR` can still run out of memory if an inner expression has many matching pairs in one document.
+- A search by meaning with a built-in model shows nothing new after its first 200 hits: later pages repeat papers from earlier ones.
 - If a search runs out of time (`searchCutoffMs`), a hit with a higher score can very rarely stand behind one with a lower score.
 - If the disk refuses to save an upload while a snapshot or dump is being made, the backup can still contain that upload, although its sender was told that it failed.
 - On a full disk, a power cut in the same moment can, very rarely, lose an accepted change. The cause is known, and a mend is being tested.
