@@ -179,6 +179,7 @@ s.positions(word: str, doc: u32) -> Vec<Position>
 s.starts(word: str, finished: bool = false, visit: (Window, [u64], [u64]) -> bool) -> bool
 s.field_starts(word: str, finished: bool = false) -> Option<FieldStarts>
 FieldStarts.bitmap(s: Snapshot, w: Window, whole: bool = false) -> Vec<u64>
+s.stored_starts(word: str) -> StoredStarts           // For `Fitting.starts`.
 s.replay(docs: [u32], word: str, prefix: bool, budget: u64, emit: (u32, u32, u16, u16, u32) -> ()) -> bool
 
 p.is_empty() -> bool
@@ -196,7 +197,7 @@ p.possible_starts(s: Snapshot, w: Window, field: u16) -> Vec<u64>
 p.starts_in(s: Snapshot, w: Window, field: u16, max: u16 = 0, bits: [u64] = [], length: u32 = 0) -> Vec<u64>
 p.first_two(s: Snapshot, w: Window, field: u16, bits: [u64], length: u32 = 0) -> Vec<u64>
 p.may_fill(s: Snapshot, w: Window, field: Option<u16>, at: u64, count: u64, mut bits: Vec<u64>)
-p.keep_whole(s: Snapshot, w: Window, field: Option<u16>, at: Option<u64>, count: u64, sized: bool, mut bits: Vec<u64>)
+p.keep_whole(s: Snapshot, w: Window, x: Fitting, sized: bool, mut bits: Vec<u64>)
 p.field_bitmap(s: Snapshot, w: Window, field: u16, bits: [u64] = []) -> Vec<u64>
 p.first_bitmap(s: Snapshot, w: Window, field: Option<u16>, single: bool, bits: [u64] = [], last: u16 = 0) -> Vec<u64>
 p.first_in(s: Snapshot, w: Window, field: u16, bits: [u64] = [], emit: (u32, u32, u16) -> ())
@@ -286,8 +287,14 @@ field. `may_fill` tells from the first offset of a row and the span of its
 first field that the word can't be at the requested position, in a field of
 that length or in the optional field. It leaves the mask alone for several
 spellings in one piece. `keep_whole` keeps exactly the rows with all of
-these. A different occurrence can supply each one. With `sized` the caller
-says that every row has a field of that length.
+these. A different occurrence can supply each one. It looks at the places
+first and at the word counts last, which are stored apart and are only read
+for the few rows left. In a segment whose rows list their fields the two are
+together, and the word counts come first. They also do in a cold store, where
+only they are asked for early. A `Fitting` says what to look for. Its `starts`,
+from `stored_starts`, also rule out rows without a field that begins with
+another word, in the segments that store that. In a cold store they aren't read.
+With `sized` the caller says that every row has a field of that length.
 
 At 4,096 documents a list has four bytes before the form byte. Subtract
 them before deriving skip widths from the dictionary. The first two
