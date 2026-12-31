@@ -132,6 +132,7 @@ class Meilisearch(engines.Meilisearch):
 
 class Sic(Meilisearch):
     port, program = engines.Sic.port, engines.Sic.program
+    says, settle = engines.Sic.says, engines.Sic.settle
 
     def __init__(self, *a):
         super().__init__(*a)
@@ -142,7 +143,8 @@ class Sic(Meilisearch):
         ask = lambda q, **more: self.request(q, "ask", **more)
         theirs = super().ways()
         if self.kind == "words":
-            return {"words": theirs["words"], "plain": lambda q: ask(q, wordForms=False), "questions": ask, "same questions": theirs["questions"]}
+            return {"words": theirs["words"], "plain": lambda q: ask(q, wordForms=False), "questions": ask, "same questions": theirs["questions"],
+                    "all": lambda q: self.request(q, matchingStrategy="all")}
         mine = {"meaning": theirs["meaning"], **{f"mixed {r}": lambda q, r=r: ask(q, ratio=r) for r in RATIOS}}
         return mine | {"same " + name: way for name, way in theirs.items() if name != "meaning"}
 
@@ -398,10 +400,14 @@ def measure(engine, kind, plan, name):
     out |= {"disk": sum(machine.sizes(engine.files()).values()), "version": engine.version}
     if hasattr(engine, "about"):
         out["about"] = engine.about()
+    if plan in ("words", "standard", "english") and kind in ("sic", "meilisearch", "elasticsearch"):
+        total = (engine.http.ask("GET", "/docs/_count")["count"] if kind == "elasticsearch"
+                 else engine.http.ask("GET", "/indexes/docs/stats")["numberOfDocuments"])
+        assert total == len(load(name)["ids"]), (name, total)
     os.remove(file)
     # Questions of another set first, so that programs are warmed up but know nothing of these.
     vectors = plan == "vectors"
-    first, asked = questions("litsearch" if name == "scidocs" else "scidocs", vectors)[:300], questions(name, vectors)
+    asked = questions(name, vectors)
     only, clients = os.environ.get("WAYS"), int(os.environ.get("CLIENTS", 1))
     found, own = {}, threading.local()
     for way, send in engine.ways().items():
@@ -416,6 +422,7 @@ def measure(engine, kind, plan, name):
             got = [d for d in got if d != load(name)["skip"][i]][:FOUND]
             ids[i, :len(got)] = got
         if clients == 1:
+            first = questions("litsearch" if name == "scidocs" else "scidocs", vectors)[:300]
             [put(engine, engine.http, send, q) for q in first]
         order = list(range(len(asked)))
         random.Random(1).shuffle(order)
@@ -430,6 +437,9 @@ def measure(engine, kind, plan, name):
     np.savez_compressed(f"{results}/{kind}-{plan}-{name}.npz", **found)
     json.dump(out, open(f"{results}/{kind}-{plan}-{name}.json", "w"), indent=1)
     print(json.dumps(out), flush=True)
+    if kind == "sic" and plan == "words":
+        from work_per_question import count
+        count(engine, asked, order, f"{results}/work-{name}.npz")
 
 
 def write(found, times, names=SCIENCE + OTHER):
