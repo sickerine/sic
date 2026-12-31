@@ -89,6 +89,10 @@ runs the model again for `retrieveVectors`, with the same numbers every time. Th
 server keeps the last 1,024 made that way in memory. Another `model` makes all of them
 again.
 
+A question finds 84% of the exact best 10 without a filter, and 79 to 84% with one, because the 172 bytes are
+short codes in place of the 1,536 that the whole vector takes. That's from 1,250 questions among a million papers with `english`.
+Filters let through between one paper in 2 and one in 1,000.
+
 On Linux x86-64 the release carries a second build of the encoder for processors
 with x86-64-v4 and AVX-512 VNNI. The server starts it on the first question
 of up to 2,048 bytes including any prefix, or the first document being loaded.
