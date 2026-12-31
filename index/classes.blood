@@ -415,13 +415,13 @@ priv fn ClassStretch.move_rows(x: ClassStretch, c: Classes, s: Segment, class: u
 }
 
 /// The bits of a class that's stored, removed rows too. Taking these over 64 at a time is much faster than each row by itself.
-priv fn ClassStretch.bits(x: ClassStretch, c: Classes, class: u64, mut bits: [u64; 1024]) {
+priv fn ClassStretch.bits(x: ClassStretch, c: Classes, class: u64, mut bits: [u64]) requires bits.len == 1024 {
     let (from, to, kind) = (x.ends[class], x.ends[class + 1], x.kinds >> (2 * class) & 3)
     if kind == 1 {
         for i in 0..std.num.min(1024, (to - from) / 8) { bits[i] = std.bytes.load_u64_le(c.bytes, from + 8 * i) }
         return
     }
-    std.slice.fill(mut bits[0..1024], 0)
+    std.slice.fill(mut bits, 0)
     if from == to { return }
     if kind == 0 {
         for i in 0..(to - from) / 2 {
@@ -471,43 +471,74 @@ priv fn sets_of(class: u64, fields: u64) -> (u64, u64) {
     if class < SET_PLACES { (0, class) } else { (std.num.min(class - SET_PLACES + 1, fields), 0) }
 }
 
+// Takes the documents of `n` numbers of a page from the rest to both sets. The first of them would be document `start` - 64, which can lie
+// before the sets if its own first bits are 0. The number before these and the last one of them are 0.
+priv fn share_page(page: [u64; 1040], first: u64, n: u64, start: u64, mut rest: [u64], mut within: [u64], mut near: [u64])
+    requires first != 0 && first + n <= 1040 && within.len == rest.len && near.len == rest.len {
+    let (shift, ahead) = (start & 63, start >> 6)
+    let moved: [u64; 1040] = [0; 1040]
+    if shift == 0 { for i in 0..n { moved[i] = page[first + i] } }
+    else { for i in 0..n { moved[i] = page[first + i] << shift | page[first + i - 1] >> (64 - shift) } }
+    // Number i goes to the one at `ahead` + i - 1.
+    let i: u64 = if ahead == 0 { 1 } else { 0 }
+    while i + 8 <= n && ahead + i + 7 <= rest.len {
+        let at = ahead + i - 1
+        let left = std.simd.u64x8.load_slice(rest, at)
+        let here = left & std.simd.u64x8.load_slice(moved, i)
+        std.simd.u64x8.store_slice(std.simd.u64x8.load_slice(within, at) | here, mut within, at)
+        std.simd.u64x8.store_slice(std.simd.u64x8.load_slice(near, at) | here, mut near, at)
+        std.simd.u64x8.store_slice(left ^ here, mut rest, at)
+        i += 8
+    }
+    while i < n {
+        if moved[i] != 0 {
+            let at = ahead + i - 1
+            let here = rest[at] & moved[i]
+            within[at] |= here
+            near[at] |= here
+            rest[at] ^= here
+        }
+        i += 1
+    }
+}
+
 // Shares out the rows of a list, whose bits are in `rest`, and takes them from there. False if the classes are damaged, and then
 // nothing was changed.
 priv fn Classes.share(c: Classes, l: ClassedList, x: Extent, base: u64, fields: u64, mut rest: Vec<u64>, mut within: [Vec<u64>], mut near: [Vec<u64>]) -> bool {
     let s: view Segment = x.segment
     let (lo, hi, rows) = (x.first.to_u64(), x.limit.to_u64(), s.docs.to_u64())
     if c.left_out(l, rows, lo, hi) is .None { return false }
-    let page: [u64; 1024] = [0; 1024]
+    let page: [u64; 1040] = [0; 1040]
     for i in lo >> 16..(hi + 65535) >> 16 {
         let .Some(stretch) = c.stretch(l, i, rows) else { return false }
         let (from, to) = (std.num.max(lo, i << 16), std.num.min(hi, (i + 1) << 16))
-        for class in 0..CLASSES {
-            if class == stretch.left_out || stretch.ends[class] == stretch.ends[class + 1] { continue }
+        let (first, last) = ((from & 65535) >> 6, ((to - 1) & 65535) >> 6)
+        // The one that's left out comes last and takes all that's left.
+        for turn in 0..CLASSES + 1 {
+            let class = if turn == CLASSES { stretch.left_out } else { turn }
+            if turn == CLASSES { std.slice.fill(mut page[8 + first..9 + last], std.u64.MAX) } else {
+                if class == stretch.left_out || stretch.ends[class] == stretch.ends[class + 1] { continue }
+                stretch.bits(c, class, mut page[8..1032])
+            }
+            page[8 + first] &= std.u64.MAX << (from & 63)
+            page[8 + last] &= std.u64.MAX >> (63 - ((to - 1) & 63))
             let (f, n) = sets_of(class, fields)
-            stretch.bits(c, class, mut page)
-            for j in (from & 65535) >> 6..(((to - 1) & 65535) >> 6) + 1 {
-                let (row, bits) = (stretch.row + 64 * j, page[j])
-                if row < from { bits &= std.u64.MAX << (from - row) }
-                if row + 64 > to { bits &= std.u64.MAX >> (row + 64 - to) }
-                if bits == 0 { continue }
-                // The removed ones aren't in the rest.
-                s.spread(from, row, bits, base) { k, some =>
+            if x.dense {
+                page[7 + first] = 0
+                page[9 + last] = 0
+                let start = s.first.to_u64() + stretch.row + 64 * first + 64 - base
+                share_page(page, 8 + first, last - first + 2, start, mut rest, mut within[f], mut near[n])
+                continue
+            }
+            for j in first..last + 1 {
+                if page[8 + j] == 0 { continue }
+                s.spread(from, stretch.row + 64 * j, page[8 + j], base) { k, some =>
                     let here = some & rest[k]
                     within[f][k] |= here
                     near[n][k] |= here
                     rest[k] &= ~here
                 }
             }
-        }
-        let (f, n) = sets_of(stretch.left_out, fields)
-        let (first, last) = (s.number(from.to_u32(), x.dense).to_u64() - base, s.number((to - 1).to_u32(), x.dense).to_u64() - base)
-        for k in first >> 6..(last >> 6) + 1 {
-            let here = rest[k]
-            if k == first >> 6 { here &= std.u64.MAX << (first & 63) }
-            if k == last >> 6 { here &= std.u64.MAX >> (63 - (last & 63)) }
-            within[f][k] |= here
-            near[n][k] |= here
-            rest[k] &= ~here
         }
     }
     true
