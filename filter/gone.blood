@@ -1,0 +1,439 @@
+namespace sic.filter
+
+// A column knows in how many of its rows each value is, removed ones too. A busy index has many of those, and to read their values
+// again for each search takes longer than all else it does. So what's to be taken off is kept, and after a commit only the rows that
+// were removed since are read. Rows never come back, so a segment and how many are removed tell which ones.
+
+/// In how many of some rows the values of a column are: by place, or only those that are in any, in order.
+@derive(std.Default)
+struct Table { each: Vec<u32> = [], places: Vec<u32> = [], counts: Vec<u32> = [] }
+
+/// The removed rows of a column, and how often each value is in them.
+linear struct GoneColumn {
+    /// The column's id and the segment's.
+    id: u64
+    piece: u64
+    /// How many rows had been removed, and which.
+    removed: u32
+    rows: Shared<Vec<u64>>
+    /// Those of most of them, and of the few that came later.
+    base: Shared<Table>
+    since: Shared<Table>
+    /// As much of both as a page with [[FIRST]] values needs, see [[first_taken]].
+    first: Shared<Table>
+    /// The column's numbers as they're sorted, if they aren't too many, and how many it has.
+    figures: Shared<Vec<u64>>
+    numbers: u32
+    /// Its texts, if they aren't too many.
+    names: Option<Vec<str>>
+}
+
+/// Those of a field, for all segments with removed rows.
+linear struct Gone { columns: Vec<GoneColumn> }
+
+/// So many values of later rows go into the table of the others, which has to be copied for it.
+priv const LATER_VALUES: u64 = 2048
+
+/// A new column with other numbers can take over what's known if it has no more numbers than this.
+priv const FIGURES: u32 = 1 << 16
+
+/// And only if it has the same texts and no more than this. `true` and `false` can come and go like numbers.
+priv const NAMES: u32 = 16
+
+/// A page has no more values of a field than this unless the settings say otherwise.
+priv const FIRST: u64 = 100
+
+/// If one row of so many has been removed, going through all of them at once is quicker than finding each.
+priv const SPARSE: u64 = 24
+
+/// The key for the removed rows of a field, which is none of its numbers or shared values.
+const GONE: u64 = 1 << 21
+fn gone_of(field: u16) -> u64 { GONE | field.to_u64() }
+
+fn Table.at(t: Table, p: u32) -> u32 {
+    if !t.each.is_empty() { return t.each[p.to_u64()] }
+    let i = lower_bound(t.places, p.to_u64())
+    if i < t.places.len() && t.places[i] == p { t.counts[i] } else { 0 }
+}
+
+priv fn Table.size(t: Table) -> u64 { (t.each.len() + t.places.len() + t.counts.len()) * 4 }
+
+/// The counts of both together, for a column with so many values.
+fn Table.plus(t: Table, more: Table, values: u32) -> Table {
+    if t.each.is_empty() && more.each.is_empty() {
+        let out = Table {}
+        let (i, j) = (0u64, 0u64)
+        while i < t.places.len() || j < more.places.len() {
+            let a = if i < t.places.len() { t.places[i] } else { std.u32.MAX }
+            let b = if j < more.places.len() { more.places[j] } else { std.u32.MAX }
+            let n = 0u32
+            if a <= b { n += t.counts[i]; i += 1 }
+            if b <= a { n += more.counts[j]; j += 1 }
+            out.places.push(std.num.min(a, b))
+            out.counts.push(n)
+        }
+        // A number for each place takes less by then.
+        if out.places.len() * 2 <= values.to_u64() { return out }
+        let each = Vec.filled<u32>(values.to_u64() + 1, 0)
+        for k in 0..out.places.len() { each[out.places[k].to_u64()] = out.counts[k] }
+        return Table { each }
+    }
+    let each = if t.each.is_empty() { more.each.clone() } else { t.each.clone() }
+    let other: view Table = if t.each.is_empty() { t } else { more }
+    for i in 0..other.each.len() { each[i] += other.each[i] }
+    for k in 0..other.places.len() { each[other.places[k].to_u64()] += other.counts[k] }
+    Table { each }
+}
+
+priv fn table_of(move x: Counts) -> Table {
+    match move x {
+        .Each(counts) => Table { each: move counts }
+        .Some { places, counts } => Table { places: move places, counts: move counts }
+        _ => Table {}
+    }
+}
+
+/// Counts the values of these removed rows. `bits` has them too, and maybe others if they're `some`.
+priv fn count_gone(c: sic.index.Column, rows: [u32], bits: [u64], some: bool) -> Table {
+    if some || rows.len() * SPARSE < c.docs.to_u64() { return table_of(count_rows(c, rows)) }
+    let each = Vec.filled<u32>(c.values.to_u64() + 1, 0)
+    let (room, run, from) = (sic.index.Room.new(), Vec.new<u8>(), 0u32)
+    while from < c.docs {
+        let n = std.num.min(c.docs - from, 1u32 << 16)
+        run.clear()
+        for i in 0..sic.index.run_size(n) / 8 {
+            let k = (from >> 6).to_u64() + i
+            let x = if k < bits.len { bits[k] } else { 0u64 }
+            for j in 0u32..8 { run.push(((x >> (j * 8)) & 255).to_u8()) }
+        }
+        if !is_zero(run) { c.tally(run, from, n, mut room, mut each) }
+        from += n
+    }
+    // Few places take less by themselves.
+    let n = 0u64
+    for p in 0..c.values { if each[p.to_u64()] > 0 { n += 1 } }
+    if n * 2 > c.values.to_u64() { return Table { each } }
+    let (places, counts) = (Vec.with_capacity<u32>(n), Vec.with_capacity<u32>(n))
+    for p in 0..c.values { if each[p.to_u64()] > 0 { places.push(p); counts.push(each[p.to_u64()]) } }
+    Table { places, counts }
+}
+
+/// The numbers of a column as they're sorted, or none if there are too many.
+priv fn figures_of(c: sic.index.Column) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if c.numbers == 0 || c.numbers > FIGURES { return out }
+    let w = c.walk(0)
+    loop {
+        out.push(sic.index.sortable(w.number))
+        if out.len() == c.numbers.to_u64() || !c.pass(mut w) { return out }
+    }
+}
+
+/// The texts of a column, or none if there are too many.
+priv fn names_of(c: sic.index.Column) -> Option<Vec<str>> {
+    if c.values - c.numbers > NAMES { return .None }
+    .Some([std.text.from_utf8_lossy(c.walk(p).text) for p in c.numbers..c.values])
+}
+
+/// Where a place is among other numbers. `at` has that for the old ones, and the texts are behind them.
+priv fn place_now(at: [u32], numbers: u64, p: u64) -> u32 { if p < at.len { at[p] } else { (p - at.len + numbers).to_u32() } }
+
+/// The table for a column of the same rows in which other rows got other numbers. None if one that's counted isn't there.
+priv fn Table.moved(t: Table, old: [u64], new: [u64], c: sic.index.Column) -> Option<Table> {
+    // Where the numbers went.
+    let (at, j) = ([std.u32.MAX for _ in old], 0u64)
+    for i in 0..old.len {
+        while j < new.len && new[j] < old[i] { j += 1 }
+        if j < new.len && new[j] == old[i] { at[i] = j.to_u32() }
+    }
+    if t.each.is_empty() {
+        let places = [place_now(at, new.len, p.to_u64()) for p in t.places]
+        return if places.contains(std.u32.MAX) { .None } else { .Some(Table { places, counts: t.counts.clone() }) }
+    }
+    let each = Vec.filled<u32>(c.values.to_u64() + 1, 0)
+    for p in 0..t.each.len() - 1 {
+        if t.each[p] == 0 { continue }
+        let q = place_now(at, new.len, p)
+        if q == std.u32.MAX { return .None }
+        each[q.to_u64()] = t.each[p]
+    }
+    .Some(Table { each })
+}
+
+priv fn GoneColumn.share(x: GoneColumn) -> GoneColumn {
+    GoneColumn { id: x.id, piece: x.piece, removed: x.removed, rows: x.rows.share(), base: x.base.share(), since: x.since.share(), first: x.first.share(), figures: x.figures.share(), numbers: x.numbers, names: x.names.clone() }
+}
+
+priv fn GoneColumn.release(move x: GoneColumn) {
+    let GoneColumn { rows, base, since, first, figures, .. } = move x
+    Shared.release(move rows)
+    Shared.release(move base)
+    Shared.release(move since)
+    Shared.release(move first)
+    Shared.release(move figures)
+}
+
+fn Gone.share(x: Gone) -> Gone {
+    let out: Vec<GoneColumn> = []
+    for i in 0..x.columns.len() { out.push_linear(x.columns[i].share()) }
+    Gone { columns: move out }
+}
+
+fn Gone.release(move x: Gone) {
+    let Gone { columns } = move x
+    columns.drain_with { move c => GoneColumn.release(move c) }
+}
+
+/// The bytes it takes. Fields can share the rows, which are counted for each.
+priv fn Gone.size(x: Gone) -> u64 {
+    let n = 0u64
+    for i in 0..x.columns.len() {
+        let c: view GoneColumn = x.columns[i]
+        n += Shared.with(c.rows, { r => r.len() * 8 }) + Shared.with(c.base, { t => t.size() }) + Shared.with(c.since, { t => t.size() }) + Shared.with(c.first, { t => t.size() }) + Shared.with(c.figures, { f => f.len() * 8 })
+    }
+    n
+}
+
+/// Rows of a segment that were removed after the first `then` of them.
+priv linear struct Later { piece: u64, then: u32, rows: Vec<u32>, bits: Shared<Vec<u64>> }
+
+/// What's to be done for a column: nothing if `now` says the same as `then`.
+@derive(Copy)
+priv struct Due { known: Option<u64>, then: u32, now: u32 }
+
+/// What's known of a column of a segment with removed rows. An earlier column of the segment will do if this one only has other numbers.
+priv fn Gone.due(x: Gone, s: sic.index.Snapshot, o: Open) -> Due {
+    let (piece, now, _) = s.state_of(o.segment)
+    let c = o.column
+    for i in 0..x.columns.len() {
+        let k: view GoneColumn = x.columns[i]
+        if k.piece != piece || k.removed > now { continue }
+        if k.id == o.id || (k.numbers <= FIGURES && c.numbers <= FIGURES && k.names.is_some() && k.names == names_of(c)) { return Due { known: .Some(i), then: k.removed, now } }
+    }
+    Due { known: .None, then: 0, now }
+}
+
+/// What's to be taken off the counts of all documents, for each of these fields. None if it takes reading more than `most` values to know,
+/// or if there's no room to keep it and it takes as many. Then it's asked for, for later searches.
+fn Numberings.gone(k: Numberings, s: sic.index.Snapshot, uid: str, fields: [u16], most: u64, mut out: Vec<Gone>) -> bool {
+    let left = 0u64
+    let short: Vec<bool> = []
+    for f in fields {
+        let known = k.find_gone(s, f)
+        let n = 0u64
+        for o in columns_of(s, f) { let d = known.due(s, o); n += (d.now - d.then).to_u64() }
+        left += n
+        short.push(n > 0)
+        out.push_linear(move known)
+    }
+    if left > most {
+        for i in 0..fields.len { if short[i] { k.ask(s, uid, gone_of(fields[i])) } }
+        return false
+    }
+    let later: Vec<Later> = []
+    defer later.drain_with { move x => let Later { bits, .. } = move x; Shared.release(move bits) }
+    for i in 0..fields.len {
+        if out[i].bring(s, fields[i], mut later) is .Some(new) { k.keep_gone(s, fields[i], new); Gone.release(std.mem.replace(mut out[i], move new)) }
+    }
+    true
+}
+
+/// Finds out what the search wasn't to wait for.
+fn Numberings.bring_gone(k: Numberings, s: sic.index.Snapshot, field: u16) {
+    let known = k.find_gone(s, field)
+    let later: Vec<Later> = []
+    let next = known.bring(s, field, mut later)
+    if (move next) is .Some(new) { k.keep_gone(s, field, new); Gone.release(move new) }
+    later.drain_with { move x => let Later { bits, .. } = move x; Shared.release(move bits) }
+    Gone.release(move known)
+}
+
+/// With so many removed rows that nothing is known about, it's worth looking whether a search would have to wait for them.
+pub const MANY_REMOVED: u64 = 4096
+
+/// Whether many rows were removed since any field was brought up to date.
+pub fn Numberings.is_behind(k: Numberings, s: sic.index.Snapshot) -> bool {
+    let (all, most, dir) = (0u64, 0u64, s.directory())
+    for i in 0..s.segments() { all += s.state_of(i).1.to_u64() }
+    if all < MANY_REMOVED { return false }
+    Shared.with_mutex(k.inner) { mut l =>
+        for i in 0..l.all.len() {
+            if l.all[i].dir != dir { continue }
+            if l.all[i].gone is .Some(x) {
+                let n = 0u64
+                for j in 0..s.segments() {
+                    let (piece, now, _) = s.state_of(j)
+                    if x.columns.find_index({ c => c.piece == piece && c.removed <= now }) is .Some(at) { n += x.columns[at].removed.to_u64() }
+                }
+                most = std.num.max(most, n)
+            }
+        }
+    }
+    all - most >= MANY_REMOVED
+}
+
+/// Asks for the removed rows of all fields that can have facets, if a search for all of them would leave them for later.
+pub fn Rules.look_at_removed(r: Rules, s: sic.index.Snapshot, kept: Numberings, uid: str) {
+    let (left, short) = (0u64, Vec.new<u16>())
+    for i in 0..s.fields().len() {
+        if !r.filters(s.fields()[i]) { continue }
+        let known = kept.find_gone(s, i.to_u16())
+        let n = 0u64
+        for o in columns_of(s, i.to_u16()) { let d = known.due(s, o); n += (d.now - d.then).to_u64() }
+        Gone.release(move known)
+        if n > 0 { left += n; short.push(i.to_u16()) }
+    }
+    if left > (Bounds {}).at_once { for f in short { kept.ask(s, uid, gone_of(f)) } }
+}
+
+/// The same for this state of the index, or none if it's right already.
+priv fn Gone.bring(x: Gone, s: sic.index.Snapshot, field: u16, mut later: Vec<Later>) -> Option<Gone> {
+    let columns: Vec<GoneColumn> = []
+    let changed = false
+    for o in columns_of(s, field) {
+        let d = x.due(s, o)
+        if d.now == 0 { continue }
+        if d.known is .Some(i) { if d.then == d.now && x.columns[i].id == o.id { columns.push_linear(x.columns[i].share()); continue } }
+        changed = true
+        columns.push_linear(x.bring_column(s, o, d, mut later))
+    }
+    // The others are of segments that are gone, or of a state after this one.
+    if changed || columns.len() < x.columns.len() { return .Some(Gone { columns: move columns }) }
+    columns.drain_with { move c => GoneColumn.release(move c) }
+    .None
+}
+
+priv fn Gone.bring_column(x: Gone, s: sic.index.Snapshot, o: Open, d: Due, mut later: Vec<Later>) -> GoneColumn {
+    let (c, piece) = (o.column, s.state_of(o.segment).0)
+    let (base, since, then) = (Shared.new(Table {}), Table {}, 0u32)
+    let same = if d.known is .Some(i) { if x.columns[i].id == o.id { Option<Shared<Vec<u64>>>.Some(x.columns[i].figures.share()) } else { Option<Shared<Vec<u64>>>.None } } else { Option<Shared<Vec<u64>>>.None }
+    let figures = match move same { .Some(f) => move f, .None => Shared.new(figures_of(c)) }
+    if d.known is .Some(i) {
+        let k: view GoneColumn = x.columns[i]
+        // Rows that aren't removed any more can't be, but then nothing of it is right.
+        let holds = Shared.with(k.rows) { old => s.segment(o.segment).removed().has_all(old) }
+        if holds && k.id == o.id {
+            Shared.release(std.mem.replace(mut base, k.base.share()))
+            since = Shared.with(k.since) { t => t.clone() }
+            then = k.removed
+        } else if holds {
+            let moved: Option<(Table, Table)> = Shared.with(k.figures) { old =>
+                let .Some(a) = Shared.with(k.base) { t => Shared.with(figures) { new => t.moved(old, new, c) } } else { return .None }
+                let .Some(b) = Shared.with(k.since) { t => Shared.with(figures) { new => t.moved(old, new, c) } } else { return .None }
+                .Some((move a, move b))
+            }
+            if move moved is .Some((a, b)) { Shared.release(std.mem.replace(mut base, Shared.new(move a))); since = move b; then = k.removed }
+        }
+    }
+    let at = later_rows(s, o.segment, piece, then, if d.known is .Some(i) { .Some(x.columns[i].rows) } else { .None }, mut later)
+    let rows = later[at].bits.share()
+    if later[at].rows.len() > 0 {
+        let more = Shared.with(rows) { bits => count_gone(c, later[at].rows, bits, then > 0) }
+        since = if since.places.is_empty() && since.each.is_empty() { move more } else { since.plus(more, c.values) }
+    }
+    if since.each.len() > 0 || since.places.len() > LATER_VALUES {
+        let all = Shared.with(base) { t => if t.each.is_empty() && t.places.is_empty() { std.mem.take(mut since) } else { t.plus(since, c.values) } }
+        since = Table {}
+        Shared.release(std.mem.replace(mut base, Shared.new(move all)))
+    }
+    let first = Shared.with(base) { t => first_taken(c, t, since, FIRST) }
+    GoneColumn { id: o.id, piece, removed: d.now, rows: move rows, base: move base, since: Shared.new(move since), first: Shared.new(move first), figures: move figures, numbers: c.numbers, names: names_of(c) }
+}
+
+/// Which of `later` has the rows of a segment that were removed after the first `then`, which `old` has. Fields asked for together share them.
+priv fn later_rows(s: sic.index.Snapshot, i: u64, piece: u64, then: u32, old: Option<view Shared<Vec<u64>>>, mut later: Vec<Later>) -> u64 {
+    let same = later.len()
+    for k in 0..later.len() {
+        if later[k].piece != piece { continue }
+        if later[k].then == then { return k }
+        same = k
+    }
+    let rows: Vec<u32> = []
+    let none: Vec<u64> = []
+    if then > 0 && old is .Some(old) { Shared.with(old) { was => removed_since(s.segment(i), was) { row => rows.push(row) } } }
+    else { removed_since(s.segment(i), none) { row => rows.push(row) } }
+    let all = if same < later.len() { later[same].bits.share() } else { Shared.new(s.segment(i).removed().to_vec()) }
+    later.push_linear(Later { piece, then, rows: move rows, bits: move all })
+    later.len() - 1
+}
+
+/// What's kept of a field, maybe from an earlier or a later generation. Nothing if there isn't any.
+priv fn Numberings.find_gone(k: Numberings, s: sic.index.Snapshot, field: u16) -> Gone {
+    let (dir, key) = (s.directory(), gone_of(field))
+    Shared.with_mutex(k.inner) { mut l =>
+        l.clock += 1
+        for i in 0..l.all.len() {
+            if l.all[i].key != key || l.all[i].dir != dir { continue }
+            l.all[i].used = l.clock
+            if l.all[i].gone is .Some(x) { return x.share() }
+        }
+        Gone { columns: [] }
+    }
+}
+
+priv fn Numberings.keep_gone(k: Numberings, s: sic.index.Snapshot, field: u16, x: Gone) {
+    k.add(Late { dir: s.directory(), key: gone_of(field), used: 0, bytes: x.size(), made: s.generation(), generation: s.generation(), numbers: .None, gone: .Some(x.share()) })
+}
+
+/// In how many of all documents the values of these columns of a field are, as far as a page needs it that has its first `most` numbers
+/// and texts, the least number and the greatest. For others it says too much.
+fn Gone.first_counts(x: Gone, s: sic.index.Snapshot, columns: [Open], most: u64) -> Vec<Counts> {
+    // With numbers enough the page goes through all texts, as some may be spelled like one of them.
+    let numbers = 0u64
+    for o in columns { numbers += o.column.numbers.to_u64() }
+    let out: Vec<Counts> = []
+    for o in columns {
+        let at = x.columns.find_index({ c => c.id == o.id && c.piece == s.state_of(o.segment).0 })
+        let removed: Counts = .Some { places: [], counts: [] }
+        if at is .Some(i) {
+            let texts = numbers >= most && o.column.values > o.column.numbers
+            removed = if most <= FIRST && !texts { Shared.with(x.columns[i].first) { t => counts_of(t.clone()) } } else { Shared.with(x.columns[i].base) { base => Shared.with(x.columns[i].since) { since =>
+                counts_of(if texts || most > o.column.values.to_u64() { base.plus(since, o.column.values) } else { first_taken(o.column, base, since, most) })
+            } } }
+        }
+        out.push(.Whole(std.Box.new(removed)))
+    }
+    out
+}
+
+priv fn counts_of(move t: Table) -> Counts {
+    let Table { each, places, counts } = move t
+    if each.is_empty() { .Some { places, counts } } else { .Each(each) }
+}
+
+/// Both together for the first `most` numbers and texts that not all documents with them are gone of, and the last numbers.
+priv fn first_taken(c: sic.index.Column, base: Table, since: Table, most: u64) -> Table {
+    let (places, counts, w) = (Vec.new<u32>(), Vec.new<u32>(), sic.index.Walk.none())
+    // One more than the page has is looked for, and one more than that is looked at.
+    let (enough, left, p) = (most + 2, 0u64, 0u32)
+    while p < c.numbers && left < enough {
+        let n = base.at(p) + since.at(p)
+        if n > 0 { places.push(p); counts.push(n); c.go(mut w, p) }
+        if n == 0 || w.count > n { left += 1 }
+        p += 1
+    }
+    let (last, q) = (Vec.new<(u32, u32)>(), c.numbers)
+    while q > p {
+        q -= 1
+        let n = base.at(q) + since.at(q)
+        if n == 0 { break }
+        last.push((q, n))
+        if c.walk(q).count > n { break }
+    }
+    for i in 0..last.len() { let x = last[last.len() - 1 - i]; places.push(x.0); counts.push(x.1) }
+    p = c.numbers
+    left = 0
+    w = sic.index.Walk.none()
+    while p < c.values && left < enough {
+        // A text counts once, however many spellings it has.
+        let (end, any) = (c.last(p), false)
+        while p < end {
+            let n = base.at(p) + since.at(p)
+            if n > 0 { places.push(p); counts.push(n); c.go(mut w, p) }
+            if n == 0 || w.count > n { any = true }
+            p += 1
+        }
+        if any { left += 1 }
+    }
+    Table { places, counts }
+}

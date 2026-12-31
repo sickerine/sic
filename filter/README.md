@@ -75,6 +75,10 @@ by their beginning, with typos. Both ask the windows from several threads.
   `next` and `number` in a thread of its own. Until then, and as long as a field has no room, values that are just as frequent go by
   themselves, the greatest first. So do those of fields with more than 1,048,576. Once there are numbers, what counts is what's in
   the documents, and joining segments doesn't change an answer.
+- For all documents and in the order of names the counts are those stored with the values, less the removed rows. Whoever has the
+  `Numberings` keeps how often each value is in those, in the same 32 MB, and after a commit reads only the rows that it removed. If more
+  than 65,536 values are to be read for that, the search counts all documents instead and leaves them to the same thread. The server asks
+  for them after a batch and after a start already, see `look_at_removed`.
 - On fields with too many places to number, a distribution by count keeps a page of winners and one more to detect ties.
   Above 32 million places the walk uses the counts stored with the values for a whole segment, or counts matching rows again
   for each stretch of places. The tables then hold at most 32 Mi entries across the columns, plus rounding.
