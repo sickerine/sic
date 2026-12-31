@@ -11,6 +11,8 @@ struct Late {
     start: u64
     at: u64
     heard: view Heard
+    /// Whether all documents are allowed, and what's asked is how two of them are ordered.
+    by_value: bool = false
 }
 
 /// How often the columns were asked about a window at all, and how often after the time. The compiler refuses a search over a type
@@ -40,14 +42,17 @@ fn Late.ask(c: Late) {
 }
 
 impl Columns for Late {
-    fn selection(c: Self) -> Selection { .Windows }
+    fn selection(c: Self) -> Selection { if c.by_value { .All } else { .Windows } }
     fn allows(c: Self, s: sic.index.Snapshot, w: sic.index.Window, mut bits: Vec<u64>) -> bool {
-        c.ask()
+        if !c.by_value { c.ask() }
         if c.settings.over(c.start) { let _ = c.heard.add(true) }
         Columns.allows(c.all, s, w, mut bits)
     }
     fn distance(c: Self, s: sic.index.Snapshot, rule: str, doc: u32) -> Option<f64> { Columns.distance(c.all, s, rule, doc) }
-    fn order(c: Self, s: sic.index.Snapshot, rule: str, a: u32, b: u32) -> Ordering { Columns.order(c.all, s, rule, a, b) }
+    fn order(c: Self, s: sic.index.Snapshot, rule: str, a: u32, b: u32) -> Ordering {
+        if c.by_value { c.ask() }
+        Columns.order(c.all, s, rule, a, b)
+    }
     fn ranks(c: Self, s: sic.index.Snapshot, rule: str, docs: [u32]) -> Vec<u64> { Columns.ranks(c.all, s, rule, docs) }
     fn no_later(c: Self, s: sic.index.Snapshot, rule: str, doc: u32, ties: bool, whole: bool) -> Option<sic.filter.Finder> { Columns.no_later(c.all, s, rule, doc, ties, whole) }
     fn ends_first(c: Self, s: sic.index.Snapshot, rule: str) -> bool { Columns.ends_first(c.all, s, rule) }
@@ -68,7 +73,7 @@ fn answered(s: Reader<Late>, settings: Settings, q: Query, facets: bool) -> (Ans
 
 // Start close to the deadline so the wait in Late.ask is short. If the clock beat us to
 // the chosen window, give it longer, up to the whole time the search had to begin with.
-fn cut_at(s: Reader<Table>, settings: Settings, mut q: Query, at: u64, facets: bool) -> (Answer, bool) {
+fn cut_at(s: Reader<Table>, settings: Settings, mut q: Query, at: u64, facets: bool, by_value: bool = false) -> (Answer, bool) {
     let ms = settings.cutoff_ms ?? 0
     let left = std.num.min(1u64, ms)
     loop {
@@ -76,7 +81,7 @@ fn cut_at(s: Reader<Table>, settings: Settings, mut q: Query, at: u64, facets: b
         defer Heard.close(move heard)
         let start = std.perf.now_ns() - (ms - left) * 1_000_000
         q.started = .Some(start)
-        let late = Late { all: s.columns, settings, start, at, heard }
+        let late = Late { all: s.columns, settings, start, at, heard, by_value }
         let reader: Reader<Late> = Reader { snapshot: s.snapshot, tokenizer: s.tokenizer, columns: late }
         let (page, _) = answered(reader, settings, q, facets)
         let forced = Shared.with_mutex(heard.counts) { mut counts => counts.2 }
@@ -1211,5 +1216,54 @@ test "a one letter prefix keeps the count when time runs out while finding its f
             let page = search(s, settings, Query { q: "a", limit: 1, started: .Some(start) })
             assert page.hits.len() == 1 && page.total == 1
         }
+    }
+}
+
+test "a page from the best values on that time cuts short is either right or says that it isn't" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        let titles = ["red apple", "red apple", "red apple", "apple red", "red small apple", "small apple"]
+        for part in 0..2 {
+            let b = sic.index.Batch.new()
+            if part == 0 { b.settings = .Some(sic.index.Settings { searchable: ["title", "body"], sortable: ["n"] }) }
+            for i in part * 20_000..(part + 1) * 20_000 { b.put("{\"id\":$i,\"title\":\"${titles[r.below(titles.len())]}\",\"body\":\"small\",\"n\":${r.below(9000)}}") }
+            let _ = store.write(b, 96 << 20)?
+        }
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        settings.rules = ["words", "typo", "proximity", "attributeRank", "sort", "wordPosition", "exactness"]
+        settings.room.kept = 512
+        settings.room.titled = 32
+        let (tried, cut) = (0u64, 0u64)
+        for by in ["n:asc", "n:desc"] {
+            let table: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns: Table { sort: sic.filter.Sort.prepare(snapshot, [by.clone()]) } }
+            let q = Query { q: "red apple ", sort: [by.clone()], limit: 5 + r.below(16) }
+            settings.cutoff_ms = .None
+            // How often two values are compared, without and with the best ones first.
+            let asked = [0u64, 0]
+            for i in 0..2 {
+                settings.room.usual = [0u64, 1000][i]
+                let heard = Heard.new()
+                defer Heard.close(move heard)
+                let calm: Reader<Late> = Reader { snapshot, tokenizer: settings.splitter(), columns: Late { all: table.columns, settings, start: 0, at: std.u64.MAX, heard, by_value: true } }
+                let _ = search(calm, settings, q)
+                asked[i] = heard.all().0
+            }
+            if asked[0] != asked[1] { tried += 1 }
+            let want = with_previous(table, settings, q, 8192, Plan {}).evaluate_all(table, settings, q)
+            settings.cutoff_ms = .Some(2000)
+            for turn in 0..8 {
+                let at = if turn == 0 { std.num.max(asked[1], 1) - 1 } else { r.below(std.num.max(asked[1], 1)) }
+                let (page, reached) = cut_at(table, settings, mut q, at, false, true)
+                if reached { cut += 1 }
+                let text = "$by, ${q.limit}, at $at of ${asked[1]}"
+                if page.hits.len() != q.limit || page.total != settings.maximum { std.test.fail_msg("$text: ${page.hits.len()} hits of ${page.total}") }
+                if !page.degraded && told(table, page) != told(table, want) { std.test.fail_msg("$text: ${first_apart(table, page, want)}") }
+            }
+        }
+        assert tried > 0 && cut > 0
     }
 }
