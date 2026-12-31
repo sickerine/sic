@@ -1,0 +1,179 @@
+namespace sic.packed
+
+// A full group has four lanes. Headers 0..32 are widths. In 64..255 the
+// high bits choose 5..10, bit 4 chooses one or two bytes per exception,
+// and the low four bits give their count less one. The highest codes in
+// the lanes address the exceptions in order, each stored less the cut.
+
+/// Number of bytes in a full step group, including its header.
+@inline(always)
+pub fn step_bytes(tag: u8) -> u64 {
+    if tag < 64 { return 1 + 16 * tag.to_u64() }
+    let n = 1 + (tag & 15).to_u64()
+    49 + ((tag.to_u64() >> 5) << 4) + (n << ((tag.to_u64() >> 4) & 1))
+}
+
+/// Reads step i in the group following the header tag.
+@inline(always)
+@overflow(wrap)
+pub fn step_at(src: [u8], i: u64, tag: u8) -> u32 {
+    if tag < 64 { return value(src, i, tag.to_u32()) }
+    let w = 3 + (tag.to_u32() >> 5)
+    let cut = (1u32 << w) - 1 - (tag & 15).to_u32()
+    let x = value(src, i, w)
+    if x < cut { return x }
+    let at = 16 * w.to_u64()
+    let j = (x - cut).to_u64()
+    if tag & 16 == 0 { cut + src[at + j].to_u32() }
+    else { cut + std.bytes.load_u16_le(src, at + 2 * j).to_u32() }
+}
+
+// Keep the shifts constant for the six widths of an indirect group.
+@inline(always)
+priv fn eight_rows(src: [u8], i: u64, w: u32, mut out: [u32; 128]) {
+    std.simd.u32x4.store_slice(row(src, i, w), mut out, i * 4)
+    std.simd.u32x4.store_slice(row(src, i + 1, w), mut out, i * 4 + 4)
+    std.simd.u32x4.store_slice(row(src, i + 2, w), mut out, i * 4 + 8)
+    std.simd.u32x4.store_slice(row(src, i + 3, w), mut out, i * 4 + 12)
+    std.simd.u32x4.store_slice(row(src, i + 4, w), mut out, i * 4 + 16)
+    std.simd.u32x4.store_slice(row(src, i + 5, w), mut out, i * 4 + 20)
+    std.simd.u32x4.store_slice(row(src, i + 6, w), mut out, i * 4 + 24)
+    std.simd.u32x4.store_slice(row(src, i + 7, w), mut out, i * 4 + 28)
+}
+
+@inline(always)
+priv fn fixed(src: [u8], w: u32, mut out: [u32; 128]) {
+    eight_rows(src, 0, w, mut out)
+    eight_rows(src, 8, w, mut out)
+    eight_rows(src, 16, w, mut out)
+    eight_rows(src, 24, w, mut out)
+}
+
+priv fn narrow(src: [u8], w: u32, mut out: [u32; 128]) {
+    if w == 5 { fixed(src, 5, mut out); return }
+    if w == 6 { fixed(src, 6, mut out); return }
+    if w == 7 { fixed(src, 7, mut out); return }
+    if w == 8 { fixed(src, 8, mut out); return }
+    if w == 9 { fixed(src, 9, mut out); return }
+    if w == 10 { fixed(src, 10, mut out); return }
+    unpack(src, w, mut out)
+}
+
+@inline(always)
+priv fn marked(xs: [u32; 128], i: u64, cut: simd<u32, 8>) -> u64 {
+    (std.simd.u32x8.load_slice(xs, i) >= cut).bitmask().to_u64()
+}
+
+/// Reads the 128 steps following the header tag.
+@overflow(wrap)
+pub fn step_group(src: [u8], tag: u8, mut out: [u32; 128]) {
+    if tag < 64 { unpack(src, tag.to_u32(), mut out); return }
+    let w = 3 + (tag.to_u32() >> 5)
+    narrow(src, w, mut out)
+    let cut = (1u32 << w) - 1 - (tag & 15).to_u32()
+    let least = std.simd.u32x8.splat(cut)
+    let at = 16 * w.to_u64()
+    for j in 0..4u64 {
+        let i = j * 32
+        let bits = marked(out, i, least) | (marked(out, i + 8, least) << 8) |
+            (marked(out, i + 16, least) << 16) | (marked(out, i + 24, least) << 24)
+        while bits != 0 {
+            let slot = i + bits.trailing_zeros()
+            if tag & 16 == 0 { out[slot] = cut + src[at].to_u32(); at += 1 }
+            else { out[slot] = cut + std.bytes.load_u16_le(src, at).to_u32(); at += 2 }
+            bits &= bits - 1
+        }
+    }
+}
+
+// Reserve the highest n codes for n large steps. Reserving codes can
+// displace more steps, so count again until the cutoff stays put.
+@overflow(wrap)
+priv fn exceptions(xs: [u32], width: u32) -> u32 {
+    let n = 0u32
+    while n <= 16 {
+        let cut = std.simd.u32x8.splat((1u32 << width) - n)
+        let count = 0u64
+        for i in 0..16u64 {
+            count += (std.simd.u32x8.load_slice(xs, i * 8) >= cut).bitmask().to_u64().popcount()
+        }
+        if count == n.to_u64() { return n }
+        n = count.to_u32()
+    }
+    0
+}
+
+/// Appends the 128 steps with their header, given the maximum and its bit width.
+/// Plain packing wins ties. A further bit in every lane costs 16 bytes.
+@overflow(wrap)
+pub fn pack_steps(xs: [u32], high: u32, width: u32, mut out: std.bytes.Bytes) requires xs.len() == 128 && width <= 32 {
+    let (best, tag) = (16 * width, width.to_u8())
+    let w = 5u32
+    while w <= 10 && 16 * w < best && high < 65536 + 1024 {
+        let n = exceptions(xs, w)
+        if n > 0 {
+            let cut = (1u32 << w) - n
+            let extra = high - cut
+            let wide = if extra < 256 { 0u32 } else { 1u32 }
+            let size = 16 * w + (n << wide)
+            if extra < 65536 && size < best {
+                best = size
+                tag = (64 + 32 * (w - 5) + 16 * wide + n - 1).to_u8()
+            }
+        }
+        w += 1
+    }
+    out.push_byte(tag)
+    if tag < 64 { pack(xs, width, mut out); return }
+    w = 3 + (tag.to_u32() >> 5)
+    let cut = (1u32 << w) - 1 - (tag & 15).to_u32()
+    let codes: [u32; 128] = [0; 128]
+    let next = cut
+    for i in 0..128u64 {
+        if xs[i] < cut { codes[i] = xs[i] }
+        else { codes[i] = next; next += 1 }
+    }
+    pack(codes, w, mut out)
+    for x in xs {
+        if x < cut { continue }
+        if tag & 16 == 0 { out.push_byte((x - cut).to_u8()) }
+        else { out.push_u16_le((x - cut).to_u16()) }
+    }
+}
+
+test "large steps can be read alone, together and added up" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for h in 64u64..256 {
+        let tag = h.to_u8()
+        let k = (h - 64) / 32 + 5
+        let n = h % 16 + 1
+        let cut = (1u64 << k) - n
+        let wide = h % 32 >= 16
+        let xs: [u32; 128] = [0; 128]
+        for i in 0..128 { xs[i] = r.below(cut).to_u32() }
+        let d = std.bytes.Bytes.new()
+        for j in 0..n {
+            let slot = if j == 0 { 0u64 } else if j + 1 == n { 127u64 } else { j * 8 + r.below(8) }
+            xs[slot] = (cut + j).to_u32()
+        }
+        pack(xs, k.to_u32(), mut d)
+        for i in 0..128 {
+            if xs[i] >= cut.to_u32() {
+                let extra = r.below(if wide { 65536u64 } else { 256u64 })
+                xs[i] = (cut + extra).to_u32()
+                if wide { d.push_u16_le(extra.to_u16()) } else { d.push_byte(extra.to_u8()) }
+            }
+        }
+        assert d.len() + 1 == step_bytes(tag)
+        let out: [u32; 128] = [0; 128]
+        step_group(d, tag, mut out)
+        assert out == xs
+        let sum = 37u32
+        step_sums(d, tag, sum, mut out)
+        for i in 0..128 {
+            assert step_at(d, i, tag) == xs[i]
+            sum += xs[i]
+            assert out[i] == sum
+        }
+    }
+}

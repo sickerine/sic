@@ -89,20 +89,38 @@ def make(data):
         def said(n): return gap.join(chance.choices(some, cum_weights=heavy, k=n))
         lines(f"{data}/languages/{language}.ndjson", ({"id": i, "title": said(chance.randint(2, 5)), "text": ("。" if language in ("zh", "ja") else ". ").join(said(chance.randint(9, 25)) + (f" {usual(1)} " if chance.random() < .2 else "") for _ in range(chance.randint(2, 9)))} for i in range(400)))
 
+    # Sorting common words uses a different walk from eight windows on. A much smaller second upload stays a segment of its own.
+    for part, start, end in [(0, 0, 8), (1, 8, 9)]:
+        lines(f"{data}/windows/{part}.ndjson", ({"id": i, "text": usual(4), "body": usual(6), "year": chance.randrange(1990, 2025),
+                                                "n": chance.randrange(5000)} for i in range(start * 65536, end * 65536)))
+
 
 def counted(name, data):
     """The searches of count.py, for its two sets and more shapes."""
     count.WHOLE.setdefault(name, 3000), count.YEARS.setdefault(name, "year")
+    if name == "windows":
+        shape = bench.SETS["changes"]
+        bench.SETS[name] = {**shape, "files": "windows/*.ndjson", "settings": {**shape["settings"], "searchableAttributes": ["text", "body"],
+                                                          "sortableAttributes": ["n", "year"], "searchCutoffMs": 60000}}
     plan, files, asked = count.prepared(name, data)
-    whole, late = count.others(name, files, asked, random.Random(3))
     asked["boolean"] = [b for b in asked["boolean"] if not OPERATOR.search(re.sub(r" OR |\) NOT ", " ", b["boolean"]))]
+    if name == "windows":
+        # Besides a few scattered matches, cover a sort with many ties at the page boundary.
+        asked["few"] = [{**q, "filter": f"n >= {n}", "showRankingScore": True} for q, n in zip(asked["typing"], (4999, 4995, 4980, 4950))]
+        asked["tied"] = [{**q, "sort": ["year:asc"], "showRankingScore": True} for q in asked["common"][:4]]
+        asked["distinct_narrow"] = [{"q": "", "filter": f, "distinct": field, "sort": [order], "showRankingScore": True}
+                                    for field in ("year", "n") for f in ("n < 15", "year < 1994") for order in ("year:asc", "n:desc")]
+    searches = [("/indexes/docs/ask" if kind.startswith("ask") else SEARCH, b) for kind, bodies in asked.items() for b in bodies]
+    if name == "windows":
+        return {"indexes": {"docs": plan["settings"]}, "loads": [("POST", DOCS, f, LINES) for f in files], "asked": searches}
+    whole, late = count.others(name, files, asked, random.Random(3))
     with open(files[0], "rb") as f:
         small = [("POST", DOCS, part, LINES) for _ in range(10) if (part := b"".join(itertools.islice(f, 50)))]
     geo = {"filterableAttributes": ["_geo"], "sortableAttributes": ["_geo"]}
     return {
         "indexes": {"docs": plan["settings"]},
         "loads": [("POST", DOCS + "/delete-batch", f, "application/json") if f.endswith(".delete.json") else ("POST", DOCS, f, "application/json" if f.endswith(".json") else LINES) for f in files],
-        "asked": [("/indexes/docs/ask" if kind.startswith("ask") else SEARCH, b) for kind, bodies in asked.items() for b in bodies],
+        "asked": searches,
         "changes": small,
         "late": [("whole", geo, whole, [])] + [(index, settings, None, [(f"/indexes/{index}/search", b) for b in bodies]) for index, settings, bodies in late.values()],
     }
@@ -197,7 +215,7 @@ def meaning(data):
     }
 
 
-SETS = {name: counted for name in ("openalex", *SHAPES)} | {"products": shop, "languages": spoken, "vectors": meaning}
+SETS = {name: counted for name in ("openalex", *SHAPES, "windows")} | {"products": shop, "languages": spoken, "vectors": meaning}
 
 
 def write_counts(process):
@@ -223,15 +241,22 @@ def work(name, program, data):
                     return client.ask(method, path, f, *kind)["taskUid"]
             return client.ask(method, path, body, *kind)["taskUid"]
 
-        def ask(bodies, client=client):
+        def ask(bodies, connection=None):
             for path, body in bodies:
-                client.send("POST", path, json.dumps(body))
+                (connection or client).send("POST", path, json.dumps(body))
 
         try:
             for index, settings in plan["indexes"].items():
                 bench.create(client, settings, index)
-            for task in [change(*r) for r in plan["loads"]]:
-                client.wait(task)
+            if name == "windows":
+                # These short documents are for searches alone. The other sets teach the compiler how to load.
+                for r in plan["loads"]:
+                    client.wait(change(*r))
+                bench.stop(process)
+                process, client, _ = bench.start(program, folder)
+            else:
+                for task in [change(*r) for r in plan["loads"]]:
+                    client.wait(task)
             ask(plan["asked"])
             if many := plan.get("clients"):
                 with concurrent.futures.ThreadPoolExecutor(8) as eight:

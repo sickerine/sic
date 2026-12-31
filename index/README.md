@@ -176,6 +176,7 @@ s.typo_postings(word: str, prefix: bool, max: u8, numbers: bool = true) -> Posti
 s.postings(word: str) -> Postings
 s.union(words: [str]) -> Postings
 s.prefix_postings(word: str, numbers: bool = true, how: Extensions = .Stored) -> Postings
+s.initial_extensions(word: str, field: u16) -> Option<Postings>
 s.opening_minimum() -> u64
 s.prefix_use(word: str, earlier: u64, common: () -> bool) -> Extensions
 s.positions(word: str, doc: u32) -> Vec<Position>
@@ -225,6 +226,11 @@ to rule out the indexed prefix. `prefix_postings` includes the exact word and av
 spellings. With `tagged`, the literal gets 0 and every extension gets 1. `adjacent` counts
 live documents containing the two words in order one position apart. In attribute mode
 it only requires both words to occur in one field. Counting stops at `limit`.
+
+For a word of at least two letters, `initial_extensions` returns the proper extensions
+of its first letter if every segment has their bitmap for the given field. These
+include the word itself and all its completions. Use the bitmap to rule out rows
+before looking for the word in that field.
 
 A short beginning can have so many words that looking into each of their lists takes most of a search. In a segment where those are
 more than 3 MB they're laid out by document once for all searches that run at the moment ([commons.blood](commons.blood),
@@ -306,6 +312,15 @@ field a repeated word leaves this end open, since only the first
 occurrence is stored as a position and the others are gaps. Then come a mask of
 possible field numbers and one of field lengths in words, with bit zero
 for lengths above seven. A zero field mask means the range is unknown.
+
+A group of 128 position steps can reserve its highest codes for large
+steps. Widths 0 through 32 are plain. For a header of 64 or more, the width
+is 3 plus the high three bits. The low four bits give the number of reserved
+codes less one. The four lanes are followed by the excess over the lowest
+reserved code for each large step in order, one byte each or two little-endian
+bytes if bit 4 is set. A reserved code minus the lowest one is the index
+of that excess. Prefix gaps and short groups always have a plain width.
+The writer reserves codes only if the group gets smaller.
 
 On uploads and joins the writer collects the bounds while checking fields
 or packing the steps and marking repeated occurrences. Joins take ranges
@@ -558,6 +573,9 @@ ends within a few hundredths of one when the flag is set. If the process ends me
 again, but after three times in a row none does ([joining.blood](joining.blood)): learning may be what it's killed for. Segments
 are joined all the same.
 The immutable model file belongs to the generation and all its segments.
+Before writing one, the index checks its decoding tables and takes a checksum of the entire file,
+header included. The first reader compares the bytes with that checksum from the manifest or log.
+Thus the checks of the tables survive a restart without the reader walking them again.
 
 A segment has a checksum of each 16 KB of it. The manifest and log keep the checksum of the segment's
 end, including those checksums, so opening the wrong file fails even when its number and size match.

@@ -85,6 +85,13 @@ fn Numbering.rank(t: Numbering, value: u32, mut w: Spot) -> u32 {
     rank + (value - from)
 }
 
+/// The first value of the base, out of so many, with this number or a later one.
+fn Numbering.value(t: Numbering, rank: u32, all: u32) -> u32 {
+    let (from, to, w) = (0u32, all, Spot {})
+    while from < to { let mid = from + (to - from) / 2; if t.rank(mid, mut w) < rank { from = mid + 1 } else { to = mid } }
+    from
+}
+
 /// Numbers that never get less. Each is written as how much more it is than the one before, mostly in a byte.
 struct Steps {
     bytes: std.bytes.Bytes
@@ -94,8 +101,8 @@ struct Steps {
     last: u32 = 0
 }
 
-/// So many numbers make a stretch.
-priv const STRETCH: u64 = 64
+/// So many numbers make a stretch. A search for few documents reads half of one for each value.
+priv const STRETCH: u64 = 16
 
 fn Steps.new() -> Steps { Steps { bytes: std.bytes.Bytes.new() } }
 
@@ -121,6 +128,16 @@ fn Steps.at(x: Steps, i: u64, mut w: Spot) -> u32 {
     }
     while w.next <= i { w.value += read_number(x.bytes, mut w.at).to_u32(); w.next += 1 }
     w.value
+}
+
+/// Where the first is that's at least `value`, or how many there are.
+fn Steps.find(x: Steps, value: u32) -> u64 {
+    let (from, to) = (0u64, x.marks.len())
+    while from < to { let mid = (from + to) / 2; if x.marks[mid].0 < value { from = mid + 1 } else { to = mid } }
+    // It's in the stretch before the first that starts after one of them.
+    let (i, w) = (if from == 0 { 0u64 } else { (from - 1) * STRETCH }, Spot {})
+    while i < x.size && x.at(i, mut w) < value { i += 1 }
+    i
 }
 
 priv fn push_number(mut out: std.bytes.Bytes, n: u64) {
@@ -268,7 +285,7 @@ pub struct Unnumbered { pub uid: str, dir: str, key: u64 }
 linear struct Lately { clock: u64, all: Vec<Late>, asked: Vec<(str, u64)> }
 
 /// `used` is the time it was last asked for. Without numbers there was no room for them, or with `cut` no time.
-linear struct Late { dir: str, key: u64, used: u64, bytes: u64, made: u64, generation: u64, numbers: Option<Numbered>, shares: Option<Shared<sic.index.Shares>> = .None, cut: bool = false }
+linear struct Late { dir: str, key: u64, used: u64, bytes: u64, made: u64, generation: u64, numbers: Option<Numbered>, shares: Option<Shared<sic.index.Shares>> = .None, gone: Option<Gone> = .None, selection: Option<Shared<Selection>> = .None, cut: bool = false, groups: Option<Shared<Finder>> = .None }
 
 /// The key for the shared values of a field, which is none of those of its numbers.
 priv fn shares_of(field: u16) -> u64 { 1 << 20 | field.to_u64() }
@@ -296,7 +313,7 @@ pub fn Numberings.close(move k: Numberings) {
     }
 }
 
-priv fn forget(move all: Vec<Late>) { all.drain_with { move x => let Late { numbers, shares, .. } = move x; if (move numbers) is .Some(n) { Numbered.release(move n) }; if (move shares) is .Some(n) { Shared.release(move n) } } }
+priv fn forget(move all: Vec<Late>) { all.drain_with { move x => let Late { numbers, shares, gone, groups, selection, .. } = move x; if (move numbers) is .Some(n) { Numbered.release(move n) }; if (move shares) is .Some(n) { Shared.release(move n) }; if (move gone) is .Some(n) { Gone.release(move n) }; if (move groups) is .Some(n) { Shared.release(move n) }; if (move selection) is .Some(n) { Shared.release(move n) } } }
 
 /// What's known of a field, maybe from an earlier or a later generation.
 fn Numberings.find(k: Numberings, s: sic.index.Snapshot, key: u64) -> Option<Numbered> {
@@ -315,12 +332,20 @@ fn Numberings.find(k: Numberings, s: sic.index.Snapshot, key: u64) -> Option<Num
 /// How many commits it takes until one that had no room is tried again.
 priv const AGAIN: u64 = 100
 
+/// Whether there was no room for the numbers of a field a short while ago.
+fn Numberings.is_refused(k: Numberings, s: sic.index.Snapshot, key: u64) -> bool {
+    let dir = s.directory()
+    Shared.with_mutex(k.inner) { mut l => l.is_refused(dir, key, s.generation()) }
+}
+
+priv fn Lately.is_refused(l: Lately, dir: str, key: u64, generation: u64) -> bool { l.all.any({ x => x.is_note() && x.key == key && x.dir == dir && generation < x.made + AGAIN }) }
+
 /// Asks for a field to be numbered after the search.
 fn Numberings.ask(k: Numberings, s: sic.index.Snapshot, uid: str, key: u64) {
     let dir = s.directory()
     let first = Shared.with_mutex(k.inner) { mut l =>
         if l.asked.any({ x => x.1 == key && x.0 == dir }) { return false }
-        if l.all.any({ x => x.numbers is .None && x.key == key && x.dir == dir && s.generation() < x.made + AGAIN }) { return false }
+        if l.is_refused(dir, key, s.generation()) { return false }
         l.asked.push((dir.clone(), key))
         true
     }
@@ -357,6 +382,39 @@ fn Numberings.shares(k: Numberings, s: sic.index.Snapshot, field: u16, next: (si
     move out
 }
 
+/// With no filter the first live row of every group is the same on every page of this generation.
+/// A change, including a deletion in an old segment, invalidates all the marks together.
+priv fn first_of(field: u16) -> u64 { 1 << 22 | field.to_u64() }
+
+fn Numberings.first_groups(k: Numberings, s: sic.index.Snapshot, field: u16, w: Page) -> Option<Listed> {
+    let (dir, key, generation) = (s.directory(), first_of(field), s.generation())
+    let found: Option<Shared<Finder>> = Shared.with_mutex(k.inner) { mut l =>
+        for i in 0..l.all.len() {
+            if l.all[i].key != key || l.all[i].dir != dir || l.all[i].generation != generation { continue }
+            l.clock += 1
+            l.all[i].used = l.clock
+            return if l.all[i].groups is .Some(x) { .Some(x.share()) } else { .None }
+        }
+        .None
+    }
+    let .Some(x) = move found else { return .None }
+    let out = Shared.with(x) { f => f.group_page(s, w) }
+    Shared.release(move x)
+    .Some(out)
+}
+
+fn Finder.group_page(f: Finder, s: sic.index.Snapshot, w: Page) -> Listed {
+    let docs: Vec<u32> = if w.limit == 0 { [] } else { unsorted(s, f, w.offset, w.limit) }
+    Listed { docs, nearest: [], total: count_upto(s, f, w.most), found: if w.members { .Some(f.clone()) } else { .None } }
+}
+
+/// Finder.marked keeps at most one bit per row, even where a short list takes its place.
+fn Numberings.keep_groups(k: Numberings, s: sic.index.Snapshot, field: u16, move rows: Finder) {
+    let bytes = 0u64
+    for i in 0..s.segments() { bytes += 256 + (s.segment(i).docs.to_u64() + 63) / 64 * 8 }
+    k.add(Late { dir: s.directory(), key: first_of(field), used: 0, bytes, made: s.generation(), generation: s.generation(), numbers: .None, groups: .Some(Shared.new(move rows)) })
+}
+
 /// Keeps the shared values of a field for others, like numbers. If there was no time to find out, that's kept unless somebody else did.
 fn Numberings.keep_shares(k: Numberings, s: sic.index.Snapshot, field: u16, x: sic.index.Shares) {
     k.add(Late { dir: s.directory(), key: shares_of(field), used: 0, bytes: x.bytes(), made: s.generation(), generation: s.generation(), numbers: .None, shares: .Some(Shared.new(x.clone())), cut: x.cut })
@@ -367,7 +425,12 @@ fn Numberings.no_room(k: Numberings, s: sic.index.Snapshot, key: u64) {
     k.add(Late { dir: s.directory(), key, used: 0, bytes: 0, made: s.generation(), generation: s.generation(), numbers: .None })
 }
 
-priv fn Numberings.add(k: Numberings, move x: Late) {
+/// Whether it only says that there was no room or no time.
+fn Late.is_note(x: Late) -> bool {
+    x.numbers.is_none() && x.gone.is_none() && x.groups.is_none() && x.selection.is_none() && (x.shares.is_none() || x.cut)
+}
+
+fn Numberings.add(k: Numberings, move x: Late) {
     let (dir, key, bytes, made, generation, cut) = (x.dir.clone(), x.key, x.bytes, x.made, x.generation, x.cut)
     let old: Vec<Late> = []
     let extra = Option<Late>.Some(move x)
@@ -392,7 +455,7 @@ priv fn Numberings.add(k: Numberings, move x: Late) {
         if (move next) is .Some(x) { x.used = l.clock; l.all.push_linear(move x) }
         let (first, notes) = (l.all.len(), 0u64)
         for i in 0..l.all.len() {
-            if l.all[i].numbers.is_some() || (l.all[i].shares.is_some() && !l.all[i].cut) { continue }
+            if !l.all[i].is_note() { continue }
             notes += 1
             if first == l.all.len() || l.all[i].used < l.all[first].used { first = i }
         }

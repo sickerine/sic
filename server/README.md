@@ -113,6 +113,24 @@ First load a small sample with the settings you want, and [make a snapshot](http
 ./sic --db-path data --import-slices slice0,slice1
 ```
 
+With **one index in the snapshot**, each server can instead read its slice from a folder as it starts:
+
+```sh
+./sic --db-path slice1 --import-snapshot sample.snapshot --slice-from 8000000 \
+  --slice-documents part1 --ignore-snapshot-if-db-exists
+```
+
+Put one JSON object on each line, including in compressed files. Use only `.ndjson`, `.ndjson.gz` or `.ndjson.zst` files in the folder.
+The server reads them by filename (`0002.ndjson` before `0010.ndjson`), following links to regular files. Concatenated gzip members
+and zstd frames are allowed. Each zstd frame needs a window of at most 8 MiB. Keep the folder and its files outside the database
+and unchanged until the import ends. The server only reads them. Empty files, blank lines and unexpected entries stop the import.
+Each unpacked line may have up to 100,000,000 bytes, excluding LF or CRLF. A document larger than the batch budget gets
+a batch of its own. Put each object on its own line and leave out the surrounding array brackets.
+
+There are no upload tasks. The server answers once the whole slice is in. After an interruption, repeat the command to rebuild an
+incomplete slice. With `--ignore-snapshot-if-db-exists` an already published database opens as it is. Use a separate, new database
+folder for each slice. Once loaded, stop the server before joining its folder with the others.
+
 On later starts, leave out `--import-slices`. If this one is cut short, run it again: the slices' folders stay whole until you delete them. They have to be writable, for sic first brings what their logs hold into their files. On one disk their files only get a second name. From another disk they're copied.
 
 - It answers right away, and joins the slices' many segments in the background.
@@ -202,8 +220,8 @@ until the tab is closed.
 
 1. `accept` takes a connection. Its socket goes into the kernel's queue ([queue.blood](queue.blood)).
 2. One of the quick threads, 10 or one for each processor, reads what's there. If that's a whole request which needs no waiting, as most
-   searches are, it answers at once ([serve.blood](serve.blood)).
-3. What waits for a disk or another server, or has a long body, goes to one of 10 patient threads.
+   searches and short lists of documents are, it answers at once ([serve.blood](serve.blood)).
+3. What waits for a disk or another server, has a long body or asks for a list of more than 20 documents goes to one of 10 patient threads.
 4. `App.answer` finds the place and the door ([routes.blood](routes.blood)), asks whether the key opens
    it, and goes to the page ([pages.blood](pages.blood)).
 5. The body is checked against its form ([forms.blood](forms.blood), [check.blood](check.blood)). The
@@ -256,14 +274,15 @@ for each processor and at least 10 (`QUICK`), however many clients ask, and up t
 | Rows with a beginning of a word | 8 MiB in a segment | search at once | `MOST_HELD` in [postings.blood](../index/postings.blood) |
 | Lists of a large beginning, laid out once for all searches | 128 MiB, but at most 1/8 of `--max-indexing-memory`. Without room a search goes on by itself | server | `COMMONS` in [commons.blood](../index/commons.blood) |
 | Remembered words | 380 KB for each open index, and 16 MiB for all large ones together, but at most 1/16 of `--max-indexing-memory`. Without room for more they have one lock for all searches | server | `RECENT_BYTES`, `MANY_CUTS` and `REMEMBERED` in [recent.blood](../index/recent.blood) |
-| Which documents a filter finds | 8 MB | search at once | `KEEP` in [find.blood](../filter/find.blood) |
+| Which documents a filter finds, if there are no words | 8 MB | search at once | `KEEP` in [find.blood](../filter/find.blood) |
+| Which documents a filter finds, for words | 64 MiB for all searches, and 8 MiB for each even if others hold that. Beyond it they're worked out again | server | `REMEMBERED` in [find.blood](../filter/find.blood) |
 | Tables to count facets | 4 bytes for each value of the fields asked for, **with no limit** | thread that counts | `Part.counts` in [facets.blood](../filter/facets.blood) |
 | A long question | 60 bytes for each list and 5.4 MB for blocks | search at once | `HELD` in [long.blood](../bm25/long.blood) |
 | Buffers left for the next search | 32 of each of two kinds, about 3 MB each, and no more than searches ran at once in the index | index | `MOST_SPARE`, `MOST_LINKED` and `MOST_OPENED` in [spare.blood](../index/spare.blood) |
 | Open indexes | 64 | server | `OPEN` in [shelf.blood](../tasks/shelf.blood) |
 | Models of documents | 256 MiB, but at most 1/16 of `--max-indexing-memory`. Those of a single index always stay | server | `MODELS` in [shelf.blood](../tasks/shelf.blood) |
 | Remembered counts of filters | 4 MiB | server | `MOST` in [counted.blood](../filter/counted.blood) |
-| Remembered numbers of facet values | 32 MiB | server | `MOST_KEPT` in [numbered.blood](../filter/numbered.blood) |
+| Remembered numbers of facet values, and how often each is in removed rows | 32 MiB | server | `MOST_KEPT` in [numbered.blood](../filter/numbered.blood) |
 | Remembered vectors of questions | none, unless asked for | embedder, 64 of them | `--experimental-embedding-cache-entries`, [recent.blood](recent.blood) |
 | Vectors that a built-in model made again for `retrieveVectors` | 1,024, about 1.7 MB, and none until somebody asks | server | `MOST_KEPT` in [kept.blood](../embedders/kept.blood) |
 | Tasks | about 80 bytes each, and some 200 for each batch, for 1,000,000 tasks | server | `max_tasks` in [tasks.blood](../tasks/tasks.blood) |
@@ -296,8 +315,8 @@ its stack of 28 KB gets a whole one. With `madvise` only programs that ask get a
 
 ## Adding things
 
-- A route: a `Page`, a line in `all_places`, and an arm in `Call.turn`. Set `quick` only if it never waits
-  for a disk, the network or a task. A page that finds out too late that it has to wait fails with
+- A route: a `Page`, a line in `all_places`, and an arm in `Call.turn`. Searches and most GET requests start on a quick thread.
+  A page that finds out it has to wait fails with
   `sic.tasks.elsewhere()`, and a patient thread begins the request anew.
 - A member of a body: a line in its form, at the place where Meilisearch has it. The order shows in the
   messages.

@@ -220,3 +220,78 @@ priv fn snapshot_without(e: Engine, path: str, status: str) needs { std.sys.Fs, 
     assert !is_there(path)? && e.task(uid, Access {})?.contains("\"status\":\"$status\"")
     std.sys.Fs.write(path, whole) catch { x => fail from_io(x) }
 }
+
+test "a backup has the uploads that wait, but none that the disk may still refuse" {
+    for snapshot in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/data/db", snapshots: "/kept", dumps: "/kept" })?
+            defer Engine.close(move e)
+            send(e, "waits", 1, "one")?
+            let _ = e.enqueue(if snapshot { .Snapshot } else { .Dump }, .None)?
+            // Whoever sent this one hasn't heard that it's there, and may never.
+            let _ = e.propose(.Clear { index: "unsafe" }, .None)?
+            assert e.step()?
+            let made: Vec<str> = [x.clone() for x in names_of("/kept")? if x.ends_with(if snapshot { ".snapshot" } else { ".dump" })]
+            assert made.len() == 1
+            let file: Option<str> = .Some("/kept/${made[0]}")
+            let new = Engine.open(if snapshot { Options { dir: "/new/db", snapshot: file } } else { Options { dir: "/new/db", dump: file } })?
+            defer Engine.close(move new)
+            let there: str = everything(new.ledger)?
+            assert there.contains("waits") && !there.contains("unsafe")
+        }
+    }
+}
+
+/// What a snapshot and a dump would have if they looked at the log as soon as the new one is in its place, whose name the disk may refuse.
+priv struct Look { turn: u64, refuses: bool, looked: bool = false, unsafe: u32 = 0, copied: bool = false }
+
+priv layer WhileMoving(engine: Shared<Mutex<Engine>>, seen: Shared<Mutex<Look>>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let refused: bool = Shared.with_mutex(engine) { mut e =>
+            let now: u64 = e.ledger.turn()
+            if Shared.with_mutex(seen, { mut s => s.looked || s.turn == now }) { return false }
+            let unsafe: u32 = Shared.with_mutex(e.ledger.queue) { mut q => q.next_unsafe() }
+            let copied: bool = (try e.copy_log([], "/data/copy", "/data/short")) is .Ok(_)
+            Shared.with_mutex(seen) { mut s =>
+                s.looked = true
+                s.unsafe = unsafe
+                s.copied = copied
+                s.refuses
+            }
+        }
+        if refused { fail std.sys.IoError { path: "", kind: .Other { code: 5 } } }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+test "backups have all tasks that were accepted, also while the log is written anew and after the disk has refused its name" {
+    // Whether the disk refuses, whether the new log is written while everybody waits, and whether the backup is made after that.
+    for refuses in [false, true] { for at_once in [false, true] { for after in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/data/db" })?
+            defer Engine.close(move e)
+            send(e, "films", 1, "one")?
+            let engine: Shared<Mutex<Engine>> = Shared.new_mutex(move e.share())
+            defer Shared.release_mutex_with(move engine) { move x => Engine.close(move x) }
+            let seen: Shared<Mutex<Look>> = Shared.new_mutex(Look { turn: e.ledger.turn(), refuses })
+            defer Shared.release_mutex(move seen)
+            let done = provide { WhileMoving(engine, seen) } { if at_once { try e.ledger.rewrite_at_once("/data/db/log.new", 0, .None) } else { try e.ledger.rewrite() } }
+            assert done is .Err(_) == refuses
+            let (looked, copied, unsafe): (bool, bool, u32) = Shared.with_mutex(seen) { mut s => (s.looked, s.copied, s.unsafe) }
+            assert looked && copied
+            if after {
+                unsafe = Shared.with_mutex(e.ledger.queue) { mut q => q.next_unsafe() }
+                let _ = e.copy_log([], "/data/copy", "/data/short")?
+            }
+            assert unsafe == e.next_uid()
+            // The log before may be shorter, and a start would take it for cut short. What was noted of that is forgotten before.
+            Shared.with_mutex(e.busy) { mut b => b.attempt.safe = 0 }
+            e.save()
+            assert (e.options.last_attempt()?.safe == 0) == refuses
+            let l = Ledger.open("/data/short")?
+            defer Ledger.close(move l)
+            assert everything(l)?.contains("films")
+        }
+    } } }
+}
