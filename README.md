@@ -15,13 +15,13 @@ A search engine written from scratch in [Blood](https://github.com/anomalyco/blo
 | answers a second, 4,000 clients | **5.4× more** | **2.8× more** |
 | start to first answer | **12× faster** | **1,329× faster** |
 | memory at rest | **6.2× less** | **549× less** |
-| size of the program | **8.6× smaller** | **36× smaller** |
+| size of the program | **7.3× smaller** | **31× smaller** |
 | *papers with abstracts* | *100,000* | *10.3 million* |
 | loading, until all can be searched | **6.0× faster** | **1.4× faster** |
 | most memory while loading | **14× less** | **2.1× less** |
 | on disk | **27× smaller** | **2.7× smaller** |
 
-<sub>[Titles](bench/load.md): sic c9d9038f, Meilisearch 1.60.1 and Elasticsearch 9.5.5. Papers: sic nightly.19 and Meilisearch 1.60.1 ([numbers](bench/meilisearch.md)), sic 129870fd and Elasticsearch 9.5.5 ([numbers](bench/elasticsearch.md#five-runs-in-turns)).</sub>
+<sub>[Titles](bench/load.md): sic c9d9038f, Meilisearch 1.60.1 and Elasticsearch 9.5.5, the size of the program from sic nightly.30. Papers: sic nightly.19 and Meilisearch 1.60.1 ([numbers](bench/meilisearch.md)), sic 129870fd and Elasticsearch 9.5.5 ([numbers](bench/elasticsearch.md#five-runs-in-turns)).</sub>
 <!-- end -->
 
 - **The same answers.** sic passes 1,174 of Meilisearch's own 1,180 tests and 1,763 of the 1,765 of its JavaScript SDK. In 54,000 ordinary searches every document, order, score and total was the same. [All results](conformance/README.md#results)
@@ -100,8 +100,9 @@ Then ask for both words and meaning with `POST /indexes/{uid}/search`:
 | a search, with the defaults | **3.76 ms** | 5.79 ms | 6.34 ms |
 | searches a second, 16 clients | 3,456 | 2,805 | 6,626 |
 | a search that finds at least 90% | **3.76 ms** | 178 ms | 17.0 ms |
+| searches a second at 90%, 16 clients | **1,557** | 86.3 | 368 |
 
-<sub>Right results: how many of the 20 nearest papers are among the first 20 hits. sic nightly.26, Meilisearch 1.60.2 and Elasticsearch 9.5.5, all with the same vectors and files in memory, without the time to make a question's vector. On the public NYTimes set they find 95.6%, 87.2%, 79.9% with 6,712, 3,515, 8,757 searches a second. [Everything measured](bench/vectors.md)</sub>
+<sub>Right results: how many of the 20 nearest papers are among the first 20 hits. sic nightly.26, Meilisearch 1.60.2 and Elasticsearch 9.5.5, all with the same vectors and files in memory, without the time to make a question's vector. The searches a second at 90% come from short batches, those with the defaults from runs of ten seconds. On the public NYTimes set they find 95.6%, 87.2%, 79.9% with 6,712, 3,515, 8,757 searches a second. [Everything measured](bench/vectors.md)</sub>
 <!-- end -->
 
 [How good the answers to questions are](bench/retrieval.md) · [What the model costs, and other languages](embedders/README.md#what-the-built-in-models-cost)

@@ -188,20 +188,20 @@ test "a long two-letter list can be interrupted and counted again across pieces 
         let w = WordWriter.new()
         w.lexicon.initial.enabled = true
         w.append(mut part)
-        w.lexicon.close()
+        w.lexicon.close()?
         w.docs.spill(side, 0)?
         let _ = side.write(LIST_PADDING)?
         let data = std.sys.Fs.mmap_ro_os(side.path)?
         defer unmap(move data)
         let b: Beginnings = std.mem.take(mut w.lexicon.initial)
         let left = 5 + r.below(4)
-        let stopped = b.pick(w.lexicon, w.lexicon.entries, data.view_of(), w.docs.parts, n) { =>
+        let stopped = b.pick(w.lexicon.table(w.lexicon.tree.ready()), data.view_of(), w.docs.parts, n) { =>
             if left == 0 { return true }
             left -= 1
             false
         }?
         assert stopped is .None
-        let .Some(found) = b.pick(w.lexicon, w.lexicon.entries, data.view_of(), w.docs.parts, n, { => false })? else { fail damaged("interrupted") }
+        let .Some(found) = b.pick(w.lexicon.table(w.lexicon.tree.ready()), data.view_of(), w.docs.parts, n, { => false })? else { fail damaged("interrupted") }
         assert found.len() == 1 && found[0].bits == want
     }
 }
@@ -944,6 +944,8 @@ test "a beginning gives what its spellings have where only one of two segments h
         let _ = store.write(edit, 4 << 20)?
         let s = store.snapshot()?
         defer Snapshot.close(move s)
+        // Neither segment has so many rows, but both together do.
+        s.group_after = 200_000
         if seed % 2 == 0 { s.alone = 0 }
         assert s.segments() == 2 && s.segment(0).prefix_summary(0, "in", .Stored).is_some() && s.segment(1).prefix_summary(1, "in", .Stored).is_none()
         let p = s.prefix_postings("in")
@@ -969,9 +971,78 @@ test "a beginning gives what its spellings have where only one of two segments h
     }
 }
 
+// The letters and short words that a segment has sets of rows for, and in how many rows they are.
+priv fn stored_sets(s: Segment) -> Vec<(u32, u64)> {
+    let d = s.dictionary()
+    let stride = 8 + 8 * std.bytes.load_u16_le(d.bytes, 2).to_u64()
+    [(std.bytes.load_u32_le(d.bytes, 8 + i * stride), std.bytes.load_u32_le(d.bytes, 12 + i * stride).to_u64()) for i in 0..d.prefix_count()]
+}
+
+test "a joined segment has sets for the same letters and short words as one written at once" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("joined")?
+        defer Store.close(move store)
+        // There's room for the sets of all these letters, and each has so many words that a sample meets it.
+        let (first, letters) = ("bcdfghijklmnopqrstuvwxyz", 2 + r.below(20))
+        let words: Vec<u64> = [60 + r.below(400) for _ in 0..letters]
+        let settings = Settings { searchable: if r.below(2) == 0 { ["title"] } else { ["title", "body"] } }
+        // Or it had one more field, which goes at the end with words of its own.
+        let more = r.below(2) == 0
+        let before = settings.clone()
+        if more { before.searchable.insert(r.below(before.searchable.len() + 1), "more")? }
+        let (all, parts): (Vec<str>, u64) = ([], 2 + r.below(4))
+        for part in 0..parts {
+            let batch = Batch.new()
+            if part == 0 { batch.settings = .Some(before.clone()) }
+            for _ in 0..500 + r.below(3000) {
+                let texts = ["", ""]
+                for j in 0..8 {
+                    let k = r.below(letters)
+                    texts[j / 6].push("${first[k..k + 1]}a${r.below(words[k])} ")
+                }
+                let k = r.below(letters)
+                let document = "{\"id\":${all.len()},\"title\":\"${texts[0]}\",\"body\":\"${texts[1]}\",\"more\":\"${first[k..k + 1]}e${r.below(300)}\"}"
+                batch.put(document)
+                all.push(document)
+            }
+            if part != 0 {
+                for _ in 0..r.below(200) {
+                    let i = r.below(all.len())
+                    batch.delete("$i")
+                    all[i] = ""
+                }
+            }
+            let _ = store.write(batch, 64 << 20)?
+            if r.below(2) == 0 { let _ = store.merge(64 << 20)? }
+        }
+        while store.merge(64 << 20)? {}
+        if more {
+            let change = Batch.new()
+            change.settings = .Some(settings.clone())
+            let _ = store.write(change, 64 << 20)?
+        }
+        let fresh = Store.open("fresh")?
+        defer Store.close(move fresh)
+        let batch = Batch.new()
+        batch.settings = .Some(settings)
+        for document in all { if !document.is_empty() { batch.put(document) } }
+        let _ = fresh.write(batch, 64 << 20)?
+        let (s, at_once) = (store.snapshot()?, fresh.snapshot()?)
+        defer { Snapshot.close(move s); Snapshot.close(move at_once) }
+        assert s.segments() == 1 && at_once.segments() == 1 && s.segment(0).docs == at_once.segment(0).docs
+        let want = stored_sets(at_once.segment(0))
+        // Each letter is there, or the choice wouldn't be tested.
+        assert [x for x in want if x.0 < 128].len() == letters
+        assert stored_sets(s.segment(0)) == want
+    }
+}
+
 test "literal starts survive deletions and merging a piece that stores none" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
-        let store = Store.open("starts")?
+        let hints = std.sync.Channel.new<Upcoming>(64)
+        defer std.sync.Channel.release(move hints)
+        let store = Store.hinting(move Store.open("starts")?, hints.sink())
         defer Store.close(move store)
         let r = std.rand.seeded(seed)
         for piece in 0..2 {
@@ -986,21 +1057,22 @@ test "literal starts survive deletions and merging a piece that stores none" (se
             let _ = store.write(batch, 4 << 20)?
             let s = store.snapshot()?
             defer Snapshot.close(move s)
-            check_starts(s)
+            assert check_starts(s) || !std.os.linux()
         }
         assert store.merge(4 << 20)?
         let merged = store.snapshot()?
         defer Snapshot.close(move merged)
-        check_starts(merged)
+        assert check_starts(merged) || !std.os.linux()
         let reopened = Store.open("starts")?
         defer Store.close(move reopened)
         let again = reopened.snapshot()?
         defer Snapshot.close(move again)
-        check_starts(again)
+        assert !check_starts(again)
     }
 }
 
-priv fn check_starts(s: Snapshot) {
+// Tells whether the store can be taken for cold, which takes someone who follows its hints.
+priv fn check_starts(s: Snapshot) -> bool {
     let p = s.postings("of")
     let seen = 0u64
     let complete = s.starts("of") { w, starts, whole =>
@@ -1013,6 +1085,31 @@ priv fn check_starts(s: Snapshot) {
         true
     }
     assert complete && seen > 0
+    // Rows of a segment that doesn't store where the word comes first all stay.
+    let (other, w) = (s.postings("blue"), Window.new(0))
+    let open = p.first_bitmap(s, w, .None, false)
+    let stored = [s.segment(i).summary(i, literal_key("of")).is_some() for i in 0..s.segments()]
+    let cold = false
+    for doc in 0..std.num.min(w.end, 65536) {
+        if s.place(doc.to_u32()) is .Some(row) { if !stored[row.piece] { open[doc >> 6] |= 1u64 << (doc & 63) } }
+    }
+    for count in 1..3u64 {
+        let (all, some) = (Vec.filled<u64>(1024, std.u64.MAX), Vec.filled<u64>(1024, std.u64.MAX))
+        other.keep_whole(s, w, Fitting { at: .Some(count - 1), count }, false, mut all)
+        let x = Fitting { at: .Some(count - 1), count, starts: s.stored_starts("of") }
+        other.keep_whole(s, w, x, false, mut some)
+        assert some == [all[i] & open[i] for i in 0..1024] && (count == 2 || all != some)
+        // In a cold store what's stored isn't read, also if it was found before, and so it rules out nothing.
+        s.learn(Ahead { cold: true })
+        cold = s.missed()
+        let (kept, later) = (Vec.filled<u64>(1024, std.u64.MAX), Vec.filled<u64>(1024, std.u64.MAX))
+        other.keep_whole(s, w, x, false, mut kept)
+        let none = Fitting { at: .Some(count - 1), count, starts: s.stored_starts("of") }
+        s.search_again()
+        other.keep_whole(s, w, none, false, mut later)
+        if cold { assert kept == all && later == all } else { assert kept == some && later == some }
+    }
+    cold
 }
 
 // `held` is what the searched fields of each document have, and nothing for one that's deleted. Tells whether the first words were given.
