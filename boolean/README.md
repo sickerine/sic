@@ -10,7 +10,7 @@
 }
 ```
 
-You can also give `boolean` as a parameter of `GET /indexes/{uid}/search`, in a query in `POST /multi-search` or in [`POST /indexes/{uid}/ask`](../bm25/README.md) if you started sic with `--experimental-ask`. It works with `filter`, `sort`, `distinct`, `facets`, `attributesToRetrieve`, `attributesToSearchOn`, highlighting and pages. Leave out `q`, `hybrid`, `vector`, `media`, `personalize`, `rankingScoreThreshold` and `matchingShare`. Meilisearch has nothing like it.
+You can also give `boolean` as a parameter of `GET /indexes/{uid}/search`, in a query in `POST /multi-search` or in [`POST /indexes/{uid}/ask`](../bm25/README.md) if you started sic with `--experimental-ask`. It works with `filter`, `sort`, `distinct`, `facets`, `attributesToRetrieve`, `attributesToSearchOn`, highlighting and pages, and on `/ask` with [`boostBy`](../bm25/README.md) too. Leave out `q`, `hybrid`, `vector`, `media`, `personalize`, `rankingScoreThreshold` and `matchingShare`. Meilisearch has nothing like it.
 
 - **The number of records is exact.** `estimatedTotalHits` and `totalHits` aren't cut at `maxTotalHits`. That still limits which hits can be listed, so `totalPages` counts only the pages that can be reached. `"limit": 0` only counts.
 - **Nothing is left out.** A wildcard in a word finds every spelling that fits. A `*` on its own is ignored. There is no typo tolerance or time limit.

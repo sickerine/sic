@@ -80,6 +80,13 @@ def pages(c):
 FORMS = {"plant": ["plant", "plants", "planted"], "drought": ["drought", "droughts"], "soil": ["soil", "soils"], "root": ["root", "roots", "rooted"]}
 
 
+def check_pages(c, path, question, hits, about):
+    """Five pages one after another are the start of one long page, with the same scores. Words that follow each other move the best 50 only, and that's within the fourth page."""
+    pages = [c.call("POST", path + "/ask", {**question, "showRankingScore": True, "page": n, "hitsPerPage": 13, **({"facets": ["year"]} if n == 2 else {})}) for n in range(1, 6)]
+    assert [h for p in pages for h in p["hits"]] == hits[:65], about
+    assert c.call("POST", path + "/ask", {**question, "showRankingScore": True, "offset": 45, "limit": 10})["hits"] == hits[45:55], about
+
+
 def check_boost(records, plain, got, about):
     """The records with a number are in the order of their new scores, and those without one stay where they were."""
     cited = {d["id"]: d["cited"] for d in records if "cited" in d}
@@ -128,13 +135,11 @@ def orders(c):
                     assert sum(a["facetDistribution"].get("year", {}).values()) == len(some), about
                     a = c.call("POST", path + "/ask", {**ordered, "page": 3, "hitsPerPage": 7})
                     assert [h["id"] for h in a["hits"]] == truth[14:21] and a["totalHits"] == min(300, len(some)), about
-                    a = c.call("POST", path + "/ask", {**question, "page": 2, "hitsPerPage": 9})
-                    assert [h["id"] for h in a["hits"]] == [h["id"] for h in plain["hits"]][9:18], about
+                    check_pages(c, path, question, plain["hits"], about)
                     lifted = {**question, "boostBy": "cited", "showRankingScore": True}
                     a = c.call("POST", path + "/ask", lifted)
                     check_boost(records, plain, a, about)
-                    b = c.call("POST", path + "/ask", {**lifted, "page": 2, "hitsPerPage": 9, "facets": ["year"]})
-                    assert b["hits"] == a["hits"][9:18] and b["totalHits"] == a["estimatedTotalHits"], about
+                    check_pages(c, path, lifted, a["hits"], about)
     near = {"q": "plants", "vector": [1, 0], "limit": 0, "facets": ["kind"], "filter": "year >= 2004"}
     # By meaning everything is found that passes the filter.
     truth = {k: sum(d["kind"] == k and d["year"] >= 2004 for d in records) for k in "abc"}
@@ -145,10 +150,13 @@ def orders(c):
     lifted = {"q": "plants", "boostBy": "cited", "attributesToRetrieve": ["id"], "limit": 20}
     ratio = {"vector": [1, 0], "hybrid": {"embedder": "v", "semanticRatio": 0.001}}
     assert c.call("POST", path + "/ask", {**lifted, **ratio})["hits"] == c.call("POST", path + "/ask", lifted)["hits"]
+    mixed = {"q": "drought soils", "attributesToRetrieve": ["id"], "vector": [1, 0], "hybrid": {"embedder": "v", "semanticRatio": 0.5}}
+    for more in {}, {"boostBy": "cited"}, {"filter": "year >= 2004"}:
+        check_pages(c, path, {**mixed, **more}, c.call("POST", path + "/ask", {**mixed, **more, "limit": 100, "showRankingScore": True})["hits"], more)
     for code, wrong in [("invalid_search_sort", {"sort": ["year:asc"], "vector": [1, 0], "hybrid": {"embedder": "v", "semanticRatio": 0.5}}),
                         ("invalid_search_distinct", {"distinct": "kind"}), ("invalid_search_attributes_to_search_on", {"attributesToSearchOn": ["text"]}),
                         ("invalid_search_sort", {"sort": ["kind:asc"]}), ("invalid_search_facets", {"facets": ["text"]}), ("invalid_search_matching_share", {"matchingShare": 1.5}),
-                        ("invalid_search_boost_by", {"boostBy": "kind"}), ("invalid_search_boost_by", {"boostBy": 3}), ("invalid_search_boolean", {"q": "", "boolean": "plants", "boostBy": "cited"})]:
+                        ("invalid_search_boost_by", {"boostBy": "kind"}), ("invalid_search_boost_by", {"boostBy": 3}), ("invalid_search_boost_by", {"q": "", "boolean": "plants", "boostBy": "cited", "distinct": "kind"})]:
         assert c.call("POST", path + "/ask", {"q": "plants", **wrong}, 400)["code"] == code, wrong
 
 
