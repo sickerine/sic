@@ -637,7 +637,9 @@ The next open removes any temporary files left by a process exit.
 
 The largest segment in a group must cost at most four times the rest of the group
 together. A few edits can therefore merge with one another while leaving a large
-segment alone. A bulk load that fits can settle in one pass even with dozens of runs.
+segment alone. Between small batches, if all the remaining segments fit, the writer first looks for
+a group at the end with at least twice as many bytes as its largest segment. If there
+is none, the original group still joins. A bulk load that fits can settle in one pass even with dozens of runs.
 
 Segments also stay apart if a joined one would need more than 32 bits for some of its numbers: 4 GB of keys as text or of
 counts per field, or 4,294,967,295 values in a column ([together.blood](together.blood)). They're searched together as they are.
