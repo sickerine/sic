@@ -387,3 +387,140 @@ test "an end in order waits until it's written down what a batch is begun with, 
         assert begun_in_vain(e, 0) == 0
     }
 }
+
+test "overlapping attempts survive a log rewrite and the first backup retry runs alone" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for orderly in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db", snapshots: "/kept" })?
+            defer Engine.close(move e)
+            std.sys.Clock.sleep(std.time.seconds(1))
+            Shared.with_mutex(e.busy) { mut b => b.saver = true }
+            let _ = e.enqueue(.Snapshot, .None)?
+            assert e.step()?
+            for i in 0..rng.below(5) {
+                send(e, "films", i, "earlier")?
+                assert e.step()?
+            }
+            let uid = e.next_uid()
+            send(e, "films", 8, "last")?
+            assert e.note([uid])? is .None
+            assert begun_in_vain(e, 0) == 1 && begun_in_vain(e, uid) == 1
+            e.rewrite_log()?
+            next_life(mut e, orderly, !orderly)?
+            let expected: u64 = if orderly { 0 } else { 1 }
+            assert begun_in_vain(e, 0) == expected && begun_in_vain(e, uid) == expected
+            Shared.with_mutex(e.busy) { mut b => b.saver = true }
+            assert e.step()?
+            if orderly { e.save_next() }
+            else { assert e.task(0, Access {})?.contains("\"status\":\"succeeded\"") }
+            while e.step()? { }
+            assert e.task(uid, Access {})?.contains("\"status\":\"succeeded\"")
+        }
+    }
+}
+
+test "a crash on every attempt fails only the backup or only the upload that causes it" {
+    for broken in [0u32, 1u32] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db", snapshots: "/kept" })?
+            defer Engine.close(move e)
+            std.sys.Clock.sleep(std.time.seconds(1))
+            Shared.with_mutex(e.busy) { mut b => b.saver = true }
+            let _ = e.enqueue(.Snapshot, .None)?
+            assert e.step()?
+            send(e, "films", 1, "waiting")?
+            assert e.note([1])? is .None
+            next_life(mut e, false, true)?
+            // The first retry is of the backup alone. A good one finishes before the upload retries.
+            if broken == 1 { assert e.step()? }
+            for _ in 0..3 {
+                let .Some(g) = e.next_group()? else { break }
+                assert g.uids == [broken]
+                if e.note(g.uids)?.is_some() { break }
+                next_life(mut e, false, true)?
+            }
+            while e.step()? { }
+            assert e.task(broken, Access {})?.contains("unexpected crash")
+            assert e.task(1 - broken, Access {})?.contains("\"status\":\"succeeded\"")
+        }
+    }
+}
+
+test "a backup retry lets another index through until an older doubt is settled" {
+    for snapshot in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db", snapshots: "/kept", dumps: "/kept" })?
+            defer Engine.close(move e)
+            std.sys.Clock.sleep(std.time.seconds(1))
+            send(e, "old", 1, "one")?
+            while e.step()? { }
+            Shared.with_mutex(e.busy) { mut b => b.saver = true }
+            let _ = e.enqueue(if snapshot { .Snapshot } else { .Dump }, .None)?
+            assert e.step()?
+            assert e.task(1, Access {})?.contains("\"status\":\"processing\"")
+            e.doubt { mut all => all.push(Doubt { dir: 0 }) }
+            next_life(mut e, false, true)?
+            e.hurries = true
+            Shared.with_mutex(e.busy) { mut b => b.saver = true }
+            send(e, "new", 1, "two")?
+            assert e.step()?
+            assert e.task(2, Access {})?.contains("\"status\":\"succeeded\"") && contents(e, "new")?.len() == 1
+            assert e.task(1, Access {})?.contains("\"status\":\"enqueued\"") && !e.step()?
+            assert e.look_on()
+            assert e.step()?
+            assert e.task(1, Access {})?.contains("\"status\":\"succeeded\"")
+        }
+    }
+}
+
+priv layer RefuseAttempt(on_sync: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if !on_sync && bytes.len() > HEAD && bytes[HEAD] == TRIED { fail std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "" } }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if on_sync { fail std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "" } }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "a backup waits for its attempt to be safe while an upload goes through" {
+    for snapshot in [true, false] { for on_sync in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db", snapshots: "/kept", dumps: "/kept" })?
+            defer Engine.close(move e)
+            std.sys.Clock.sleep(std.time.seconds(1))
+            assert !e.step()?
+            let _ = e.enqueue(if snapshot { .Snapshot } else { .Dump }, .None)?
+            send(e, "new", 1, "two")?
+            provide { RefuseAttempt(on_sync) } { assert e.step()? }
+            let task = e.task(0, Access {})?
+            assert task.contains("\"status\":\"enqueued\"") && task.contains("Waiting to record the backup attempt") && task.contains(FULL)
+            assert names_of("/kept")?.is_empty() && !is_there(e.backup_dir())?
+            assert e.step()?
+            assert e.task(1, Access {})?.contains("\"status\":\"succeeded\"") && contents(e, "new")?.len() == 1
+            assert !e.step()?
+            e.rewrite_log()?
+            assert e.task(0, Access {})?.contains("Waiting to record the backup attempt")
+            // The next upload has rung, but its sender hasn't yet synced it.
+            let (p, _) = e.propose(.Add { index: "other", file: e.new_file(), count: 1, primary: .None, partial: false, create: true, new_index: true }, .None, std.bytes.of_str("{\"id\":1}\n"))?
+            assert e.step()?
+            e.confirm(p)?
+            assert contents(e, "other")?.len() == 1 && !e.step()?
+            if snapshot && !on_sync {
+                // Fail before a broken worker could sleep for an hour. Nothing rings this bell.
+                let bell = std.sync.WaitFlag.new()
+                defer std.sync.WaitFlag.close(move bell)
+                assert e.nap(.None).0 == 0
+                let _ = e.sleep(bell, { _ => true }, .None)
+                assert !bell.is_set()
+            }
+            // The test clock doesn't advance with a wait on a real bell.
+            std.sys.Clock.sleep(std.time.seconds(1))
+            assert e.step()?
+            assert e.task(0, Access {})?.contains("\"status\":\"succeeded\"") && names_of("/kept")?.len() == 1
+        }
+    } }
+}

@@ -23,15 +23,11 @@ const RULES_HEAD: str = "__meilisearch_metadata"
 priv const RULES_SETTINGS: str = r#"{"searchableAttributes":["conditions.query.words","description"],"filterableAttributes":[{"attributePatterns":["active"],"features":{"facetSearch":false,"filter":{"equality":true,"comparison":false}}},{"attributePatterns":["conditions.time.start"],"features":{"facetSearch":false,"filter":{"equality":true,"comparison":true}}},{"attributePatterns":["conditions.time.end"],"features":{"facetSearch":false,"filter":{"equality":true,"comparison":true}}},{"attributePatterns":["conditions.query.isEmpty"],"features":{"facetSearch":false,"filter":{"equality":true,"comparison":false}}},{"attributePatterns":["conditions.filter.values.*"],"features":{"facetSearch":false,"filter":{"equality":true,"comparison":true}}},{"attributePatterns":["conditions.filter.nbConstraints"],"features":{"facetSearch":false,"filter":{"equality":true,"comparison":true}}}],"sortableAttributes":["lastUpdatedAt","precedence"],"proximityPrecision":"byAttribute","typoTolerance":{"enabled":false,"disableOnNumbers":true},"facetSearch":false,"prefixSearch":"disabled"}"#
 
 /// An empty directory for files that are only needed for a while.
-fn scratch(dir: str) -> str needs { std.sys.Fs } fails { Error } {
-    let path: str = "$dir/scratch"
+fn scratch(path: str) -> str needs { std.sys.Fs } fails { Error } {
     let _ = try std.sys.Fs.remove_tree(path)
     make_dir(path)?
-    path
+    path.clone()
 }
-
-/// When the current batch began.
-priv fn Engine.started(e: Engine) -> i64 { Shared.with_mutex(e.ledger.queue) { mut q => match q.doing { .Some(d) => d.started, .None => 0 } } }
 
 /// The name of a dump that was started at a moment.
 priv fn dump_uid(started: i64) -> str {
@@ -40,11 +36,13 @@ priv fn dump_uid(started: i64) -> str {
     "${std.time.format_civil(std.time.utc(std.time.Timestamp { ns: started }), "%Y%m%d-%H%M%S")}${digits[1..4]}"
 }
 
-fn Engine.do_dump(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Error } {
-    let started: i64 = e.started()
+fn Engine.do_dump(e: Engine, g: Group, started: i64, mut r: Result) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let dir = e.backup_dir()
+    let missed = MissingDocuments {}
     let uid: str = dump_uid(started)
     let details: std.json.Value = object_of([("dumpUid", text(uid))])
-    let c: Catalog = Shared.with_mutex(e.ledger.catalog) { mut c => c.clone() }
+    let (q, c) = replay("$dir/log")?
+    defer Queue.close(move q)
     keep_dir(e.options.dumps)?
     let to: str = "${e.options.dumps}/$uid.dump"
     // If the server is killed, the same task writes the same file again.
@@ -53,22 +51,26 @@ fn Engine.do_dump(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, std.sy
     {
         let a = Archive.create(part, 0o644)?
         defer Archive.close(move a)
+        Shared.with_mutex(e.busy) { mut b => b.archive = part.clone() }
         a.add("metadata.json", object_of([("dumpVersion", text("V6")), ("dbVersion", text(MEILISEARCH)), ("dumpDate", moment(now()))]).encode())?
         c.dump_rest(mut a)?
-        e.dump_tasks(g.uids[0], started, details, c.key_forms(), mut a)?
+        q.dump_tasks(dir, g.uids[0], started, details, c.key_forms(), mut a)?
         // Meilisearch doesn't start from a dump without this directory.
         a.add_dir("indexes")?
         for name in c.names() {
             let .Some(x) = c.indexes.get_cloned(name) else { continue }
-            e.go_on()?
-            e.dump_index(x, full_settings(c.settings_of(name)), mut a)?
+            e.check_backup(false)?
+            e.dump_index(q, x, full_settings(c.settings_of(name)), mut a, mut missed)?
         }
         c.dump_rules(mut a)?
         a.finish()?
     }
+    e.check_backup(false)?
     std.sys.Fs.rename(part, to) catch { x => fail from_io(x) }
     sync_dir(to)?
-    r.done(g.uids[0], .Some(details))
+    if missed.reason != "" {
+        r.failed(g.uids[0], .Some(details), damaged_file("Kept the incomplete dump `$to`. Missing documents: ${missed.count}. ${missed.reason}"))
+    } else { r.done(g.uids[0], .Some(details)) }
 }
 
 priv fn Key.form(k: Key) -> std.json.Value {
@@ -100,61 +102,35 @@ priv fn Catalog.dump_rest(c: Catalog, mut a: Archive) needs { std.sys.Fs, std.ta
     for (name, settings) in c.chats.entries() { a.add("chat-completions-settings/$name.json", settings.encode())? }
 }
 
-/// How many tasks or batches are read before others get to use the queue.
-priv const TASKS_AT_ONCE: u64 = 1000
-
-/// Adds the tasks and batches there are. The one that makes the dump counts as done.
-priv fn Engine.dump_tasks(e: Engine, own: u32, started: i64, details: std.json.Value, keys: std.json.Value, mut a: Archive) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+/// The captured log has no batch in progress. The task that makes the dump counts as done.
+priv fn Queue.dump_tasks(q: Queue, dir: str, own: u32, started: i64, details: std.json.Value, keys: std.json.Value, mut a: Archive) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Error } {
     a.begin("tasks/queue.jsonl")?
-    let files: Vec<(u32, str)> = []
-    let end: u32 = Shared.with_mutex(e.ledger.queue) { mut q => q.next_unsafe() }
-    let next: u32 = 0
-    while next < end {
-        let some: Vec<str> = []
-        Shared.with_mutex(e.ledger.queue) { mut q =>
-            let from: u64 = q.place_of(next)
-            let to: u64 = std.num.min(from + TASKS_AT_ONCE, q.rows.len())
-            next = if to == q.rows.len() { end } else { q.rows[to].uid }
-            for i in from..to {
-                let row: Row = q.rows[i]
-                if row.uid >= end { break }
-                let (job, metadata) = q.load(row)?
-                let index: Option<str> = q.name(row.index)
-                if row.uid == own {
-                    row.status = .Succeeded
-                    row.started = started
-                    row.finished = now()
-                    row.batch = NONE
-                    some.push(task_line(row, index, job, metadata, .Some(details.clone()), .None, list([])))
-                } else if row.is_over() {
-                    let (shown, error) = q.ending(row)?
-                    some.push(task_line(row, index, job, metadata, shown, error, list([])))
-                } else {
-                    if job.file() is .Some(f) { files.push((row.uid, f)) }
-                    some.push(task_line(row, index, job, metadata, job.details(), .None, keys))
-                }
-            }
+    let files: Vec<(u64, str)> = []
+    for i in 0..q.rows.len() {
+        let row: Row = q.rows[i]
+        let (job, metadata) = q.load(row)?
+        let index: Option<str> = q.name(row.index)
+        if row.uid == own {
+            row.status = .Succeeded
+            row.started = started
+            row.finished = now()
+            row.batch = NONE
+            a.add_line(task_line(row, index, job, metadata, .Some(details.clone()), .None, list([])))?
+        } else if row.is_over() {
+            let (shown, error) = q.ending(row)?
+            a.add_line(task_line(row, index, job, metadata, shown, error, list([])))?
+        } else {
+            if job.file() is .Some(f) { files.push((i, f)) }
+            a.add_line(task_line(row, index, job, metadata, job.details(), .None, keys))?
         }
-        for s in some { a.add_line(s)? }
     }
     a.end()?
-    // Only this thread removes files of tasks, and batches.
-    for (uid, f) in files {
-        let logged: std.bytes.Bytes = e.logged_documents(uid)?
-        a.add_documents("tasks/update_files/$uid.jsonl", e.file_path(f), logged)?
+    for (i, f) in files {
+        let logged = Bundle.open(q.body(q.rows[i])?)?
+        a.add_documents("tasks/update_files/${q.rows[i].uid}.jsonl", "$dir/files/$f", logged)?
     }
     a.begin("batches/queue.jsonl")?
-    let at: u64 = 0
-    loop {
-        let some: Vec<str> = Shared.with_mutex(e.ledger.queue) { mut q =>
-            let out: Vec<str> = []
-            for b in q.batches[at..std.num.min(at + TASKS_AT_ONCE, q.batches.len())] { out.push(if b.finished != 0 { batch_line(b, q.batch_text(b)?) } else { "" }) }
-            out
-        }
-        if some.is_empty() { break }
-        for s in some { if s != "" { a.add_line(s)? } }
-        at += some.len()
-    }
+    for b in q.batches { a.add_line(batch_line(b, q.batch_text(b)?))? }
     a.end()?
 }
 
@@ -162,20 +138,54 @@ priv fn Entry.form(x: Entry) -> std.json.Value {
     object_of([("uid", text(x.uid)), ("primaryKey", text_or_null(x.primary)), ("createdAt", moment(x.created)), ("updatedAt", moment(x.updated))])
 }
 
-priv fn Engine.dump_index(e: Engine, x: Entry, settings: std.json.Value, mut a: Archive) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    let store = e.open_index(x.dir)?
-    defer sic.index.Store.close(move store)
-    let s = store.snapshot() catch { w => fail about(x.uid, w) }
-    defer sic.index.Snapshot.close(move s)
+priv struct MissingDocuments { count: u64 = 0, reason: str = "" }
+
+priv fn MissingDocuments.note(mut m: MissingDocuments, count: u64, why: str) {
+    m.count += count
+    if m.reason == "" { m.reason = why.clone() }
+}
+
+/// A dump can be the only way to save what is readable. An error writing the archive itself is fatal.
+priv fn Engine.dump_index(e: Engine, q: Queue, x: Entry, settings: std.json.Value, mut a: Archive, mut missed: MissingDocuments) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     a.add("indexes/${x.uid}/metadata.json", x.form().encode())?
     a.begin("indexes/${x.uid}/documents.jsonl")?
-    let embedders: Vec<(str, bool, bool)> = embedders_of(s.settings().to_owned())
-    for i in 0..s.windows() {
-        let (numbers, at): (Vec<u32>, u64) = (s.documents(sic.index.Window.new(i)), 0)
-        while at < numbers.len() { for line in e.texts(s, x.uid, numbers, mut at, embedders)? { a.add_line(line)? } }
+    let mark = e.desk.set(x.dir)
+    defer mark.clear()
+    match move (try e.for_dump(q, x)) {
+        .Err(w) => {
+            if w.code == "aborted" || w.code == FULL { fail w }
+            missed.note(x.documents, "Skipped index `${x.uid}`. ${w.message}")
+        },
+        .Ok(s) => {
+            defer sic.index.Snapshot.close(move s)
+            let embedders: Vec<(str, bool, bool)> = embedders_of(s.settings().to_owned())
+            let read = 0u64
+            for i in 0..s.windows() {
+                let (numbers, at): (Vec<u32>, u64) = (s.documents(sic.index.Window.new(i)), 0)
+                read += numbers.len()
+                while at < numbers.len() {
+                    e.check_backup(false)?
+                    let (lines, why) = decoded(s, x.uid, numbers, mut at, embedders)
+                    if why is .Some(w) { missed.note(0, w.message) }
+                    missed.count += lines.1
+                    for line in lines.0 { a.add_line(line)? }
+                }
+            }
+            if read != x.documents { missed.note(x.documents.saturating_sub(read), "Index `${x.uid}` has $read documents, expected ${x.documents}.") }
+        },
     }
     a.end()?
     a.add("indexes/${x.uid}/settings.json", settings.encode())?
+}
+
+priv fn Engine.for_dump(e: Engine, q: Queue, x: Entry) -> sic.index.Snapshot needs { std.sys.Fs } fails { Error } {
+    e.pass(x.dir, true)?
+    let dir = "${e.backup_dir()}/indexes/${x.dir}"
+    let commits = q.commits_of(x.dir)?
+    if x.written && commits.is_empty() && !is_there("$dir/manifest")? { fail x.lost() }
+    let store = sic.index.Store.open_logged(dir, commits) catch { w => fail about(x.uid, w) }
+    defer sic.index.Store.close(move store)
+    store.snapshot() catch { w => fail about(x.uid, w) }
 }
 
 /// How many documents `texts` reads at a time.
@@ -184,16 +194,28 @@ priv const DECODED: u64 = 512
 /// The next documents of those with these numbers, from `at` on, as others can read them.
 fn Engine.texts(e: Engine, s: sic.index.Snapshot, uid: str, numbers: [u32], mut at: u64, embedders: [(str, bool, bool)]) -> Vec<str> needs { std.tasks.Tasks } fails { Error } {
     e.go_on()?
+    let (lines, why) = decoded(s, uid, numbers, mut at, embedders)
+    if why is .Some(w) { fail w }
+    lines.0
+}
+
+priv fn decoded(s: sic.index.Snapshot, uid: str, numbers: [u32], mut at: u64, embedders: [(str, bool, bool)]) -> ((Vec<str>, u64), Option<Error>) needs { std.tasks.Tasks } {
+    let start = at
     let end: u64 = std.num.min(at + DECODED, numbers.len())
     let some = std.tasks.par_map_dynamic(numbers[at..end], 8, { n =>
         try { match s.document(n)? { .Some(json) => Option.Some(portable(json, embedders)), .None => Option<str>.None } }
     })
     at = end
     let out: Vec<str> = []
+    let why: Option<Error> = .None
     for x in move some {
-        match move x { .Ok(line) => if line is .Some(l) { out.push(l) }, .Err(w) => fail about(uid, w) }
+        match move x {
+            .Ok(line) => if line is .Some(l) { out.push(l) } else if why.is_none() { why = .Some(damaged_file("Missing document in index `$uid`.")) },
+            .Err(w) => if why.is_none() { why = .Some(about(uid, w)) },
+        }
     }
-    out
+    let missing = end - start - out.len()
+    ((move out, missing), why)
 }
 
 /// Adds the index that the rules are kept in, if there are any.

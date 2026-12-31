@@ -6,6 +6,7 @@ namespace sic.tasks
 /// What came of a batch: how its tasks ended and what changed besides.
 struct Result {
     endings: Vec<Ending> = []
+    beside: bool = false
     effects: Effects = Effects {}
     /// What the batch tells about itself besides what the queue knows.
     stats: Vec<(str, std.json.Value)> = []
@@ -20,7 +21,7 @@ fn Result.failed(mut r: Result, uid: u32, move details: Option<std.json.Value>, 
 }
 
 /// All tasks of a batch fail together. Only a new index stays, as it was before anything was written to it.
-priv fn Result.all_failed(mut r: Result, g: Group, x: Error) {
+fn Result.all_failed(mut r: Result, g: Group, x: Error) {
     r.effects = Effects { changes: if r.made is .Some(_) { [r.effects.changes[0].clone()] } else { [] } }
     r.endings.clear()
     for i in 0..g.uids.len() { r.failed(g.uids[i], failed_details(g.jobs[i].details()), x) }
@@ -146,6 +147,8 @@ fn Engine.looks_again(e: Engine) -> bool needs { std.sys.Clock } { !e.crowded() 
 
 /// How long to wait, whether to join small indexes then and whether to give back the memory of new columns.
 fn Engine.nap(e: Engine, quiet: Option<u64>, long: u64 = LONG_REST) -> (u64, bool, bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    // The first second of sleep has passed. No new task need come to ring the bell.
+    if Shared.with_mutex(e.ledger.queue, { mut q => q.backup_wait.is_some() }) { return (0, false, false) }
     let (most, frees) = e.rests_for(long)
     // An index opened during the last pass or before the worker fell asleep again rang no bell.
     let start: Option<u64> = if quiet.is_some() { quiet } else {
@@ -594,6 +597,25 @@ struct Done { group: Group, result: Result, started: i64, dir: Option<u32> }
 
 /// Does a batch, unless it's to be given up.
 fn Engine.outcome(e: Engine, g: Group) -> Option<Done> needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+    // An upload may be withdrawn before its attempt is written. A backup is already safe,
+    // and must stay enqueued until its attempt is safe too.
+    let backup = g.step is .Snapshot | .Dump
+    let refused: Option<str> = .None
+    if backup {
+        match try e.note(g.uids, true) {
+            .Ok(why) => refused = why,
+            .Err(x) => {
+                if x.code == "aborted" || x.code == FULL && e.drop_old_log() { return .None }
+                let until = std.sys.Clock.now() + LULL
+                let why = Error.new(x.code, "Waiting to record the backup attempt. ${x.message}").json()
+                Shared.with_mutex(e.ledger.queue) { mut q =>
+                    q.backup_wait = .Some((until, why))
+                    q.tell(g.uids)
+                }
+                return .None
+            },
+        }
+    }
     let started: i64 = now()
     Shared.with(e.far) { x => x.store(0, .Relaxed) }
     let _ = Shared.with_mutex(e.ledger.queue) { mut q => q.begin(g.uids, started, g.reason) }
@@ -602,7 +624,11 @@ fn Engine.outcome(e: Engine, g: Group) -> Option<Done> needs { std.sys.Fs, http.
     let tally = sic.embedders.Tally.new()
     Shared.with_mutex(e.asked) { mut t => t = tally }
     let r = Result {}
-    let end = try e.attempt(g, mut r)
+    let end = try {
+        if !backup { refused = e.note(g.uids)? }
+        if refused is .Some(why) { fail internal(why) }
+        e.attempt(g, mut r)?
+    }
     let dir: Option<u32> = Shared.with_mutex(e.busy) { mut b => b.dir }
     match end {
         .Ok(_) => Shared.with_mutex(e.busy) { mut b => b.hindered = false },
@@ -634,6 +660,7 @@ fn Engine.outcome(e: Engine, g: Group) -> Option<Done> needs { std.sys.Fs, http.
             r.all_failed(g, x)
         },
     }
+    if r.beside { return .None }
     r.stats.append_move(move e.asked_so_far())
     .Some(Done { group: g.clone(), result: r, started, dir })
 }
@@ -710,6 +737,12 @@ priv fn Engine.write_down(e: Engine, mut d: Done, mut gone: Vec<u32>) needs { st
                 .Err(y) => if !e.is_too_much(y) { fail y },
             }
         }
+        if d.group.step == .Write && e.release_backup(0) {
+            match try e.end(d, mut gone) {
+                .Ok(_) => return,
+                .Err(y) => if !e.is_too_much(y) { fail y },
+            }
+        }
         if e.lighten(d.dir, d.group.leaves()) {
             let again = try e.end(d, mut gone)
             if again is .Ok(_) { return }
@@ -742,7 +775,17 @@ fn Engine.step_with_room(e: Engine, room: (u64) -> bool) -> bool needs { std.sys
         sync_dir("${e.options.dir}/indexes/.")?
         Shared.with_mutex(e.busy) { mut b => b.named = true }
     }
-    let (left, whole) = Shared.with_mutex(e.busy) { mut b => (std.mem.take(mut b.unfinished), b.whole) }
+    let (left, whole): (Option<Done>, Option<(u32, u64)>) = Shared.with_mutex(e.busy) { mut b =>
+        if b.unfinished.is_some() { return (std.mem.take(mut b.unfinished), b.whole) }
+        let .Some(d) = std.mem.take(mut b.saved) else { return (.None, b.whole) }
+        Shared.with_mutex(e.ledger.queue) { mut q =>
+            q.doing = std.mem.take(mut q.saving)
+            q.interrupt = false
+            // An interrupted backup goes back to its place for the cancelation task.
+            if d.result.endings.is_empty() { q.abandon() }
+        }
+        (if d.result.endings.is_empty() { .None } else { .Some(d) }, b.whole)
+    }
     let d: Done = match move left {
         .Some(d) => d,
         .None => {
@@ -913,6 +956,7 @@ priv fn Engine.make_room(e: Engine) needs { std.sys.Fs, std.sys.Clock } fails { 
     let old: Vec<u32> = []
     let last: i64 = 0
     Shared.with_mutex(e.ledger.queue) { mut q =>
+        if q.backup_wait is .Some((until, _)) && std.sys.Clock.now() >= until { q.backup_wait = .None }
         if q.rows.len() >= e.options.max_tasks && q.waiting[Kind.TaskDeletion.number()] == 0 {
             if (try q.check_numbers(q.next_uid(), false)) is .Err(_) { return }
             for r in q.rows {
@@ -931,21 +975,34 @@ priv fn Engine.make_room(e: Engine) needs { std.sys.Fs, std.sys.Clock } fails { 
 
 /// The tasks to do next. The last cancelation comes first, then what's about more than one index.
 fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails { Error } {
-    let .Some((open, safe)) = e.ledger.last_ready() else { return .None }
+    // After a crash the first backup retry runs alone. Let other indexes through while any
+    // index that retry needs is still being checked after an earlier crash.
+    let checking = Shared.with_mutex(e.busy) { mut b => b.attempt.doubts.any({ d => d.waits && d.damage.is_none() }) }
+    let .Some((open, safe)) = e.ledger.last_ready(checking) else { return .None }
     // What goes first isn't overtaken by what was sent after it.
     let early: bool = Shared.with_mutex(e.ledger.queue) { mut q =>
-        for (kind, _, _) in URGENT { if q.waiting[kind.number()] > 0 { return false } }
+        for (kind, step, _) in URGENT {
+            if q.parked(step) { continue }
+            if q.waiting[kind.number()] > 0 { return false }
+        }
         true
     }
-    if safe is .Some(last) { return e.gather(last, if early { open } else { last }, safe)? }
-    if early && e.gather(open, open, .None)? is .Some(g) { return .Some(g) }
+    if safe is .Some(last) { return e.gather(checking, last, if early { open } else { last }, safe)? }
+    if early && e.gather(checking, open, open, .None)? is .Some(g) { return .Some(g) }
     // A sync wakes nobody who sleeps, so this waits for it as long as any task is open.
-    let last: u32 = e.ledger.last_safe()? ?? return .None
-    e.gather(last, last, .Some(last))?
+    let last: u32 = e.ledger.last_safe(checking)? ?? return .None
+    e.gather(checking, last, last, .Some(last))?
 }
 
 /// The kinds of tasks that go before all others, and whether all of a kind are done together.
 priv const URGENT: [(Kind, Step, bool); 6] = [(.Cancelation, .Cancel, false), (.TaskDeletion, .Forget, true), (.Compaction, .Compact, false), (.Export, .Export, false), (.Snapshot, .Snapshot, true), (.Dump, .Dump, false)]
+
+/// Backups wait for one another. An upload can still go ahead while they wait.
+fn Queue.backups_wait(q: Queue) -> bool { q.saving.is_some() || q.backup_wait.is_some() }
+
+priv fn Queue.parked(q: Queue, step: Step) -> bool {
+    q.backups_wait() && (step == .Snapshot || step == .Dump)
+}
 
 /// Whether a batch with this task may begin before the task is safe, and be seen by searches. That's only so if nothing is left once
 /// it's taken back: the index has to be there, the documents have to be in the log, of which it has so many bytes, and nobody else may be asked for
@@ -965,12 +1022,13 @@ priv fn Engine.may_go_ahead(e: Engine, job: Job, logged: u64) -> bool {
 
 /// The tasks to do next of those up to `last`. If they're about one index, more of them are taken up to `open`. Those behind `safe` may only
 /// be there if they may go ahead.
-priv fn Engine.gather(e: Engine, last: u32, open: u32, safe: Option<u32>) -> Option<Group> needs { std.sys.Fs } fails { Error } {
+priv fn Engine.gather(e: Engine, checking: bool, last: u32, open: u32, safe: Option<u32>) -> Option<Group> needs { std.sys.Fs } fails { Error } {
     let most: Option<u64> = e.at_a_time()
     // Whether the group is complete, or only tells the index.
     let first: Option<(Group, bool)> = Shared.with_mutex(e.ledger.queue) { mut q =>
         for (kind, step, all) in URGENT {
             if q.waiting[kind.number()] == 0 { continue }
+            if q.parked(step) { continue }
             let g = Group { step }
             for u in q.open {
                 if u > last { break }
@@ -986,12 +1044,23 @@ priv fn Engine.gather(e: Engine, last: u32, open: u32, safe: Option<u32>) -> Opt
                 if (!all || most == .Some(1)) && step != .Cancel { break }
             }
             if g.uids.is_empty() { continue }
+            if checking && (step == .Snapshot || step == .Dump) && q.backup_tried(g.uids, 1) { continue }
+            if q.saving is .Some(d) && g.jobs[0] is .Cancel { tasks, .. } && d.uids.any({ u => in_runs(tasks, u) }) {
+                q.interrupt = true
+                return .None
+            }
             g.index = g.jobs[0].index() ?? ""
             g.reason = if all { same_kind(kind) } else { alone(g.uids[0], kind) }
             return .Some((g, true))
         }
-        if q.open.is_empty() || q.open[0] > last { return .None }
-        let uid: u32 = q.open[0]
+        let uid: u32 = NONE
+        for u in q.open {
+            if u > last { break }
+            if (checking || q.backups_wait()) && q.find(u) is .Some(i) && q.rows[i].kind is .Dump | .Snapshot { continue }
+            uid = u
+            break
+        }
+        if uid == NONE { return .None }
         let .Some(i) = q.find(uid) else { return .None }
         let job: Job = q.load(q.rows[i])?.0
         if job is .Do { work } {
@@ -1032,6 +1101,7 @@ priv fn Queue.next_about(q: Queue, index: str, last: u32, mut at: u64) -> Option
         at += 1
         let .Some(i) = q.find(uid) else { continue }
         let r: Row = q.rows[i]
+        if r.kind is .Dump | .Snapshot { continue }
         if r.index == place || r.other == place || (q.swaps.lookup(uid) ?? []).contains(place) { return .Some((uid, q.load(r)?.0, q.plain_size(r)?)) }
     }
     .None
@@ -1043,21 +1113,38 @@ priv fn Engine.has_rules(e: Engine) -> bool { Shared.with_mutex(e.ledger.catalog
 
 /// Does what the tasks of a group ask for, unless the server has died of it too often.
 priv fn Engine.attempt(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
-    if e.note(g.uids)? is .Some(why) { fail internal(why) }
     // Only unfinished work is retried. An export may have changed another server already.
     let waiting = (e.has_abandoned() || e.is_joining()) && g.step != .Export
-    let done = try e.carry_out(g, mut r)
+    let bytes = 0u64
+    let done = try e.try_group(g, mut r, mut bytes)
     if waiting && done is .Err(x) && x.code == FULL {
-        // First, for taking an index back gives up its own join without a word.
-        e.make_way()
-        e.take_back(Shared.with_mutex(e.busy) { mut b => b.dir })
-        e.clear_abandoned()
-        e.desk.wipe()
-        Shared.with_mutex(e.busy) { mut b => b.dir = .None; b.written = 0; b.may_learn = false }
-        r = Result {}
+        e.before_retry(mut r)
+        done = try e.try_group(g, mut r, mut bytes)
+    }
+    if g.step == .Write && done is .Err(x) && x.code == FULL && e.release_backup(bytes) {
+        e.before_retry(mut r)
         return e.carry_out(g, mut r)?
     }
     done?
+}
+
+priv fn Engine.try_group(e: Engine, g: Group, mut r: Result, mut bytes: u64) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    if g.step != .Write || !(Shared.with_mutex(e.ledger.queue) { mut q => q.saving.is_some() }) { return e.carry_out(g, mut r)? }
+    let refused = Shared.new_mutex(0u64)
+    defer Shared.release_mutex(move refused)
+    let outcome = provide { ShortOf(refused) } { try e.carry_out(g, mut r) }
+    bytes = Shared.with_mutex(refused) { mut n => n }
+    outcome?
+}
+
+priv fn Engine.before_retry(e: Engine, mut r: Result) needs { std.sys.Fs, std.sys.Clock } {
+    // First, for taking an index back gives up its own join without a word.
+    e.make_way()
+    e.take_back(Shared.with_mutex(e.busy) { mut b => b.dir })
+    e.clear_abandoned()
+    e.desk.wipe()
+    Shared.with_mutex(e.busy) { mut b => b.dir = .None; b.written = 0; b.may_learn = false }
+    r = Result {}
 }
 
 priv fn Engine.carry_out(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
@@ -1074,8 +1161,7 @@ priv fn Engine.carry_out(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs,
         .Write => e.do_write(g, mut r)?,
         .Delete => e.do_delete(g, mut r)?,
         .Edit => e.do_edit(g, mut r)?,
-        .Dump => e.do_dump(g, mut r)?,
-        .Snapshot => e.do_snapshot(g, mut r)?,
+        .Dump | .Snapshot => e.back_up(g, mut r)?,
         .Export => e.do_export(g, mut r)?,
     }
 }
@@ -1556,7 +1642,7 @@ priv fn Engine.do_edit(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, h
     let b = sic.index.Batch.new()
     let count: u64 = 0
     // All of them may be more than fits into memory.
-    let dir: str = scratch(e.options.dir)?
+    let dir: str = scratch("${e.options.dir}/scratch/edits")?
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
     let edited = Edited.create("$dir/edited")?
     defer Edited.close(move edited)

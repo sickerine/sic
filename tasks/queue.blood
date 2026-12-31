@@ -129,6 +129,11 @@ linear struct Queue {
     /// How many of them there are of each kind.
     waiting: Vec<u64>
     doing: Option<Doing>
+    /// A backup whose files are already fixed. Other batches may finish before it.
+    saving: Option<Doing> = .None
+    /// When backups can try the task log again and what it refused.
+    backup_wait: Option<(u64, str)> = .None
+    interrupt: bool = false
     /// Counts changes of tasks' status, and the last of them.
     changes: u64
     recent: std.VecDeque<u32>
@@ -235,7 +240,7 @@ fn Queue.next_batch(q: Queue) -> u32 { if q.batches.len() == 0 { 0 } else { q.ba
 
 // Even the batch in progress can be given up and tried again one task at a time.
 fn Queue.after_open(q: Queue) -> u64 {
-    let first: u32 = match q.doing { .Some(d) => d.uid, .None => q.next_batch() }
+    let first: u32 = if q.doing.is_some() { q.next_batch().saturating_sub(1) } else { q.next_batch() }
     first.to_u64() + q.open.len()
 }
 
@@ -404,8 +409,8 @@ priv fn Queue.note_swaps(mut q: Queue, uid: u32, job: str) {
 }
 
 /// Marks tasks as being processed. Nothing of that is written, for after a crash they start again.
-fn Queue.begin(mut q: Queue, uids: [u32], started: i64, strategy: str) -> u32 {
-    let uid: u32 = q.next_batch()
+fn Queue.begin(mut q: Queue, uids: [u32], started: i64, strategy: str, number: Option<u32> = .None) -> u32 {
+    let uid: u32 = number ?? q.next_batch()
     let b = BatchRow.new(uid, started)
     for u in uids {
         let .Some(i) = q.find(u) else { continue }
@@ -414,7 +419,7 @@ fn Queue.begin(mut q: Queue, uids: [u32], started: i64, strategy: str) -> u32 {
         q.rows[i].started = started
         q.include(mut b, q.rows[i])
     }
-    q.batches.push(b)
+    q.remember_batch(move b)
     q.doing = .Some(Doing { uid, started, uids: uids.to_vec(), strategy: strategy.clone() })
     q.withdrawn = [u for u in uids if q.refused.contains(u)]
     q.tell(uids)
@@ -434,10 +439,29 @@ priv fn Queue.include(q: Queue, mut b: BatchRow, r: Row) {
 
 priv fn BatchRow.touch(mut b: BatchRow, index: u32) { if !b.indexes.contains(index) { b.indexes.push(index) } }
 
-/// Goes on with the batch another queue is at.
+/// A backup can be logged after batches begun later. Keep the same order on replay and in memory.
+priv fn Queue.remember_batch(mut q: Queue, move b: BatchRow) {
+    let i = q.batches.len()
+    q.batches.push(move b)
+    while i > 0 && q.batches[i - 1].uid > q.batches[i].uid {
+        q.batches.swap(i - 1, i)
+        i -= 1
+    }
+}
+
+priv fn Queue.remove_running(mut q: Queue, uid: u32) {
+    if q.batches[q.batches.len() - 1].uid == uid { q.batches.truncate(q.batches.len() - 1) }
+    else { q.batches.retain { b => b.uid != uid } }
+}
+
+/// Goes on with the batches another queue is at, even if their numbers are no longer the last.
 fn Queue.resume(mut q: Queue, from: Queue) {
-    let .Some(d) = from.doing else { return }
-    let _ = q.begin(d.uids, d.started, d.strategy)
+    if from.saving is .Some(d) {
+        let _ = q.begin(d.uids, d.started, d.strategy, .Some(d.uid))
+        q.saving = std.mem.take(mut q.doing)
+        q.interrupt = from.interrupt
+    }
+    if from.doing is .Some(d) { let _ = q.begin(d.uids, d.started, d.strategy, .Some(d.uid)) }
 }
 
 /// Puts the tasks of the batch back into the queue. If one of them was refused, nobody may find what the batch did by now: whoever
@@ -454,7 +478,7 @@ fn Queue.abandon(mut q: Queue) {
         q.rows[i].batch = NONE
         q.rows[i].started = 0
     }
-    q.batches.truncate(q.batches.len() - 1)
+    q.remove_running(d.uid)
 }
 
 /// What `finish` fails with once a task of the batch was refused. The log has nothing of the batch then.
@@ -467,7 +491,8 @@ fn Queue.finish(mut q: Queue, endings: [Ending], effects: Effects, finished: i64
     if !q.withdrawn.is_empty() { fail withdrawn() }
     let .Some(d) = q.doing.clone() else { fail internal("There's no batch to finish.") }
     let told: str = log_text(effects, effects.changes.any({ x => x.is_free() }))?
-    let batch: BatchRow = q.batches[q.batches.len() - 1]
+    let last = q.batches.len() - 1
+    let batch: BatchRow = q.batches[if q.batches[last].uid == d.uid { last } else { q.find_batch(d.uid) ?? fail internal("The running batch is missing.") }]
     let rows: Vec<Row> = []
     let details: Vec<Option<std.json.Value>> = []
     batch.finished = finished
@@ -509,8 +534,7 @@ fn Queue.finish(mut q: Queue, endings: [Ending], effects: Effects, finished: i64
 /// Shows what `finish` wrote.
 fn Queue.publish(mut q: Queue, record: [u8], at: u64) -> Effects fails { Error } {
     q.logged()
-    q.doing = .None
-    q.batches.truncate(q.batches.len() - 1)
+    if std.mem.take(mut q.doing) is .Some(d) { q.remove_running(d.uid) }
     let (effects, over) = q.take_batch(record, at)?
     over.sort()
     q.close_tasks(over)
@@ -586,6 +610,7 @@ fn Queue.replace(mut q: Queue, mut old: Queue) {
     q.refused = old.refused.clone()
     q.tried = old.tried.clone()
     q.began = old.began
+    q.backup_wait = std.mem.take(mut old.backup_wait)
     q.resume(old)
     q.changes = old.changes
     q.written = old.written
@@ -803,7 +828,7 @@ fn Queue.take_batch(mut q: Queue, record: [u8], at: u64) -> (Effects, Vec<u32>) 
     }
     if f.r.remaining() != 0 { fail bad_record() }
     q.pointed += row.size.to_u64()
-    q.batches.push(row)
+    q.remember_batch(move row)
     for s in effects.swaps { q.rename(s, effects.before) }
     if effects.forgotten.len() > 0 { q.forget(effects.forgotten) }
     (effects, over)
@@ -853,10 +878,11 @@ priv fn Queue.sound(q: Queue, at: u64) -> std.bytes.Bytes needs { std.sys.Fs } f
 /// Writes what still counts to another log. There it gets new hashes, so whatever is damaged by now would pass for sound from
 /// then on. That's why the old ones are compared first. Records that nobody needs aren't, but one may be damaged where it has the
 /// documents of a task that's over, and that can't be told from the rest. `known` tells whether the one that starts there was compared.
-fn Queue.write_to(q: Queue, mut log: Log, known: |u64| -> bool fails E) needs { std.sys.Fs } fails { Error, E } {
+fn Queue.write_to(q: Queue, mut log: Log, end: u32, known: |u64| -> bool fails E) needs { std.sys.Fs } fails { Error, E } {
     // Records of batches that are as they were written. Many tasks may have ended in one.
     let sound: Set<u64> = Set.new<u64>()
     for r in q.rows {
+        if r.uid >= end { break }
         let task: std.bytes.Bytes = if known(r.at)? { q.log.read_all(r.at, r.size.to_u64())? } else { q.sound(r.at)? }
         let f = Fields.new(task)
         let _ = f.r.skip(14)
@@ -896,7 +922,7 @@ fn Queue.write_to(q: Queue, mut log: Log, known: |u64| -> bool fails E) needs { 
         log.sync_much()?
     }
     let t: Tried = q.tried.clone()
-    t.trim([r.uid for r in q.rows if !r.is_over()])
+    t.trim([r.uid for r in q.rows if r.uid < end && !r.is_over()])
     if !t.is_blank() { let _ = log.append(t.record())? }
 }
 
@@ -956,7 +982,8 @@ fn Queue.show(q: Queue, r: Row) -> str needs { std.sys.Fs } fails { Error } {
         (if details == "" { .None } else { .Some(details) }, if error == "" { .None } else { .Some(error) }, metadata)
     } else {
         let (job, metadata) = q.load(r)?
-        (match job.details() { .Some(d) => .Some(d.encode()), .None => .None }, .None, metadata)
+        let wait: Option<str> = if q.backup_wait is .Some((_, why)) && r.status == .Enqueued && r.kind is .Snapshot | .Dump { .Some(why.clone()) } else { .None }
+        (match job.details() { .Some(d) => .Some(d.encode()), .None => .None }, wait, metadata)
     }
     let out: str = "{\"uid\":${r.uid},\"batchUid\":"
     if r.batch == NONE { out.push("null") } else { out.push("${r.batch}") }
@@ -1009,8 +1036,11 @@ priv fn damaged_batch(b: BatchRow) -> Error { damaged_file("What the log says ab
 
 /// Everything the API tells about a batch.
 fn Queue.show_batch(q: Queue, b: BatchRow, present: Present) -> str needs { std.sys.Fs } fails { Error } {
-    let shape: std.json.Value = if b.finished != 0 { q.batch_shape(b)? } else { std.json.Value.parse(q.shown_now(present.stats)?) ?? std.json.Value.Null }
-    let out: str = "{\"uid\":${b.uid},\"progress\":${if b.finished == 0 { present.progress } else { "null" }}"
+    let saving = q.saving is .Some(d) && d.uid == b.uid
+    let shape: std.json.Value = if b.finished != 0 { q.batch_shape(b)? } else {
+        std.json.Value.parse(q.shown_now(if saving { q.saving.clone() } else { q.doing.clone() }, if saving { .Null } else { present.stats })?) ?? std.json.Value.Null
+    }
+    let out: str = "{\"uid\":${b.uid},\"progress\":${if b.finished == 0 && !saving { present.progress } else { "null" }}"
     for key in ["details", "stats"] { out.push(",\"$key\":${(value_of(shape, key) ?? std.json.Value.Null).encode()}") }
     out.push(",\"duration\":")
     push_times(mut out, b.started, b.finished)
@@ -1021,8 +1051,8 @@ fn Queue.show_batch(q: Queue, b: BatchRow, present: Present) -> str needs { std.
 }
 
 /// What the API tells about the batch that's being processed.
-priv fn Queue.shown_now(q: Queue, stats: std.json.Value) -> str needs { std.sys.Fs } fails { Error } {
-    let .Some(d) = q.doing else { return "{}" }
+priv fn Queue.shown_now(q: Queue, batch: Option<Doing>, stats: std.json.Value) -> str needs { std.sys.Fs } fails { Error } {
+    let .Some(d) = batch else { return "{}" }
     let rows: Vec<Row> = []
     let details: Vec<Option<std.json.Value>> = []
     for u in d.uids {

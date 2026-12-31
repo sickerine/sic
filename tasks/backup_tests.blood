@@ -2,6 +2,54 @@ namespace sic.tasks
 
 // Backups on a disk that loses what wasn't synced.
 
+/// SimDisk can tear each name of a hard link differently. Keep the names that survived
+/// and the bytes the open file sees, even if torn. Setting its length to itself makes
+/// SimFs show those bytes under all its names, including when none of the bytes survived.
+/// Nothing is synced. The next Cut starts counting writes again.
+fn crash_with_links(seed: u64) needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sim.Disk.run(.CutCrash { seed })?
+    let .Files { files } = std.sim.Disk.run(.Dump)? else { return }
+    for (path, bytes) in files {
+        let .Ok(st) = try std.sys.Fs.stat(path) else { continue }
+        if st.nlink < 2 { continue }
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        let kept = std.sys.Fs.read_exact_at(fd, 0, size)?
+        if kept == bytes { continue }
+        std.sys.Fs.truncate(fd, size)?
+        assert std.sys.Fs.read(path)? == kept
+    }
+}
+
+test "a power cut may lose a link but the remaining names have the same bytes" {
+    let lost = false
+    let found = false
+    for seed in 0..32u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            {
+                let fd = std.sys.Fs.open("/live", .ReadWriteCreate)?
+                defer std.sys.Fs.close_quiet(move fd)
+                let _ = std.sys.Fs.write_at(fd, 0, [1, 2, 3, 4])?
+            }
+            let from = std.path.OsPath.from_str("/live")
+            std.sys.Fs.link_os(from, std.path.OsPath.from_str("/held"))?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+            std.sys.Fs.link_os(from, std.path.OsPath.from_str("/last"))?
+            crash_with_links(seed)?
+            let fd = std.sys.Fs.open("/live", .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let kept = std.sys.Fs.read_exact_at(fd, 0, std.sys.Fs.size(fd)?)?
+            assert std.sys.Fs.read("/live")? == kept && std.sys.Fs.read("/held")? == kept
+            if std.sys.Fs.exists("/last")? {
+                found = true
+                assert std.sys.Fs.read("/last")? == kept
+            } else { lost = true }
+        }
+    }
+    assert lost && found
+}
+
 /// The ids of the films in a backup, which a new server starts from.
 priv fn films_in(file: str, dir: str, snapshot: bool) -> Vec<str> needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
     let e = Engine.open(if snapshot { Options { dir: dir.clone(), snapshot: .Some(file.clone()) } } else { Options { dir: dir.clone(), dump: .Some(file.clone()) } })?
@@ -39,7 +87,7 @@ test "a backup that's told to be done is there after a power cut, and until then
                     if !(state is .Cut { hit: true, .. }) { done = e.task(uid, Access {})?.contains("\"status\":\"succeeded\"") }
                 }
                 assert at > 0 || done
-                let _ = std.sim.Disk.run(.CutCrash { seed: rng.next() })?
+                crash_with_links(rng.next())?
                 let found: Vec<Vec<str>> = []
                 for name in names_of("/kept")? {
                     if name.ends_with(if snapshot { ".snapshot" } else { ".dump" }) { found.push(films_in("/kept/$name", "/new${found.len()}/db", snapshot)?) }
@@ -221,6 +269,30 @@ priv fn snapshot_without(e: Engine, path: str, status: str) needs { std.sys.Fs, 
     std.sys.Fs.write(path, whole) catch { x => fail from_io(x) }
 }
 
+/// The attempt sync would also accept an upload already in the log. Propose it just afterwards,
+/// before the backup takes its copy, and leave it for the disk to decide.
+priv layer BeforeCopy(engine: Shared<Mutex<Engine>>, file: Option<str>): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all(path)?
+        if !path.ends_with("/scratch/saving/files") { return }
+        Shared.with_mutex(engine) { mut e =>
+            assert (try e.propose(.Clear { index: "unsafe" }, .None)).is_ok()
+            if file is .Some(f) {
+                assert (try e.propose(.Add { index: "films", file: f.clone(), count: 1, primary: .None, partial: false, create: true, new_index: false }, .None)).is_ok()
+            }
+        }
+    }
+    ..
+}
+
+priv fn step_before_confirmation(e: Engine, file: Option<str> = .None) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    let engine = Shared.new_mutex(move e.share())
+    defer Shared.release_mutex_with(move engine) { move x => Engine.close(move x) }
+    let uid = e.next_uid()
+    provide { BeforeCopy(engine, file) } { assert e.step()? }
+    assert e.next_uid() == uid + (if file.is_some() { 2 } else { 1 })
+}
+
 test "a backup has the uploads that wait, but none that the disk may still refuse" {
     for snapshot in [true, false] {
         provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
@@ -228,9 +300,7 @@ test "a backup has the uploads that wait, but none that the disk may still refus
             defer Engine.close(move e)
             send(e, "waits", 1, "one")?
             let _ = e.enqueue(if snapshot { .Snapshot } else { .Dump }, .None)?
-            // Whoever sent this one hasn't heard that it's there, and may never.
-            let _ = e.propose(.Clear { index: "unsafe" }, .None)?
-            assert e.step()?
+            step_before_confirmation(e)?
             let made: Vec<str> = [x.clone() for x in names_of("/kept")? if x.ends_with(if snapshot { ".snapshot" } else { ".dump" })]
             assert made.len() == 1
             let file: Option<str> = .Some("/kept/${made[0]}")
@@ -294,4 +364,464 @@ test "backups have all tasks that were accepted, also while the log is written a
             assert everything(l)?.contains("films")
         }
     } } }
+}
+
+test "a backup lets uploads finish and keeps the documents and queued tasks from before them" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for snapshot in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let options = Options { dir: "/db", snapshots: "/kept", dumps: "/kept" }
+            // Zero is reserved for a batch which hasn't finished.
+            std.sys.Clock.sleep(std.time.seconds(1))
+            let n = 1 + rng.below(6)
+            let batch: u32 = 0
+            {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                send(e, "films", 1, "first")?
+                while e.step()? { }
+                if rng.below(2) == 0 { e.settle_index(0)? }
+                send(e, "films", 2, "waiting")?
+                let _ = e.enqueue(if snapshot { .Snapshot } else { .Dump }, .None)?
+                // Stop the archive writer after the capture, until even the index has gone.
+                Shared.with_mutex(e.busy) { mut b => b.saver = true }
+                assert e.step()?
+                batch = Shared.with_mutex(e.ledger.queue) { mut q => q.rows[2].batch }
+                assert e.task(2, Access {})?.contains("\"status\":\"processing\"")
+                for i in 0..n {
+                    send(e, "films", 3 + i, "later")?
+                    while e.step()? { }
+                    assert contents(e, "films")?.len() == i + 3
+                    if rng.below(2) == 0 { e.rewrite_log()? }
+                }
+                let _ = e.enqueue(.DropIndex { index: "films" }, .None)?
+                while e.step()? { }
+                assert e.entry("films").is_none()
+                assert e.batch(batch, Access {})?.contains("\"finishedAt\":null")
+                e.save_next()
+                while e.step()? { }
+                assert e.task(2, Access {})?.contains("\"status\":\"succeeded\"")
+            }
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            assert e.task(2, Access {})?.contains("\"batchUid\":$batch,")
+            assert !e.batch(batch, Access {})?.contains("\"finishedAt\":null")
+            assert e.entry("films").is_none()
+            let files = names_of("/kept")?
+            assert files.len() == 1
+            let file = "/kept/${files[0]}"
+            let old = Engine.open(if snapshot { Options { dir: "/old", snapshot: .Some(file) } } else { Options { dir: "/old", dump: .Some(file) } })?
+            defer Engine.close(move old)
+            assert contents(old, "films")?.map({ x => x.0.clone() }) == ["1"]
+            assert old.task(1, Access {})?.contains("\"status\":\"enqueued\"")
+            while old.step()? { }
+            assert contents(old, "films")?.map({ x => x.0.clone() }) == ["1", "2"]
+        }
+    }
+}
+
+test "canceling the backup while uploads run leaves the previous file in place" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db", snapshots: "/kept" })?
+        defer Engine.close(move e)
+        send(e, "films", 1, "first")?
+        while e.step()? { }
+        let _ = e.enqueue(.Snapshot, .None)?
+        while e.step()? { }
+        let before = std.sys.Fs.read("/kept/db.snapshot")?
+        Shared.with_mutex(e.busy) { mut b => b.saver = true }
+        let _ = e.enqueue(.Snapshot, .None)?
+        assert e.step()?
+        send(e, "films", 2, "second")?
+        assert e.step()?
+        let _ = e.cancel(Query { uids: .Some([2]) }, "?uids=2", Access {})?
+        assert !e.step()?
+        e.save_next()
+        while e.step()? { }
+        assert e.task(2, Access {})?.contains("\"status\":\"canceled\"")
+        assert contents(e, "films")?.len() == 2
+        assert std.sys.Fs.read("/kept/db.snapshot")? == before
+    }
+}
+
+test "a snapshot repairs missing and torn late pieces only in the copy and ignores pieces beyond its log" (seed: u64) {
+    for which in 0..3 {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db", snapshots: "/kept" })?
+            defer Engine.close(move e)
+            std.sys.Clock.sleep(std.time.seconds(1))
+            send(e, "films", 1, "old")?
+            while e.step()? { }
+            e.settle_index(0)?
+            let before = names_of("/db/indexes/0")?
+            Shared.with_mutex(e.busy) { mut b => b.saver = true }
+            if which == 2 {
+                let _ = e.enqueue(.Snapshot, .None)?
+                assert e.step()?
+            }
+            send(e, "films", 2, "new-$seed")?
+            while e.step()? { }
+            let late = names_of("/db/indexes/0")?.filter({ n => n.ends_with(".seg") && !before.contains(n) })
+            assert late.len() == 1
+            let name = late[0]
+            let source = "/db/indexes/0/$name"
+            let bytes = std.sys.Fs.read(source)?
+            if which == 2 {
+                // A file was already named but its commit came after the cut.
+                std.sys.Fs.write("${e.backup_dir()}/indexes/0/$name", bytes)?
+            } else {
+                std.sys.Fs.remove(source)?
+                if which == 1 { std.sys.Fs.write(source, bytes[..bytes.len() / 2].to_vec())? }
+                let _ = e.enqueue(.Snapshot, .None)?
+                assert e.step()?
+            }
+            e.save_next()
+            while e.step()? { }
+            if which == 0 { assert !is_there(source)? }
+            if which == 1 { assert std.sys.Fs.read(source)?.len() == bytes.len() / 2 }
+            let _ = unpack("/kept/db.snapshot", "/out", 64 << 20, { _ => false })?
+            let copy = "/out/indexes/0/$name"
+            if which == 2 { assert !is_there(copy)? } else { assert std.sys.Fs.read(copy)? == bytes }
+            let want: Vec<str> = if which == 2 { ["1"] } else { ["1", "2"] }
+            assert films_in("/kept/db.snapshot", "/restored", true)? == want
+        }
+    }
+}
+
+test "a snapshot ignores the half removed directory of a dropped index" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db", snapshots: "/kept" })?
+        defer Engine.close(move e)
+        send(e, "old", 1, "one")?
+        while e.step()? { }
+        e.settle_index(0)?
+        let manifest = std.sys.Fs.read("/db/indexes/0/manifest")?
+        let _ = e.enqueue(.DropIndex { index: "old" }, .None)?
+        while e.step()? { }
+        make_dir("/db/indexes/0")?
+        std.sys.Fs.write("/db/indexes/0/manifest", manifest)?
+        send(e, "films", 2, "two")?
+        while e.step()? { }
+        let _ = e.enqueue(.Snapshot, .None)?
+        while e.step()? { }
+        assert films_in("/kept/db.snapshot", "/restored", true)? == ["2"]
+        let _ = unpack("/kept/db.snapshot", "/out", 64 << 20, { _ => false })?
+        assert !is_there("/out/indexes/0/manifest")?
+    }
+}
+
+test "a snapshot checks streamed segments before replacing the old file and restores other indexes after damage" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db", snapshots: "/kept" })?
+        defer Engine.close(move e)
+        send(e, "films", 1, "one")?
+        send(e, "books", 2, "two")?
+        while e.step()? { }
+        e.settle_index(0)?
+        e.settle_index(1)?
+        let name = names_of("/db/indexes/0")?.find({ n => n.ends_with(".seg") }) ?? ""
+        assert name != ""
+        let path = "/db/indexes/0/$name"
+        let piece = std.sys.Fs.read(path)?
+        let _ = e.enqueue(.Snapshot, .None)?
+        while e.step()? { }
+        let saved = std.sys.Fs.read("/kept/db.snapshot")?
+        let first = std.bytes.find(saved, 0, saved.len(), piece)
+        assert first < saved.len() && first % 4096 == 0
+        let offset = seed % piece.len()
+        piece[offset] = piece[offset] ^ 1
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.write(path, piece)?
+        let uid = e.next_uid()
+        let _ = e.enqueue(.Snapshot, .None)?
+        while e.step()? { }
+        let reply = e.task(uid, Access {})?
+        assert reply.contains("\"status\":\"failed\"") && reply.contains("films") && reply.contains("segment") && reply.contains("byte")
+        assert std.sys.Fs.read("/kept/db.snapshot")? == saved
+        for i in [std.num.min(offset, piece.len() - 2), piece.len() - 1] {
+            let changed = saved.clone()
+            changed[first + i] = changed[first + i] ^ 1
+            std.sys.Fs.write("/changed", changed)?
+            let restored = Engine.open(Options { dir: "/new-$i", snapshot: .Some("/changed") })?
+            defer Engine.close(move restored)
+            assert contents(restored, "books")?.map({ x => x.0.clone() }) == ["2"]
+            while restored.look_on() { }
+            assert (try contents(restored, "films")) is .Err(_)
+        }
+    }
+}
+
+test "a damaged record of a forgotten task still allows a dump" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db", dumps: "/kept" })?
+        defer Engine.close(move e)
+        let _ = e.enqueue(.CreateIndex { index: "films", primary: .None }, .Some("an obsolete tag"))?
+        while e.step()? { }
+        let _ = e.forget(Query { uids: .Some([0]) }, "?uids=0", Access {})?
+        while e.step()? { }
+        send(e, "films", 1, "one")?
+        while e.step()? { }
+        let bytes = std.sys.Fs.read("/db/log")?
+        let at = std.bytes.find(bytes, 0, bytes.len(), std.bytes.of_str("an obsolete tag"))
+        assert at < bytes.len()
+        Shared.with_mutex(e.ledger.queue) { mut q => let _ = std.sys.Fs.write_at(q.log.fd, at, [0])? }
+        let uid = e.next_uid()
+        let _ = e.enqueue(.Dump, .None)?
+        // Rebuilding from live rows after damage must respect the same boundary as copying the log.
+        let file = e.new_file()
+        let body = std.text.repeat(" ", IN_LOG)
+        body.push("{\"id\":2}\n")
+        std.sys.Fs.write(file, std.bytes.of_str(body))?
+        Shared.with_mutex(e.busy) { mut b => b.saver = true }
+        step_before_confirmation(e, .Some(file.clone()))?
+        assert is_there(file)? && names_of("/db/scratch/saving/files")?.is_empty()
+        e.save_next()
+        assert e.step()?
+        assert e.task(uid, Access {})?.contains("\"status\":\"succeeded\"")
+        let old = Engine.open(Options { dir: "/old", dump: .Some("/kept/${names_of("/kept")?[0]}") })?
+        defer Engine.close(move old)
+        assert contents(old, "films")?.map({ x => x.0.clone() }) == ["1"]
+        assert !everything(old.ledger)?.contains("unsafe")
+    }
+}
+
+/// The log fits, but another segment only fits once the old files have been released.
+priv layer NoRoomForUpload: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if std.sys.Fs.exists("/db/scratch/saving/log")? && bytes.len() > 0 {
+            fail std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "" }
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+test "an upload refused for lack of space stops a backup only if it holds files that would be freed" {
+    for retained in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db", snapshots: "/kept" })?
+            defer Engine.close(move e)
+            std.sys.Clock.sleep(std.time.seconds(1))
+            if retained {
+                send(e, "old", 1, "old")?
+                while e.step()? { }
+                e.settle_index(0)?
+            }
+            let backup = e.next_uid()
+            Shared.with_mutex(e.busy) { mut b => b.saver = true }
+            let _ = e.enqueue(.Snapshot, .None)?
+            assert e.step()?
+            if retained {
+                let _ = e.enqueue(.DropIndex { index: "old" }, .None)?
+                while e.step()? { }
+            }
+            let upload = e.next_uid()
+            send(e, "new", 2, "new")?
+            provide { NoRoomForUpload } { assert e.step()? }
+            if !retained { e.save_next() }
+            while e.step()? { }
+            let outcome = e.task(backup, Access {})?
+            let made = e.task(upload, Access {})?
+            if retained {
+                assert outcome.contains("\"status\":\"failed\"") && outcome.contains("upload")
+                assert made.contains("\"status\":\"succeeded\"") && contents(e, "new")?.len() == 1
+            } else {
+                assert made.contains("\"status\":\"failed\"") && made.contains(FULL)
+                assert outcome.contains("\"status\":\"succeeded\"")
+            }
+        }
+    }
+}
+
+test "a dump still gives back the other indexes and counts what could not be read" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db", dumps: "/kept" })?
+        defer Engine.close(move e)
+        send(e, "lost", 1, "one")?
+        send(e, "lost", 2, "two")?
+        send(e, "films", 3, "three")?
+        while e.step()? { }
+        e.settle_index(0)?
+        e.settle_index(1)?
+        e.doubt { mut all => all.push(Doubt { dir: 0, damage: .Some("segment 1 at byte 0") }) }
+        let uid = e.next_uid()
+        let _ = e.enqueue(.Dump, .None)?
+        while e.step()? { }
+        let reply = e.task(uid, Access {})?
+        let files = names_of("/kept")?
+        assert files.len() == 1
+        assert reply.contains("\"status\":\"failed\"") && reply.contains("Missing documents: 2") && reply.contains("segment 1") && reply.contains(files[0])
+        assert films_in("/kept/${files[0]}", "/old", false)? == ["3"]
+    }
+}
+
+test "a snapshot waiting on damage lets another index finish and still hears cancellation and a full disk" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db", snapshots: "/kept" })?
+        defer Engine.close(move e)
+        std.sys.Clock.sleep(std.time.seconds(1))
+        send(e, "old", 1, "past")?
+        while e.step()? { }
+        e.doubt { mut all => all.push(Doubt { dir: 0, waits: true }) }
+        Shared.with_mutex(e.busy) { mut b => b.saver = true }
+        // No reader. If the foreground tries to wait, let it fail immediately.
+        e.hurries = true
+        let _ = e.enqueue(.Snapshot, .None)?
+        assert e.step()?
+        assert e.task(1, Access {})?.contains("\"status\":\"processing\"")
+        send(e, "new", 1, "today")?
+        assert e.step()?
+        assert contents(e, "new")?.len() == 1
+        Shared.with_mutex(e.busy) { mut b => b.yield_space = true }
+        assert (try e.pass(0, true)) is .Err(x) && x.code == FULL
+        Shared.with_mutex(e.busy) { mut b => b.yield_space = false }
+        let _ = e.cancel(Query { uids: .Some([1]) }, "?uids=1", Access {})?
+        assert (try e.pass(0, true)) is .Err(x) && x.code == "aborted"
+        e.save_next()
+        while e.step()? { }
+        assert e.task(1, Access {})?.contains("\"status\":\"canceled\"")
+    }
+}
+
+test "a backup can give back the unfinished archive on this disk except for shared blocks" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        let device = std.sys.Fs.stat("/db/indexes")?.dev
+        std.sys.Fs.write("/part", Vec.filled<u8>(32768, 1))?
+        Shared.with_mutex(e.busy) { mut b => b.archive = "/part"; b.shared_blocks = 8192 }
+        let room = e.upload_room()
+        defer UploadRoom.close(move room)
+        Shared.with_mutex(room) { mut r => assert r.held_back(device) == 24576 && r.held_back(device ^ 1) == 0 }
+    }
+}
+
+test "a damaged snapshot manifest or attachment is refused on two starts and a cut snapshot on every boundary" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db", snapshots: "/kept" })?
+        defer Engine.close(move e)
+        std.sys.Clock.sleep(std.time.seconds(1))
+        send(e, "films", 1, "old")?
+        send(e, "books", 2, "good")?
+        while e.step()? { }
+        e.settle_index(0)?
+        e.settle_index(1)?
+        let attachment = std.bytes.of_str("a separate list of neighbours")
+        std.sys.Fs.write("/db/indexes/0/extra.bits", attachment)?
+        let _ = e.enqueue(.Snapshot, .None)?
+        while e.step()? { }
+        let saved = std.sys.Fs.read("/kept/db.snapshot")?
+        for name in ["manifest", "extra.bits"] {
+            let part = std.sys.Fs.read("/db/indexes/0/$name")?
+            let first = std.bytes.find(saved, 0, saved.len(), part)
+            assert first < saved.len()
+            let damaged = saved.clone()
+            damaged[first] = damaged[first] ^ 1
+            std.sys.Fs.write("/bad", damaged)?
+            // Stop an import after syncing the damage record and before publishing the log.
+            let lost = Options { dir: "/lost-$name", snapshot: .Some("/bad") }
+            make_dir(lost.dir)?
+            std.sys.Fs.write("${lost.dir}/importing", [])?
+            let _ = unpack("/bad", "${lost.dir}/scratch", 64 << 20, { _ => false }, .Some(lost.clone()))?
+            assert is_there(lost.attempt_path())? && !is_there("${lost.dir}/log")?
+            let empty = Options { dir: lost.dir.clone() }
+            assert (try empty.start()) is .Err(x) && x.message.contains("cut short")
+            {
+                let again = Engine.open(Options { dir: lost.dir.clone(), snapshot: .Some("/kept/db.snapshot") })?
+                defer Engine.close(move again)
+                assert contents(again, "films")?.len() == 1
+            }
+            let dir = "/restored-$name"
+            for first_time in [true, false] {
+                let restored = Engine.open(Options { dir: dir.clone(), snapshot: if first_time { .Some("/bad") } else { .None } })?
+                defer Engine.close(move restored)
+                while restored.look_on() { }
+                assert (try contents(restored, "films")) is .Err(_)
+                assert contents(restored, "books")?.len() == 1
+            }
+        }
+        for i in 1..saved.len() / 512 {
+            std.sys.Fs.write("/cut", saved[..i * 512].to_vec())?
+            assert (try unpack("/cut", "/partial", 64 << 20, { _ => false })) is .Err(_)
+        }
+    }
+}
+
+priv layer NoRoomToReceive: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, data: [u8]) -> u64 fails { std.sys.IoError } {
+        if std.sys.Fs.exists("/db/scratch/saving/log")? { fail std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "" } }
+        std.sys.Fs.write_at(fd, at, data)?
+    }
+    ..
+}
+
+test "a full disk during a backup gives incoming documents and the task log another try" {
+    for body in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db", snapshots: "/kept" })?
+            defer Engine.close(move e)
+            std.sys.Clock.sleep(std.time.seconds(1))
+            Shared.with_mutex(e.busy) { mut b => b.saver = true }
+            let _ = e.enqueue(.Snapshot, .None)?
+            assert e.step()?
+            // As after deleting an index. A write too large to fit even then leaves the backup alone.
+            std.sys.Fs.write("${e.backup_dir()}/files/old", Vec.filled<u8>(8192, 2))?
+            assert !e.release_backup(8193)
+            let file = e.new_file()
+            let fd = std.sys.Fs.open(file, .Truncate)?
+            let line = std.bytes.of_str("{\"id\":1}\n")
+            let room = e.upload_room()
+            defer UploadRoom.close(move room)
+            let wrote = try {
+                if body { provide { NoRoomToReceive, UploadFiles(room) } { write_patiently(fd, 0, line)? } }
+                else { std.sys.Fs.write_all(fd, line)? }
+            }
+            std.sys.Fs.close_quiet(move fd)
+            wrote?
+            provide { NoRoomToReceive } {
+                let _ = e.enqueue(.Add { index: "films", file, count: 1, primary: .None, partial: false, create: true, new_index: true }, .None)?
+            }
+            while e.step()? { }
+            assert e.task(0, Access {})?.contains("The backup was stopped")
+            assert e.task(1, Access {})?.contains("\"status\":\"succeeded\"")
+            assert contents(e, "films")?.len() == 1
+        }
+    }
+}
+
+test "a backup cannot put the worker to sleep between an upload ringing the bell and its sync" {
+    for snapshot in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db", snapshots: "/kept", dumps: "/kept" })?
+            defer Engine.close(move e)
+            std.sys.Clock.sleep(std.time.seconds(1))
+            Shared.with_mutex(e.busy) { mut b => b.saver = true }
+            let _ = e.enqueue(if snapshot { .Snapshot } else { .Dump }, .None)?
+            assert e.step()?
+            // The sender has added the task, but hasn't yet taken its turn to sync.
+            let (p, _) = e.propose(.Add { index: "films", file: e.new_file(), count: 1, primary: .None, partial: false, create: true, new_index: true }, .None, std.bytes.of_str("{\"id\":1}\n"))?
+            assert e.step()?
+            e.confirm(p)?
+            assert contents(e, "films")?.len() == 1
+            // An upload to an existing index may still begin before its own sync.
+            let uid = e.next_uid()
+            let (p2, _) = e.propose(.Add { index: "films", file: e.new_file(), count: 1, primary: .None, partial: false, create: true, new_index: false }, .None, std.bytes.of_str("{\"id\":2}\n"))?
+            let g = e.next_group()? ?? fail internal("No upload while a backup was running.")
+            assert g.uids == [uid]
+            assert Shared.with_mutex(e.ledger.queue, { mut q => q.next_unsafe() }) == uid
+            e.confirm(p2)?
+            assert e.step()?
+            let answer = e.task(uid, Access {})?
+            if !answer.contains("\"status\":\"succeeded\"") || !answer.contains("\"indexedDocuments\":1") { fail internal(answer) }
+            assert contents(e, "films")?.len() == 2
+            let (drop, _) = e.propose(.DropIndex { index: "films" }, .None)?
+            assert e.step()?
+            e.confirm(drop)?
+            assert e.entry("films").is_none()
+            assert e.task(0, Access {})?.contains("\"status\":\"processing\"")
+            e.save_next()
+            while e.step()? { }
+            assert e.task(0, Access {})?.contains("\"status\":\"succeeded\"")
+        }
+    }
 }
