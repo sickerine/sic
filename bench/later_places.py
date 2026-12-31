@@ -46,8 +46,8 @@ def counts(client, questions, out):
         n = [0] * 32
         for step in reply.get("performanceDetails", {}):
             parts = step.split()
-            if len(parts) == 4 and parts[1] == "probe" and int(parts[2]) < 32:
-                n[int(parts[2])] += int(parts[3])
+            if len(parts) == 5 and parts[2] == "probe" and int(parts[3]) < 32:
+                n[int(parts[3])] += int(parts[4])
         return n
 
     ask("health")
