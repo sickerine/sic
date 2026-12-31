@@ -32,6 +32,8 @@ pub struct Upcoming {
     priv lengths: Option<(u64, u32, u32)> = .None
     // Only these rows of them, if any are named.
     priv sized: Vec<u32> = []
+    // What tells which rows of the lists, from the first of two documents to the last, have a field that's nothing but some words.
+    fitting: Option<Fitting> = .None
 }
 
 /// Wakes a disk worker to remove the files of interrupted joins.
@@ -144,6 +146,7 @@ pub fn Store.follow(s: Store, h: Upcoming, mut useless: u64) needs { std.sys.Fs 
         let before = waited()
         let missing = !h.lists.is_empty() && now.waits_for_lists(h.lists.len(), h.docs, h.positions, true, { i => h.lists[i] })
         if !missing && !(h.rows is .Nothing) { missing = now.waits_for_rows(h.docs, h.rows, true) }
+        if !missing && h.fitting is .Some(_) { missing = now.waits_for_rows(now.sample_rows(h.lists, [], h.docs[0].to_u64(), h.docs[1].to_u64() + 1, [], true), .Counts, true) }
         if h.lengths is .Some((piece, from, to)) {
             let r = now.segment(piece).ranking()
             for turn in 0..SAMPLES {
@@ -157,6 +160,7 @@ pub fn Store.follow(s: Store, h: Upcoming, mut useless: u64) needs { std.sys.Fs 
     let before = if h.sure { Option<u64>.None } else { fetched() }
     let a = Ahead { cold: true }
     if !h.lists.is_empty() { now.ask_for_lists(h, mut a) }
+    if h.fitting is .Some(x) { now.ask_for_fields(h, x, mut a) }
     if h.stretches is .Some((piece, all)) {
         let base = now.state.files[piece].sections.words
         let reads: Vec<Read> = [Read { piece, start: base + from, end: base + to } for (from, to) in all]
@@ -255,6 +259,58 @@ fn Snapshot.ask_for_lists(s: Snapshot, h: Upcoming, mut a: Ahead) needs { std.sy
         }
     }
     s.state.request(mut reads, mut a, 4096)
+}
+
+// So many documents are looked at ahead at a time. What was asked for the first of them can come while others look at the next.
+priv const LOOKED_AHEAD: u64 = WINDOWS_AHEAD << 16
+
+// Goes through a word's rows ahead of ranking and asks for what tells which of them have such a field.
+priv fn Snapshot.ask_for_fields(s: Snapshot, h: Upcoming, x: Fitting, mut a: Ahead) needs { std.sys.Fs } {
+    for l in h.lists {
+        let p = s.pieces()[l.piece]
+        let (start, last) = (std.num.max(h.docs[0], p.first).to_u64(), std.num.min(h.docs[1], p.last).to_u64())
+        while start <= last {
+            if std.perf.now_ns() > h.until { return }
+            l.ask_for_some(s, x, start.to_u32(), std.num.min(last + 1, start + LOOKED_AHEAD), mut a)
+            start += LOOKED_AHEAD
+        }
+    }
+}
+
+// The same for the documents from one to before another. What each step asks for tells which rows the next one is about.
+priv fn Listed.ask_for_some(l: Listed, s: Snapshot, x: Fitting, start: u32, end: u64, mut a: Ahead) needs { std.sys.Fs } {
+    let seg = s.segment(l.piece)
+    let some = seg.extent(start, end)
+    if some.is_empty() { return }
+    if x.starts.range(seg, l.piece, some.first.to_u64(), some.limit.to_u64()) is .Some((from, to)) {
+        let base = s.state.files[l.piece].sections.words
+        let begins: Vec<Read> = [Read { piece: l.piece, start: base + from, end: base + to }]
+        s.state.request(mut begins, mut a, 4096)
+    }
+    let steps = Steps {}
+    let spans = s.state.row_reads(l.rows_left(s, x, start, end, .Nothing, mut steps), .Spans, .Ends)
+    s.state.request(mut spans, mut a, 4096)
+    let long = l.rows_left(s, x, start, end, .Ends, mut steps)
+    s.state.prefetch_rows(mut long, .Ends, mut a)
+    let placed = l.rows_left(s, x, start, end, .Counts, mut steps)
+    s.state.prefetch_rows(mut placed, .Counts, mut a)
+}
+
+// The rows of which ranking reads this part to find such a field, or all if it's nothing but their spans. Their first offsets and what's
+// stored leave those of which it has to know where the fields end, and that leaves those with the word in its place.
+fn Listed.rows_left(l: Listed, s: Snapshot, x: Fitting, start: u32, end: u64, part: RowPart, mut steps: Steps) -> Vec<RowHint> {
+    let buf: [u32; 128] = [0; 128]
+    let rows: Vec<RowHint> = []
+    let cursor = l.list.cursor(l.piece)
+    cursor.scan(s.segment(l.piece).extent(start, end), 0, [], [], mut buf) { c, seg =>
+        if !(part is .Nothing) && !x.may_have(c, seg) { return }
+        if part is .Counts {
+            let (inside, placed) = x.places(c, seg, mut steps)
+            if !inside || !placed { return }
+        }
+        rows.push(RowHint { piece: c.piece, local: c.row })
+    }
+    rows
 }
 
 // Where the fields of all documents end from one to another.
@@ -586,20 +642,20 @@ fn Snapshot.expect_records(s: Snapshot, docs: [u32]) -> bool {
 }
 
 // Sample a live row at or after each probe. A prefix can have a set and no lists at all.
-fn Postings.sample_rows(p: Postings, s: Snapshot, lists: [Listed], base: u64, end: u64, bits: [u64]) -> Vec<u32> {
+fn Snapshot.sample_rows(s: Snapshot, lists: [Listed], sets: [Summary], base: u64, end: u64, bits: [u64], others: bool = false) -> Vec<u32> {
     let some: Vec<u32> = []
-    let n = lists.len + p.summaries.len()
+    let n = lists.len + sets.len
     if n == 0 { return some }
     for turn in 0..SAMPLES {
-        let i = sample(turn, n, false)
-        let from = (base + sample(turn, end - base, false)).to_u32()
+        let i = sample(turn, n, others)
+        let from = (base + sample(turn, end - base, others)).to_u32()
         if i < lists.len {
             let l = lists[i]
             let c = l.list.cursor(l.piece)
             c.seek(s.segment(l.piece), from)
             if c.doc < end && selected(bits, c.doc - base) { some.push(c.doc.to_u32()) }
         } else {
-            let a = p.summaries[i - lists.len]
+            let a = sets[i - lists.len]
             let seg = s.segment(a.piece)
             let x = seg.extent(from, end)
             if x.is_empty() { continue }
@@ -637,13 +693,58 @@ pub fn Postings.expect_counts(p: Postings, s: Snapshot, n: u64) -> u64 {
     let end = std.num.min(END_DOC, next << 16)
     let lists = p.covering(s, base.to_u32(), end)
     if !s.ahead().empty {
-        let some = p.sample_rows(s, lists, base, end, [])
+        let some = s.sample_rows(lists, p.summaries, base, end, [])
         if some.is_empty() { return next }
         if !s.waits_for_rows(some, .Counts) { return std.u64.MAX }
     }
     let docs = p.one_of_each_block(s, base, end)
     if !docs.is_empty() { s.leave_word([], docs, false, .Counts) }
     next
+}
+
+// How far the rows of a word are gone through ahead of ranking for fields that are nothing but the search: the windows asked for last,
+// from one to before another. Once ranking gets there, it's time for the next ones.
+struct FieldsAhead {
+    word: str
+    start: u64 = 0
+    end: u64 = 0
+}
+
+// The most windows to go through at once. Whoever does it follows no other hint until then.
+priv const FIELDS_AHEAD: u64 = 8 * WINDOWS_AHEAD
+
+// Says that ranking is in window `n`. False if nothing is to be asked for yet. It's few windows at first, also after ranking left some
+// out, and then twice as many each time.
+fn FieldsAhead.reach(mut f: FieldsAhead, n: u64) -> bool {
+    if n < f.start { return false }
+    let windows = if n >= f.end { WINDOWS_AHEAD } else { std.num.min(FIELDS_AHEAD, 2 * (f.end - f.start)) }
+    f.start = std.num.max(f.end, n / WINDOWS_AHEAD * WINDOWS_AHEAD)
+    f.end = f.start + windows
+    true
+}
+
+/// Says that the rows with such a field are looked for in window `n` and those after it, so that another thread goes through the rows of
+/// this word ahead of ranking. Each part is asked for once a search, however many threads say so. Gives the window to call it again for,
+/// which is none that exists if the word counts are in memory.
+pub fn Postings.expect_fields(p: Postings, s: Snapshot, word: str, n: u64, x: Fitting) -> u64 {
+    if s.hints is .None || !std.os.linux() || !p.one_per_piece(p.lists) { return std.u64.MAX }
+    let (new, start, end) = Shared.with_mutex(s.opened) { mut all =>
+        let i = all.fields.find_index({ f => f.word == word }) ?? all.fields.len()
+        if i == all.fields.len() { all.fields.push(FieldsAhead { word: word.clone() }) }
+        let new = all.fields[i].reach(n)
+        (new, all.fields[i].start, all.fields[i].end)
+    }
+    if !new { return start }
+    let all = s.windows()
+    if start >= all { return std.u64.MAX }
+    let (from, until) = (start << 16, std.num.min(end, all) << 16)
+    if !s.ahead().empty && !s.waits_for_rows(s.sample_rows(p.covering(s, from.to_u32(), all << 16), [], from, all << 16, []), .Counts) { return std.u64.MAX }
+    let lists = p.covering(s, from.to_u32(), until).to_vec()
+    if !lists.is_empty() {
+        s.tell(Upcoming { dir: s.state.dir.clone(), generation: s.generation(), lists, docs: [from.to_u32(), (until - 1).to_u32()], between: true,
+            fitting: .Some(x.clone()), until: std.perf.now_ns() + TOO_LATE })
+    }
+    start
 }
 
 /// Says that the word counts of the documents with this word are read next, from window `n` on: of about a thousand, or of those that
@@ -658,7 +759,7 @@ pub fn Postings.expect(p: Postings, s: Snapshot, n: u64, bits: [u64], alone: boo
     if end <= base { return std.u64.MAX }
     let lists = p.covering(s, base.to_u32(), end)
     let sure = s.ahead().empty
-    let some = if sure { Vec.new<u32>() } else { p.sample_rows(s, lists, base, end, bits) }
+    let some = if sure { Vec.new<u32>() } else { s.sample_rows(lists, p.summaries, base, end, bits) }
     if !sure && some.is_empty() { return next }
     let maybe: Vec<u32> = []
     if alone {
