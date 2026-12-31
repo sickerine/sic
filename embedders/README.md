@@ -85,7 +85,8 @@ layer and with its prefix in front of questions. The 768 numbers of that layer
 only have 384 directions, so 384 numbers keep the angles between them.
 Besides `model` only `documentTemplate` and `documentTemplateMaxBytes` can be
 set. The index keeps these vectors in [172 bytes](../vector/README.md) and
-runs the model again for `retrieveVectors`. Another `model` makes all of them
+runs the model again for `retrieveVectors`, with the same numbers every time. The
+server keeps the last 1,024 made that way in memory. Another `model` makes all of them
 again.
 
 On Linux x86-64 the release carries a second build of the encoder for processors

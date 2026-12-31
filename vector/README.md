@@ -15,7 +15,7 @@ include `slots` on generated rows when earlier indexing fragments are
 absent. Its indices use byte order of the configured fragment names.
 Validate client input with `Vectors.parse` or `writer.check(key, root)?`.
 Both reject these private fields. Use `check(key, root, true)?` only for
-materialized tasks and trusted dump input. `Part.retrieve` returns
+materialized tasks and trusted dump input. `Part.push_shown` writes
 only embeddings and regenerate. Exclude the internal flags from raw document
 exports as well.
 
@@ -52,8 +52,8 @@ accepts both layouts and `copy_document` emits complete rows from either.
   false. Keep existing vectors on partial writes when appropriate. A missing
   value on a new document requires generation or a userProvided error.
   `vectors.write(format, doc, slots, mut out)?` appends the rows. Pass an
-  empty list of slots for positional vectors. `part.retrieve(doc)` gives the
-  corresponding JSON for retrieveVectors.
+  empty list of slots for positional vectors. `part.push_shown(doc, mut out)`
+  adds the corresponding JSON for retrieveVectors.
 
 See [embedders](../embedders/README.md) for settings, templates and HTTP.
 

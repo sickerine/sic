@@ -160,6 +160,16 @@ for searches that may drop words and whose first word as typed is in enough
 documents to reach the cap on total hits. Otherwise its spellings have to
 be counted anyway.
 
+Where more than 1,000 are counted and the first word is enough to be found, rank
+the page as if 1,000 were counted, and count all of them apart (`united.blood`).
+The index knows how many documents have the first word as typed. Take those and
+add only the documents that have it another way: put the lists of its other
+spellings and joins into one set for 256 windows, then take out the documents that
+have the word itself. Words that have to stand side by side are looked up only in
+the documents of the rarer one. If hardly more than 1,000 have the first word, or
+if it can be cut into two frequent halves (`o f`), ranking and counting look at the
+same documents, so there both are still done in one go.
+
 With `all` and a filter the same way finds the matches of all the words.
 Ask the filter about the first list, without what the words looked up so
 far rule out, and follow only what it leaves, up to a quarter of the

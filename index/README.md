@@ -71,6 +71,8 @@ store. A snapshot and its segment views must stay together with any cursors made
   If searchable fields drop out or another one comes first, [refield.blood](refield.blood) writes each segment's words
   once more from its lists, and no document is read. Any other order only matters to searches. With embedders or shapes,
   or too little memory for the words of the largest segment, the writer reindexes.
+  Other separators, stop words, dictionaries and languages that change no word of the index write nothing but the settings.
+  Only for languages it may have to look whether there's Chinese, Japanese or Arabic text. See [resplit.blood](resplit.blood).
   `filterable` has legacy field names, `patterns` has attribute patterns from rules.
   Other settings and validation of settings belong to the caller.
 
@@ -414,6 +416,11 @@ identify the rows within the stretch. Otherwise 1,024 u64s hold their bits,
 with zeros past the last row. Then come u64s of unary counts, low bit first,
 one terminal bit per hit and zero padding. For counts 2 and 3, bits 1 and 4
 are set. The segment's block checksums cover the whole attachment.
+
+### The order of fields
+
+A segment has a `\0sent` attachment if some of its documents spell a field in two ways and sent them in another order than they're
+stored in. [sent.blood](sent.blood) has the format. Only indexing again reads it. A join gives the rows their new numbers.
 
 ### Lists of near words
 
