@@ -158,7 +158,7 @@ def ladder(queries, docs, rows, ids):
             if any(len(docs[d].encode()) > 200 for d in group) else group for k, group in best.items()}
 
 
-def run(name, part, total):
+def run(name, part, total, *, sample=None):
     queries, docs, gold, skip = inputs(name)
     prefixes = np.load('bench/prefixes/' + name + '.npz')
     modes = ['six'] if name == 'us' else ['six', 'mixed']
@@ -180,6 +180,27 @@ def run(name, part, total):
             for d in ds:
                 pairs.setdefault((i, d), len(pairs))
 
+    # Keep the extra pairs in separate batches so the original inputs keep their padding.
+    original = len(pairs)
+    extra = Path('bench/prefixes/more') / (name + '.npz')
+    if name != 'us':
+        more = np.load(extra)['ids']
+        assert len(more) == len(queries)
+        for i in ids:
+            for d in more[i]:
+                if d >= 0:
+                    assert d != skip[i] and d < len(docs)
+                    assert (i, int(d)) not in pairs
+                    pairs[i, int(d)] = len(pairs)
+    print(name, part, 'pairs', original, 'extra', len(pairs) - original, flush=True)
+    if sample is not None:
+        pairs = dict(list(pairs.items())[:sample])
+        original = min(sample, original)
+        ids = sorted({i for i, d in pairs})
+        scores = {k: v for k, v in scores.items() if k[0] in ids}
+        rows = {k: [d for d in ds if (k[0], d) in pairs] for k, ds in rows.items() if k[0] in ids}
+    raw = {}
+
     def ndcg(i, ds):
         return each([ds], [gold[i]])[0, 0]
 
@@ -189,11 +210,13 @@ def run(name, part, total):
         tok, score = model(key)
         pred, lengths = np.empty(len(pairs)), np.empty(len(pairs), dtype=int)
         started = time.process_time()
-        for j in range(0, len(pairs), 2048):
-            batch = which[j:j + 2048]
+        bounds = list(range(0, original, 2048)) + list(range(original, len(pairs), 2048)) + [len(pairs)]
+        for j, end in zip(bounds, bounds[1:]):
+            batch = which[j:end]
             pred[j:j + len(batch)], lengths[j:j + len(batch)] = read(
                 key, tok, score, [queries[i] for i, d in batch], [docs[d] for i, d in batch])
             print(key, j + len(batch), len(pairs), time.process_time())
+        raw[key], raw[key + '_tokens'] = pred.astype('f4'), lengths.astype('i2')
         per_pair = (time.process_time() - started) * 1000 / max(1, len(pairs))
         for (i, mode, depth), ds in rows.items():
             pos = [pairs[i, d] for d in ds]
@@ -213,14 +236,18 @@ def run(name, part, total):
             result['g' + tag] = float(mac.sum() / 1e9)
             result['cpu' + tag] = per_pair * len(ds)
         del tok, score
-    fetch('english')
-    subprocess.run(['./pieces', 'round', 'english', 'english.model', '512'], check=True)
+    if not Path('english.model').exists():
+        fetch('english')
+        subprocess.run(['./pieces', 'round', 'english', 'english.model', '512'], check=True)
     for (i, mode, depth), ds in ladder(queries, docs, rows, ids).items():
         scores[i, mode]['english' + str(depth)] = ndcg(i, ds)
     path = Path('points')
     path.mkdir(exist_ok=True)
+    np.savez_compressed(path / f'scores-{name}-{part}.npz', question=np.array([i for i, d in which], 'i4'),
+                        document=np.array([d for i, d in which], 'i4'), **raw)
     out = [[name, int(i), mode, vals] for (i, mode), vals in scores.items()]
     (path / f'{name}-{part}.json').write_text(json.dumps(out, allow_nan=False))
+    return which
 
 
 if __name__ == '__main__':
