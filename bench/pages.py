@@ -147,7 +147,7 @@ class Papers:
     def vector(self, key):
         return self.vectors[self.rows[self.places([key])[0]]]
 
-    def check(self, kind, q, data, es, limit):
+    def check(self, kind, q, data, es, limit, cutoff):
         key, refs, *threshold = q
         if kind == "paper":
             if not same(self.docs[key], data):
@@ -172,7 +172,7 @@ class Papers:
                     raise ValueError("partial search")
                 docs = [h["_source"] for h in answer["hits"]["hits"]]
             else:
-                if answer["processingTimeMs"] >= 1500:
+                if answer["processingTimeMs"] >= cutoff:
                     raise ValueError("possible search cutoff")
                 docs = answer["hits"]
             if len(docs) != limit or len({d["id"] for d in docs}) != limit:
@@ -298,7 +298,7 @@ class Crawl:
             page, part, size = struct.unpack_from("<III", data, at)
             body = Reply(bytes(data[at + 12:at + 12 + size])).body()
             at += 12 + size
-            found += self.papers.check(self.names[page][part], self.queries[page], body, self.a.es, self.a.limit)
+            found += self.papers.check(self.names[page][part], self.queries[page], body, self.a.es, self.a.limit, cutoff(self.a))
             sizes[page] = sizes.get(page, 0) + len(body)
             seen.setdefault(page, set()).add(part)
         if any(len(parts) != len(self.names[page]) for page, parts in seen.items()):
@@ -406,6 +406,11 @@ def load(a, side, source, info):
         side.settle()
 
 
+def cutoff(a):
+    """After how many milliseconds a search gives up and answers with what it has. A cold one in Meilisearch can pass its usual limit."""
+    return 600_000 if a.engine == "meilisearch" else 1500
+
+
 def ready(a, side, info):
     ask = side.http.ask
     if a.es:
@@ -425,7 +430,7 @@ def ready(a, side, info):
     else:
         if a.engine == "meilisearch" and info["vectors"]:
             pagination = {"maxTotalHits": a.limit} if a.limit > 1000 else None
-            side.wait(ask("PATCH", INDEX + "/settings", {"pagination": pagination, "searchCutoffMs": None}))
+            side.wait(ask("PATCH", INDEX + "/settings", {"pagination": pagination, "searchCutoffMs": cutoff(a)}))
         stats = ask("GET", INDEX + "/stats")
         if stats["isIndexing"] or (a.engine == "sic" and to_merge(side.http)):
             raise ValueError("store still changing")
