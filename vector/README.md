@@ -42,7 +42,9 @@ accepts both layouts and `copy_document` emits complete rows from either.
 - `Search.new(vector, offset + limit)` or `part.similar(doc, offset + limit)`
   starts a search. For each disjoint live window use
   `search.scan(part, first, end) { doc => live(doc) }?` with an exclusive u64
-  end, or `search.list(part, docs)?` for a small set of unique live numbers.
+  end. For a short sorted list of unique document numbers use
+  `search.scan_selected(part, docs) { doc => live(doc) }?`. When you already
+  know the numbers are live and need each cosine use `search.list(part, docs)?`.
   `search.results(distribution)` returns the ordered prefix of `Hit` values.
 - `enough(words, ratio, offset + limit)` tells whether the hits by words are so good that the server needn't look by
   meaning. The server joins the two lists itself, since pins and sort rules take part in that.
