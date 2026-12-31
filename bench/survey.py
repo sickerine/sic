@@ -5,7 +5,7 @@
 
 STORE is the folder of a finished load, with data/ and at-rest.json, on a disk of this computer, and both builds have to read it. Or it's a folder with
 several loads, each with its store/, on any disk: of those in BASE's format, the one that was finished last is brought to WORK, and it's said which. The papers of --small are fewer, of the same kind: the
-same searches go there too. QUESTIONS is a file as large.py --questions takes it, or has a search a line; kinds that begin with "ask" go to /ask.
+same searches go there too. QUESTIONS is a file as large.py --questions takes it, with settings only if they don't change the index, or has a search a line; kinds that begin with "ask" go to /ask.
 WORK has to be on the disk of a STORE that's given itself, as its segments are linked.
 
 Each core gets its share of the searches, and two servers that take turns. There are two (--rounds) rounds with new servers, and in the second the other build goes first.
@@ -34,9 +34,11 @@ LEAST = 200_000
 PIECE = 40
 # sic stops after 1.5 s, and what a dear search had taken until then would be its count.
 CUTOFF = {"searchCutoffMs": 600_000}
+# What a file of searches may set besides. Anything else would have each server index the papers again.
+LIGHT = {"pagination", "faceting", "searchCutoffMs"}
 
 
-def worker(core, servers, store, folder, asked, jobs, done, until):
+def worker(core, servers, store, folder, asked, settings, jobs, done, until):
     """Takes pieces of the searches until there are none or time is up."""
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     os.sched_setaffinity(0, {core})
@@ -48,7 +50,7 @@ def worker(core, servers, store, folder, asked, jobs, done, until):
                 done.put((turn, some, None))
                 continue
             try:
-                done.put((turn, some, compared(servers, [store, store], folder, [asked[n] for n in some], CUTOFF, turn, fill=False)))
+                done.put((turn, some, compared(servers, [store, store], folder, [asked[n] for n in some], settings, turn, fill=False)))
             except (RuntimeError, OSError) as error:
                 done.put((turn, some, str(error)[-600:]))
     finally:
@@ -69,7 +71,7 @@ def rounds(known, name, turns, which, servers, store, a, asked, until, save):
                 waiting += 1
     cores = sorted(os.sched_getaffinity(0))[:a.cores]
     [jobs.put(None) for _ in cores]
-    workers = [NEW.Process(target=worker, args=(core, servers, store, a.work / f"core-{core}", asked, jobs, done, until)) for core in cores]
+    workers = [NEW.Process(target=worker, args=(core, servers, store, a.work / f"core-{core}", asked, a.settings, jobs, done, until)) for core in cores]
     [w.start() for w in workers]
     try:
         while waiting:
@@ -116,16 +118,20 @@ def grew(both):
     return both[1] - both[0] > LEAST and percent(both) > DEARER
 
 
-def read(file):
-    """The searches of a file, each with its kind."""
+def read(file, settings=None):
+    """The searches of a file, each with its kind. What it sets for them is added to `settings`, and refused if there are none."""
     text = file.read_text()
     try:
         some = json.loads(text)
     except ValueError:
         some = [json.loads(line) for line in text.splitlines() if line.strip()]
     if isinstance(some, dict):
-        if set(some) - {"searches"} and "searches" in some:
-            raise SystemExit(f"{file} also changes the store, which only large.py does")
+        if "searches" in some:
+            wished = some.get("settings") or {}
+            if set(some) - {"searches", "settings"} or wished and settings is None or set(wished) - LIGHT:
+                raise SystemExit(f"{file.name} wants more than searches and {', '.join(sorted(LIGHT))}, which only large.py does")
+            if wished:
+                settings.update(wished)
         some = some.get("searches", [some])
     if len(some) == 2 and isinstance(some[0], str):
         some = [some]
@@ -223,14 +229,15 @@ def main():
             if not opens(server, store / "data", a.work):
                 print(f"NO ANSWER: {name} doesn't read the store with {json.loads((store / 'at-rest.json').read_text())['documents']:,} papers. It needs a store of its own format")
                 sys.exit(2)
-    asked = read(a.questions)[:a.first]
+    a.settings = dict(CUTOFF)
+    asked = read(a.questions, a.settings)[:a.first]
     saved = a.work / "counts.json"
     state = json.loads(saved.read_text()) if saved.exists() else {}
     abouts = {name: json.loads((store / "at-rest.json").read_text()) for name, store in stores.items()}
-    if state.get("stores", abouts) != abouts:
-        print("the counts kept from before are of another store: all is counted anew", flush=True)
+    if state.get("stores", abouts) != abouts or state.get("settings", CUTOFF) != a.settings:
+        print("the counts kept from before are of another store or other settings: all is counted anew", flush=True)
         state = {}
-    state["stores"] = abouts
+    state["stores"], state["settings"] = abouts, a.settings
     state.pop("broken", None)
     save = lambda: write(saved, json.dumps(state, ensure_ascii=False))
     every = range(len(asked))
