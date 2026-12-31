@@ -166,6 +166,9 @@ def show(files):
             wrong.append(f"{key} finds {r['found']} of {r['papers']} papers")
         if r.get("estimated") or "failed" not in r and not r.get("instructions"):
             wrong.append(f"{key}: instructions not counted throughout")
+    versions = {e: sorted({r["version"] for k, r in runs.items() if k.split()[0] == e and "version" in r}) for e in ALL}
+    wrong += [f"{e} in more than one version" for e, v in versions.items() if len(v) > 1]
+    later, turned = {"instructions": [0, 0], "written": [0, 0]}, []
     for case in dict.fromkeys(k.split(" ", 1)[1] for k in runs):
         three = {e: runs.get(f"{e} {case}", {}) for e in ALL}
         if not all("papers" in r for r in three.values()):
@@ -182,12 +185,23 @@ def show(files):
         for what, unit in ("instructions", 1e6), ("written", 1e3):
             cells += [cost(e, what) / unit for e in ALL]
             for i, other in enumerate(("elasticsearch", "meilisearch")):
-                won[what][i] += isinstance(at, int) and cost("sic", what) < 0.9 * cost(other, what)
+                ahead = isinstance(at, int) and cost("sic", what) < 0.9 * cost(other, what)
+                won[what][i] += ahead
+                # What an engine puts off is work too. Only where all took every paper: there both counts are of the same papers.
+                if by is three and isinstance(at, int):
+                    a, b = (three[e]["rest"].get(what, 0) / three[e]["papers"] for e in ("sic", other))
+                    later[what][i] += a < 0.9 * b
+                    if ahead != (a < 0.9 * b):
+                        turned.append(f"{case} against {other}, {what}: {cost('sic', what) / unit:.2f} to {cost(other, what) / unit:.2f} at first, then {a / unit:.2f} to {b / unit:.2f}")
         table.append(f"{case:24}{at:>13}  " + "".join(f"{c:9.2f}" for c in cells[:3]) + "  " + "".join(f"{c:9.1f}" for c in cells[3:]))
     print(f"\nFor each paper, at the same count. Million instructions, then KB written:\n{'':24}{'at papers':>13}  " + (f"{'sic':>9}{'Elastic':>9}{'Meili':>9}  ") * 2, *table, sep="\n")
-    fair = sum("each its own" not in line for line in table)
+    fair, all_took = sum("each its own" not in line for line in table), sum(all(runs.get(f"{e} {c}", {}).get("whole") and runs[f"{e} {c}"]["done"] for e in ALL) for c in dict.fromkeys(k.split(" ", 1)[1] for k in runs))
     for what, (elastic, meili) in won.items():
         print(f"sic needs under 90% of the {what} of Elasticsearch in {elastic} of {fair} cases, of Meilisearch in {meili}")
+    print(f"Counted {REST:.0f} s later, with what was put off, in the {all_took} cases where all took every paper: " + "; ".join(f"{what} {e} and {m}" for what, (e, m) in later.items()))
+    if turned:
+        print("THAT CHANGES WHO IS AHEAD: " + "; ".join(turned))
+    print("Versions: " + ", ".join(f"{e} {' and '.join(v)}" for e, v in versions.items() if v))
     spread = [(abs(r[what] / r["papers"] / (a[what] / a["papers"]) - 1), key, what) for key, r in runs.items() if key + " again" in runs and "papers" in r
               for a in [runs[key + " again"]] if "papers" in a and a["whole"] == r["whole"] for what in ("instructions", "written") if r.get(what) and what in a]
     if spread:
