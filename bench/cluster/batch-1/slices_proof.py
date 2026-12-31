@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Does an index put together from slices answer as one load of the same papers? python3 slices_proof.py BENCH WORK SIC PAPERS [--files N] [--slices N] [--cores N] [--all]
+"""Does an index put together from slices answer as one load of the same papers? python3 slices_proof.py BENCH WORK SIC PAPERS [--files N] [--slices N] [--cores N] [--all] [--model] [--sample N]
 
-PAPERS has packed files of OpenAlex's papers, no paper twice. A hundredth of them, from all files, and each that has a field no paper before it in its file had,
+PAPERS has packed files of OpenAlex's papers, no paper twice. One in --sample (100) of them, from all files, and each that has a field no paper before it in its file had,
 give the snapshot that every slice begins with: sic refuses slices that have each found new fields in another order. Each slice
 is a server of its own with some of the files, one after the other on this computer. Then the same files go to one server, in the same order, which
 begins with nothing. Both get the same searches, and whole replies are compared: IDs, order, scores, totals and facets.
@@ -10,6 +10,8 @@ begins with the snapshot too, as the order of the fields counts then.
 Among more than 65,536 papers sic doesn't compare the vectors of all, and finds a little fewer of the nearest the more segments there are, however they came
 about. So before the joins those searches needn't find the same papers. Instead, what both find has to be told alike, each score has to be the true one, and of
 the 50 nearest at most BEHIND fewer may be found than by the one load. With a filter that leaves few papers, all are compared and the replies have to be the same.
+A slice learns to pack papers anew once it has nine times as many as the sample, and packs all it has again. With --model the first and the last slice are loaded
+once more when the proof is done, from a sample too large for that. WORK/model.txt says what they took both times.
 WORK/proof.txt says RIGHT, or WRONG and where. WORK/differ.json has the replies that differ, with the nearest papers beside them."""
 import argparse, collections, concurrent.futures, glob, gzip, heapq, json, math, multiprocessing, operator, os, random, shutil, struct, subprocess, sys, threading, time
 from pathlib import Path
@@ -17,6 +19,7 @@ from pathlib import Path
 p = argparse.ArgumentParser()
 p.add_argument("bench"), p.add_argument("work", type=Path), p.add_argument("sic"), p.add_argument("papers")
 p.add_argument("--files", type=int), p.add_argument("--slices", type=int, default=6), p.add_argument("--cores", type=int, default=8), p.add_argument("--all", action="store_true")
+p.add_argument("--model", action="store_true"), p.add_argument("--sample", type=int, default=100)
 a = p.parse_args()
 sys.path[:0] = [a.bench]
 import large
@@ -24,7 +27,9 @@ import bench
 from bench import disk, settle, to_merge
 from grow import numbered, write
 
-WIDTH, SHARE, NEAREST, BEHIND = 32, 100, 50, .02
+WIDTH, NEAREST, BEHIND = 32, 50, .02
+# A fifth more than a ninth of a slice.
+LARGE = 1.2 / 9 / a.slices
 work = a.work.resolve()
 plan = {**large.OPENALEX}
 settings = large.index_settings(plan)
@@ -97,9 +102,10 @@ def fields(value, above=""):
 
 
 def prepared(given):
-    """Counts a file's papers, takes a hundredth of them, and what has a new field. With --all it writes the file again."""
+    """Counts a file's papers, takes some of them, and what has a new field. With --all it writes the file again, with --model it takes a larger sample too."""
     file, out = given
     chance, some, count, known = random.Random(os.path.basename(file)), [], 0, set()
+    second, more = random.Random(file), []
     into = gzip.open(out, "wb", 1) if a.all else None
     with gzip.open(file, "rb") as source:
         for line in source:
@@ -110,12 +116,14 @@ def prepared(given):
                 line = dressed(line)
                 into.write(line)
             its = set(fields(json.loads(line)))
-            if chance.randrange(SHARE) == 0 or not its <= known:
+            if chance.randrange(a.sample) == 0 or not its <= known:
                 some.append(line)
+            if a.model and (second.random() < LARGE or not its <= known):
+                more.append(line)
             known |= its
     if into:
         into.close()
-    return count, b"".join(some)
+    return count, b"".join(some), b"".join(more)
 
 
 def alike(a, b):
@@ -161,6 +169,12 @@ def records(store, papers):
     return f"records {total / papers:.2f} bytes a paper"
 
 
+def learned(store):
+    """From how many of how many papers an index last learned to pack them."""
+    known = json.loads(next(Path(store).glob("data/indexes/*/manifest")).read_bytes()[:-8])
+    return known["training_rows"], known["trained_for"]
+
+
 def main():
     files = sorted(glob.glob(f"{a.papers}/*.ndjson.gz"), key=numbered)[:a.files]
     if len(files) < a.slices or a.files and len(files) != a.files:
@@ -174,20 +188,27 @@ def main():
         ready = list(pool.map(prepared, zip(files, out)))
     if a.all:
         files = out
-    counts, told = [c for c, _ in ready], []
+    counts, told = [c for c, _, _ in ready], []
 
     def tell(line):
         told.append(line)
         print(line, flush=True)
 
-    # The sample, whose snapshot all slices begin with.
-    process, client, _ = begin(work / "like", "--snapshot-dir", str(work / "kept"))
-    large.create(client, settings)
-    client.wait(client.ask("POST", "/indexes/docs/documents", b"".join(s for _, s in ready), "application/x-ndjson")["taskUid"])
-    client.wait(client.ask("POST", "/snapshots")["taskUid"])
-    stop(process)
-    snapshot = glob.glob(f"{work}/kept/*.snapshot")[0]
-    tell(f"sic {os.path.basename(a.sic)[:9]}, {sum(counts):,} papers, {a.slices} slices, sample of {sum(s.count(10) for _, s in ready):,} papers, snapshot {os.path.getsize(snapshot) / 1e6:.0f} MB")
+    def sampled(name, uploads):
+        """The snapshot of a sample, which slices begin with."""
+        process, client, _ = begin(work / name, "--snapshot-dir", str(work / f"{name}-kept"))
+        large.create(client, settings)
+        for one in uploads:
+            client.wait(client.ask("POST", "/indexes/docs/documents", one, "application/x-ndjson")["taskUid"])
+            if len(uploads) > 1:
+                # It learns from more of them once it has nothing else to do.
+                settle(process, client)
+        client.wait(client.ask("POST", "/snapshots")["taskUid"])
+        stop(process)
+        return glob.glob(f"{work}/{name}-kept/*.snapshot")[0]
+
+    snapshot = sampled("like", [b"".join(s for _, s, _ in ready)])
+    tell(f"sic {os.path.basename(a.sic)[:9]}, {sum(counts):,} papers, {a.slices} slices, sample of {sum(s.count(10) for _, s, _ in ready):,} papers, snapshot {os.path.getsize(snapshot) / 1e6:.0f} MB")
 
     def fill(folder, some, flags):
         """All of some files in a server's store, at rest."""
@@ -208,7 +229,7 @@ def main():
         seconds = fill(folder, some, ["--import-snapshot", snapshot, "--slice-from", str(row)])
         row += sum(counts[i] for i in some)
         folders.append(f"{folder}/store/data")
-        tell(f"slice {k}: {sum(counts[i] for i in some):,} papers, searchable after {seconds:.0f} s, {disk(folders[-1]) / 1e9:.2f} GB")
+        tell(f"slice {k}: {sum(counts[i] for i in some):,} papers, searchable after {seconds:.0f} s, {disk(str(folder / 'store')) / 1e9:.2f} GB")
     seconds = fill(work / "one", range(len(files)), ["--import-snapshot", snapshot, "--slice-from", "0"] if a.all else [])
     about = json.loads((work / "one/store/at-rest.json").read_text())
     tell(f"one load: searchable after {seconds:.0f} s, {about['bytes'] / 1e9:.3f} GB, {about['bytes'] / sum(counts):.1f} bytes a paper, {about['segments']} segments, {records(work / 'one/store', sum(counts))}")
@@ -357,6 +378,26 @@ def main():
     tell("WRONG" if wrong or any(line.startswith("WRONG") for line in told) else "RIGHT: the same replies as one load" + (", but for near vectors before the joins, as they may be" if differ else ""))
     write(work / "differ.json", json.dumps(differ[:400], ensure_ascii=False))
     write(work / "proof.txt", "\n".join(told) + "\n")
+    if a.model:
+        # In two parts, as only a second look at the papers learns from many.
+        lines = b"".join(s for _, _, s in ready).splitlines(True)
+        larger, said = sampled("larger", [b"".join(lines[::10]), b"".join(line for i, line in enumerate(lines) if i % 10)]), []
+
+        def note(name, folder, papers):
+            marks, (rows, of) = json.loads((folder / "store/grow.json").read_text())["marks"], learned(folder / "store")
+            seen, rest = (next(m for m in marks if m.get("what") == what) for what in ("all can be searched", "at rest"))
+            size = json.loads((folder / "store/at-rest.json").read_text())["bytes"]
+            said.append(f"{name}: {papers:,} papers, searchable after {seen['seconds']:.0f} s, at rest after {rest['seconds']:.0f} s and {rest['cpu_seconds'] / papers * 1e6:.1f} us of processors a paper, "
+                        f"{size / papers:.1f} bytes a paper, {records(folder / 'store', papers)}, packed by what {rows:,} of {of:,} papers taught")
+            print(said[-1], flush=True)
+
+        said.append(f"samples: {sum(s.count(10) for _, s, _ in ready):,} papers and {len(lines):,}, snapshots {os.path.getsize(snapshot) / 1e6:.0f} and {os.path.getsize(larger) / 1e6:.0f} MB")
+        for k in sorted({0, a.slices - 1}):
+            some = range(len(files) * k // a.slices, len(files) * (k + 1) // a.slices)
+            papers = sum(counts[i] for i in some)
+            fill(work / f"larger{k}", some, ["--import-snapshot", larger, "--slice-from", str(sum(counts[:some[0]]))])
+            note(f"slice {k}, usual sample", work / f"slice{k}", papers), note(f"slice {k}, larger sample", work / f"larger{k}", papers)
+        write(work / "model.txt", "\n".join(said) + "\n")
     sys.exit(told[-1] == "WRONG")
 
 

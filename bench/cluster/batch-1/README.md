@@ -13,7 +13,7 @@ Eight jobs for sic (https://github.com/sickerine/sic), each a file with its core
 | 4 | `4-survey93.sh NEW BASE` | which search is mended next, and what got dearer only at this size | 8, 48 | 1.75 | 18.4 | 11 | when searches changed |
 | 5 | `5-first465.sh NEW BASE STORE` | which searches among all 464.8 million papers miss 50 ms, and what joining the segments changes | 8, 48 | 2.5 | 26.2 | 13 | twice: before and after the segments are joined |
 | 6 | `6-singles.sh NEW BASE [COMMIT...]` | which searches that a check found over 5% dearer still are, and since which commit | 8, 20 | 1 | 6.6 | 2 | after a check that's NOT GOOD |
-| | `6-slices.sh HASH [--all]` | whether an index put together from slices answers like one load, and with it whether many machines can load one index | 8, 24 | 1.35 | 9.5 | 1 to 5 | once, in three steps |
+| | `6-slices.sh HASH [--all] [--model]` | whether an index put together from slices answers like one load, and with it whether many machines can load one index | 8, 24 | 1.35 | 9.5 | 1 to 5 | once, in three steps |
 
 **There's no daily number.** Whatever is worth running goes out when it's ready, at most 100 SU an hour altogether. SU are reckoned as 0.75 for a core and hour with 2 GB and 0.14 for each further GB and hour. "Likely" is reckoned from earlier loads and searches there, not measured.
 
@@ -88,6 +88,7 @@ Loads papers in slices, one server each, and once more in one go, puts the slice
 
     H=4bab3db5b25f99fe7791c8ff8a31b6334e25bbd0; ./fetch.sh $H && TRY=yes sbatch 6-slices.sh $H    # 200,000 papers in 2 slices, likely 2 SU with building
     sbatch 6-slices.sh $H            # 10.3 million in 6 slices, likely 5
+    sbatch 6-slices.sh $H --model    # instead of the line before: the same, and then what one good model for all slices saves, likely 6, at most the same 9.5
     sbatch 6-slices.sh $H --all      # a million, every field searchable, vectors, places and shapes, likely 2
 
 The job's first line says whether files can be linked at all on the node's own disk: `LINKS: …` or `NO LINKS …`. That's before it builds or loads anything.
@@ -99,6 +100,8 @@ The next step goes out only if the one before ended with 0 and its `proof.txt` h
 - `at-once, … segments: … searches, 0 answered otherwise` and the same for `at-rest`. At once there are at least as many segments as slices, as `apart.sh` keeps the servers from joining any, with their usual memory.
 - With `--all` also `at-once, near vectors: …`. Those searches may be answered otherwise before the joins: among many papers sic doesn't compare all vectors, and finds a little fewer of the nearest in several segments than in one. The line says how many each found, and `WRONG` follows if it's over 2 points fewer. `differ.json` has these replies with the nearest papers beside them; please send it back too.
 - The last line `RIGHT: the same replies as one load`.
+
+**With `--model` a second answer follows,** in `model.txt` too. All slices begin with one model, which a small sample taught. At nine times as many papers as the sample had a slice learns a new one and packs all it has again: after some 930,000 papers here. So the first and the last slice are loaded once more from a sample of over a ninth of a slice. Four lines say what each took with both samples: time, processor time and bytes a paper, and `packed by what … of … papers taught`. Where the second number is that of the sample, the slice didn't learn again. This decides whether the next load of all papers begins with a larger sample. The proof is written before that and doesn't depend on it.
 
 The sizes and times of the first step say nothing: so few papers are packed worse in slices. Each slice's server has ended before they're put together, since some shared disks have no file locks, and the job looks for that itself. The slices' folders have to be writable. Here both are on the node's own disk; whether files can be linked on shared storage is not shown by this.
 
