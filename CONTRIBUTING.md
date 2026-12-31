@@ -35,6 +35,15 @@ A program tells which it is with `--version`, in the first line of its log, and 
 
 Every three hours [nightly.yml](.github/workflows/nightly.yml) publishes the newest number whose checks passed. It tries each file with `conformance/shipped.py` before. Run by hand with `dry`, or on a branch, it does all of that and publishes nothing.
 
+Its programs are built with `--lto thin` and a profile, which says how often each piece of code ran while a program that counts loaded and searched the made-up documents of `bench/train.py`. Machines of the same kind make the same program from the same commit and profile, so what people download can be checked. In the commit of its tag, with the clang and the C library that [checks.yml](.github/workflows/checks.yml) takes:
+
+```sh
+gzip -d sic-0.1.0-nightly.32-linux-arm64.profile.gz
+SIC_PROFILE=$PWD/sic-0.1.0-nightly.32-linux-arm64.profile sh version.sh -- blood build --release --lto thin sic.server.main -o ./sic-server
+```
+
+`sh version.sh train FILE` makes a new one for the commit you're on. `--version` tells the first digits of the profile's SHA-256; a build without one says nothing of a profile.
+
 - What the tags don't say goes into [notes.md](.github/nightly/notes.md): what's new, what got slower, known faults.
 - The last 14 downloads stay, and those with `kept` in their title.
 
