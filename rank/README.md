@@ -214,6 +214,12 @@ for perfect proximity, check adjacent offsets before looking up fields
 even in a small window. Keep using prefix summaries when available to
 avoid opening every extension list.
 
+The scan ends once the last hit on a full page costs what any document
+costs at least. A word that no document has as typed is part of that:
+exactness can't be better than its worst value if it isn't the last
+word, and exactWords always lacks it. Without this a page of documents
+with the same typo would never end the scan.
+
 When proximity or attribute comes before typo, an edited spelling can
 improve a document that also has a literal match. Keep every spelling
 in the words bucket until the typo rule. If each winner has the minimum
