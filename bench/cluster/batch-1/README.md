@@ -4,7 +4,7 @@ Eight jobs for sic (https://github.com/sickerine/sic), each a file with its core
 
 | | job | decides | cores, GB | hours | SU at most, each | likely | when |
 |---|---|---|---:|---:|---:|---:|---|
-| 1 | `1-check.sh NEW BASE` | may this commit go into the next nightly: 560 searches, and with a line of their own the half-typed ones in chosen fields of `searches/half-typed-fields.json` | 8, 20 | 1.5 | 9.8 | 3, with two loads 6 | for each candidate |
+| 1 | `1-check.sh NEW BASE` | may this commit go into the next nightly: 560 searches, and with a line of their own the 100 half-typed ones of `searches/half-typed-fields.json`, most of them in chosen fields. NOT ASKED if that file is missing | 8, 20 | 1.5 | 9.8 | 3, with two loads 6 | for each candidate |
 | | `BUILT=both … NEW NEW --load` | how much of a nightly's gain comes from its profile alone | 8, 20 | 1.5 | 9.8 | 7 | once, for nightly.32 |
 | 1b | `1b-count.sh NEW BASE 10 [SEARCHES]` | does a change make these searches cheaper or dearer, with the same replies. Loads nothing | 4, 16 | 0.75 | 3.1 | 1 | for each count that waits |
 | | `… NEW BASE 93 [SEARCHES]` | the same among 93 million papers | 4, 32 | 1.25 | 8 | 4 | |
