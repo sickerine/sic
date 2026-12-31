@@ -55,7 +55,10 @@ test "a search that found pages missing answers as one that found all in memory"
                 asked = [["red", "re", "sea"][r.below(3)].clone()]
                 settings.rules = "words typo proximity attributeRank sort wordPosition exactness".split(" ")
             }
+            // A phrase alone is searched for in its own way.
+            if r.below(5) == 0 { asked = ["\"${some_words(mut r, 2 + r.below(2))}\""] }
             let q = Query { q: std.text.join(asked, " "), strategy: ["last", "last", "all", "frequency"][r.below(4)].clone(), offset: r.below(2) * r.below(40), limit: [1u64, 20, 1 + r.below(100)][r.below(3)] }
+            if r.below(4) == 0 { q.fields = .Some([settings.fields[r.below(2)]]) }
             if r.below(4) == 0 { q.sort = ["n:desc"] }
             if r.below(if asked.len() == 1 { 2 } else { 5 }) == 0 { q.distinct = .Some("g") }
             let table = Table { sort: sic.filter.Sort.prepare(snapshot, q.sort) }
@@ -199,7 +202,7 @@ test "a cold search through many windows asks for them in a few steps if hits ar
         let opened = sic.index.Store.open("db")?
         let store = sic.index.Store.hinting(move opened, hints.sink())
         defer sic.index.Store.close(move store)
-        // In 40 windows 1,300 documents each have both words of the first search, far apart in all but 13. Those of the second are always
+        // In 40 windows 1,300 documents each have both words of the first search, far apart in all but 14. Those of the second are always
         // side by side.
         for part in 0..5u64 {
             let batch = sic.index.Batch.new()
@@ -216,23 +219,131 @@ test "a cold search through many windows asks for them in a few steps if hits ar
         let settings = Settings.of(snapshot)
         settings.typos = false
         settings.cutoff_ms = .None
-        let table = Table { sort: sic.filter.Sort.prepare(snapshot, []) }
-        let s: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns: table }
         let steps: Vec<u64> = []
-        for text in ["red map ", "sea map ", "sea a "] {
-            let q = Query { q: text.clone(), strategy: "all", limit: 20 }
+        // The filter of the fourth allows 50 documents in a row out of 500, so a tenth of those with both words.
+        for (text, strategy, narrow) in [("red map ", "all", false), ("sea map ", "all", false), ("sea a ", "all", false), ("red map ", "all", true), ("map red ", "all", false), ("map red sea ", "last", false), ("redmap ", "all", false), ("\"red map\"", "all", false), ("redmap sea ", "frequency", false), ("\"sea a\"", "all", false)] {
+            let table = Table { sort: sic.filter.Sort.prepare(snapshot, []) }
+            if narrow { table.filter = .Some(sic.filter.Finder.of(snapshot, [i.to_u32() for i in 0..5u64 << 19 if i / 50 % 10 == 0])) }
+            let s: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns: table }
+            let q = Query { q: text.clone(), strategy: strategy.clone(), limit: 20 }
+            settings.typos = text.starts_with("redmap")
             snapshot.search_again()
             let warm = search(s, settings, q)
-            assert hints.len() == 0 && warm.hits.len() == (if text == "sea a " { 0 } else { 20 })
+            assert hints.len() == 0 && (strategy == "frequency" || warm.hits.len() == (if text == "sea a " || text == "\"sea a\"" { 0 } else if text == "redmap " || text == "\"red map\"" { 14 } else { 20 }))
             snapshot.learn(sic.index.Ahead { cold: true, empty: true })
             let cold = search(s, settings, q)
             assert told(s, cold) == told(s, warm) && cold.total == warm.total
             steps.push(hints.len())
-            while hints.len() != 0 { let _ = hints.recv()? }
+            // If a phrase can't be anywhere, all of its lists are read all the same.
+            let last = 0u32
+            while hints.len() != 0 {
+                let h: sic.index.Upcoming = hints.recv()?
+                let .Some((docs, all)) = h.listed() else { continue }
+                if all { last = std.num.max(last, docs[1]) }
+            }
+            assert text != "\"sea a\"" || last >= 39 << 16
         }
         // The first search asks for its lists, and goes through the windows twice: first for hits near the start of the title. Each time it asks
         // for 1, 2, 6, 18 and the last 13 of them. The second one has its page after the first window. No document has both words of the third
         // one: it asks for 4, 8, 24 and 4 windows of its lists, after three requests about its words and before one for the lists as a whole.
-        assert "$steps" == "[11, 2, 8]"
+        // In the next three few of the documents with all words are read in each window, by the filter or by where the first word is. Asking window by window
+        // took 81, 22 and 37 requests. The phrase asks for its lists and for the documents with both words in the same way, and the last search
+        // for the halves of the first word in all windows, to count its documents. Those three took 46, 80 and 128.
+        // That was 11, 2, 8, 15, 15, 30, 22, 9 and 56 now. Some are only left if a look at a page took long, so there can be a few more.
+        let most: Vec<u64> = [13, 4, 10, 18, 18, 33, 28, 14, 70, 20]
+        for i in 0..most.len() { if steps[i] > most[i] { std.test.fail_msg("search $i asked too often: $steps, and not $most") } }
+    }
+}
+
+test "a cold search in some fields asks for the places of its words in many windows at once" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let hints = std.sync.Channel.new<sic.index.Upcoming>(4096)
+        defer std.sync.Channel.release(move hints)
+        let opened = sic.index.Store.open("db")?
+        let store = sic.index.Store.hinting(move opened, hints.sink())
+        defer sic.index.Store.close(move store)
+        // In each of 16 windows about 22 documents have both words in the title, and as many in the text. Of two common words few have both.
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title", "text"] })
+        for i in 0..1u64 << 20 {
+            batch.put(match i % 3000 { 7 => "{\"id\":$i,\"title\":\"red map\"}", 8 => "{\"id\":$i,\"title\":\"red\",\"text\":\"red map\"}", 9 => "{\"id\":$i,\"title\":\"map\"}", 10 => "{\"id\":$i,\"title\":\"sea sky\"}",
+                x if x % 30 == 1 => "{\"id\":$i,\"title\":\"sea\"}", x if x % 30 == 2 => "{\"id\":$i,\"title\":\"sky\"}", _ => "{\"id\":$i}" })
+        }
+        let _ = store.write(batch, 1 << 30)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        assert snapshot.windows() == 16
+        let settings = Settings.of(snapshot)
+        settings.typos = false
+        settings.cutoff_ms = .None
+        let steps: Vec<u64> = []
+        for (text, strategy) in [("red map ", "all"), ("map red ", "last"), ("red ", "all"), ("sky sea ", "all"), ("\"sea sky\"", "all")] {
+            let s: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns: Table { sort: sic.filter.Sort.prepare(snapshot, []) } }
+            let q = Query { q: text.clone(), strategy: strategy.clone(), limit: 20, fields: if text.starts_with("\"") { .None } else { .Some([settings.fields[0]]) } }
+            snapshot.search_again()
+            let warm = search(s, settings, q)
+            assert hints.len() == 0 && warm.hits.len() == 20
+            snapshot.learn(sic.index.Ahead { cold: true, empty: true })
+            let cold = search(s, settings, q)
+            assert told(s, cold) == told(s, warm) && cold.total == warm.total
+            steps.push(hints.len())
+            let chosen = 0u64
+            while hints.len() != 0 {
+                let h: sic.index.Upcoming = hints.recv()?
+                let .Some((docs, all)) = h.listed() else { continue }
+                // In the first window it looks how many have the first word in the title. After that only those with both words matter.
+                assert text != "sky sea " || all || docs[0] < 65536 || docs.all({ d => d % 3000 == 10 })
+                // Of a phrase those with both words.
+                assert text != "\"sea sky\"" || all || docs.all({ d => d % 3000 == 10 })
+                if text == "\"sea sky\"" && !all { chosen += 1 }
+            }
+            // All 16 windows have some, and it takes 1, 2, 6 and the last 7 of them. Never all documents of a window.
+            if text == "\"sea sky\"" && (chosen == 0 || chosen > 6) { std.test.fail_msg("asked for the documents of a phrase $chosen times") }
+        }
+        // Window by window the last two took 79 and 21.
+        // Now it's 9, 54 and 15, or a few more if a look at a page took long.
+        let most: Vec<u64> = [12, 62, 18, 20, 20]
+        for i in 0..most.len() { if steps[i] > most[i] { std.test.fail_msg("search $i asked too often: $steps, and not $most") } }
+    }
+}
+
+test "a cold phrase of two common words asks only for the documents where a list has them side by side" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let hints = std.sync.Channel.new<sic.index.Upcoming>(4096)
+        defer std.sync.Channel.release(move hints)
+        let opened = sic.index.Store.open("db")?
+        let store = sic.index.Store.hinting(move opened, hints.sink())
+        defer sic.index.Store.close(move store)
+        // Three fifths of the documents in 8 windows have both words, and 11 of them side by side, at least one in each window. Each word is in four
+        // fifths, as only a pair of very common ones gets a list.
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["t"] })
+        for i in 0..1u64 << 19 { batch.put("{\"id\":$i,\"t\":\"${if i % 50_000 == 4 { "red map" } else { ["red", "map", "red a b c map", "red a b c map", "red a b c map"][i % 5] }}\"}") }
+        let _ = store.write(batch, 1 << 30)?
+        while store.merge(1 << 30)? {}
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        assert snapshot.windows() == 8
+        if snapshot.segments() != 1 || snapshot.segment(0).attachment(sic.index.PAIRS).is_none() { std.test.fail_msg("no list of pairs in ${snapshot.segments()} segments") }
+        let settings = Settings.of(snapshot)
+        settings.cutoff_ms = .None
+        let s: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns: Table { sort: sic.filter.Sort.prepare(snapshot, []) } }
+        let q = Query { q: "\"red map\"", limit: 20 }
+        snapshot.search_again()
+        let warm = search(s, settings, q)
+        assert hints.len() == 0 && warm.hits.len() == 11
+        snapshot.learn(sic.index.Ahead { cold: true, empty: true })
+        let cold = search(s, settings, q)
+        assert told(s, cold) == told(s, warm) && cold.total == warm.total
+        let chosen = 0u64
+        while hints.len() != 0 {
+            let h: sic.index.Upcoming = hints.recv()?
+            let .Some((docs, all)) = h.listed() else { continue }
+            if !all { assert docs.all({ d => d % 50_000 == 4 }); chosen += 1 }
+        }
+        // It takes 1, 2 and the last 5 windows.
+        if chosen == 0 || chosen > 4 { std.test.fail_msg("asked for the documents of a phrase $chosen times") }
     }
 }

@@ -151,6 +151,10 @@ fn ColumnsAhead.claim(mut a: ColumnsAhead, n: u64, piece: u64, pieces: u64, size
     .Some((from, to))
 }
 
+/// The documents whose places in some lists it asks for, or the first and the last of them if it's `true` for all in between. Nothing if it isn't
+/// about lists.
+pub fn Upcoming.listed(h: Upcoming) -> Option<(Vec<u32>, bool)> { if h.lists.is_empty() || h.docs.is_empty() { .None } else { .Some((h.docs.clone(), h.between)) } }
+
 /// Whether it asks for the copies of an index's models, which stay in memory.
 pub fn Upcoming.keeps(h: Upcoming) -> bool { h.models }
 
@@ -260,6 +264,32 @@ priv fn beyond(rows: [u32], at: u64, last: u32) -> u64 {
     lo
 }
 
+// So many blocks of a list are taken in one step where so many documents are in them. Blocks as close as these are asked for together anyway.
+priv const BLOCKS_TOGETHER: u64 = 64
+priv const CROWD: u64 = 32
+// How many reads to collect before asking for them.
+priv const PORTION: u64 = 512
+
+// The blocks of a list of several that can have one of these rows, from the first to the last of each stretch. The rows are in ascending order.
+// Thousands of documents in thousands of lists: neither each document nor each block of a crowded stretch is looked at.
+fn List.blocks_with(mut l: List, b: [u8], rows: [u32], mut all: Vec<(u64, u64)>) {
+    let (at, block) = (0u64, 0u64)
+    while at < rows.len {
+        block = l.jump(b, block, rows[at])
+        if block == l.blocks() { return }
+        let first = block
+        while block < l.blocks() && at + CROWD <= rows.len {
+            let end = std.num.min(block + BLOCKS_TOGETHER, l.blocks())
+            if rows[at + CROWD - 1] > l.last_row(b, end - 1) { break }
+            at = beyond(rows, at, l.last_row(b, end - 1))
+            block = end
+        }
+        // The rows left come after this block, so the next look begins at it.
+        if block > first { block -= 1 } else { at = beyond(rows, at, l.last_row(b, block)) }
+        all.push((first, block))
+    }
+}
+
 // First all of the short lists and where the blocks of the long ones are, then those blocks.
 fn Snapshot.ask_for_lists(s: Snapshot, h: Upcoming, mut a: Ahead) needs { std.sys.Fs } {
     let reads: Vec<Read> = []
@@ -278,7 +308,8 @@ fn Snapshot.ask_for_lists(s: Snapshot, h: Upcoming, mut a: Ahead) needs { std.sy
     }
     s.state.request(mut reads, mut a, 4096)
     reads.clear()
-    let (rows, piece): (Vec<u32>, u64) = ([], std.u64.MAX)
+    let (rows, piece, left): (Vec<u32>, u64, u64) = ([], std.u64.MAX, a.most)
+    let blocks: Vec<(u64, u64)> = []
     for l in h.lists {
         let list = l.list
         if list.df <= POSTING_BLOCK { continue }
@@ -304,21 +335,16 @@ fn Snapshot.ask_for_lists(s: Snapshot, h: Upcoming, mut a: Ahead) needs { std.sy
             rows = [seg.lower_bound(doc) for doc in h.docs[from..to]]
             piece = l.piece
         }
-        // Thousands of documents in thousands of lists: each block is looked at once, not each document.
-        let (block, at) = (0u64, 0u64)
-        while at < rows.len() {
-            block = list.jump(b, block, rows[at])
-            if block == list.blocks() { break }
-            at = beyond(rows, at, list.last_row(b, block))
-            let (x, y) = list.block_bytes(b, block)
-            reads.push(Read { piece: l.piece, start: base + x, end: base + y })
-            if h.positions {
-                let (x, y) = list.block_places(b, block)
-                reads.push(Read { piece: l.piece, start: base + x, end: base + y })
-            }
+        blocks.clear()
+        list.blocks_with(b, rows, mut blocks)
+        for (from, to) in blocks {
+            reads.push(Read { piece: l.piece, start: base + list.block_bytes(b, from).0, end: base + list.block_bytes(b, to).1 })
+            if h.positions { reads.push(Read { piece: l.piece, start: base + list.block_places(b, from).0, end: base + list.block_places(b, to).1 }) }
         }
+        // The search reads the first lists while the others are still looked through.
+        if reads.len() >= PORTION { s.state.request_some(mut reads, mut left, 4096); reads.clear() }
     }
-    s.state.request(mut reads, mut a, 4096)
+    s.state.request_some(mut reads, mut left, 4096)
 }
 
 // Where the fields of all documents end from one to another.
@@ -533,8 +559,13 @@ pub fn Reach.together() -> Reach { Reach { told: Prospect { together: true } } }
 /// them, and that it stops before the window `stop`. That tells how many windows it still needs.
 pub fn Reach.tell(mut r: Reach, good: u64, wanted: u64, stop: u64) { r.told = Prospect { good, wanted, stop, together: r.told.together } }
 
-/// Call this before threads go through a search together, with the first window that's left.
-pub fn Snapshot.reach_from(s: Snapshot, n: u64) { Shared.with_mutex(s.opened) { mut all => all.reach = Reach { next: n, chosen: n } } }
+/// Call this before threads go through a search together from window `n` on, with what the first of them asked for before.
+pub fn Snapshot.reach_from(s: Snapshot, n: u64, asked: Reach) {
+    let from = asked.clone()
+    from.next = std.num.max(from.next, n)
+    from.chosen = std.num.max(from.chosen, n)
+    Shared.with_mutex(s.opened) { mut all => all.reach = move from }
+}
 
 // How many windows to ask for at once from window `n` on, mostly at least so many. If hits go on coming as they did, it's half of the windows that
 // the page still needs, so that few are read for nothing. A quarter of those gone through can't cost much more than they did.
@@ -552,12 +583,15 @@ fn Prospect.whole(t: Prospect, n: u64, least: u64, rows: u64, windows: u64) -> u
 priv const MANY_ENDS: u64 = 64
 // The most rows of whole lists to ask for at once. With their positions that's less than one step may read.
 const MOST_WHOLE: u64 = 8 << 20
+// The most windows in which to ask at once for where the fields of all documents end. At about 5 bytes for each that's less than one step may read,
+// also with those behind.
+const MOST_ENDS: u64 = 320
 // Of threads that go through a search together none is further behind the others than so many windows.
 priv const BEHIND: u64 = 32
 
 // Which words are read as a whole from window `n` on, if `count` of its documents are read, and the windows to ask for of those from the
 // word `from` on. None if they were asked for before. From now on they count as asked for.
-priv fn Reach.claim_whole(mut r: Reach, t: Prospect, words: [Postings], n: u64, count: u64, windows: u64) -> (Vec<bool>, u64, (u64, u64)) {
+fn Reach.claim_whole(mut r: Reach, t: Prospect, words: [Postings], n: u64, count: u64, windows: u64) -> (Vec<bool>, u64, (u64, u64)) {
     let new = n >= r.next
     if new { r.whole.clear() }
     let from = r.whole.len()
@@ -570,7 +604,7 @@ priv fn Reach.claim_whole(mut r: Reach, t: Prospect, words: [Postings], n: u64, 
     let begin = if !t.together { n } else if new { std.num.clamp(r.next, n.saturating_sub(BEHIND), n) } else { n.saturating_sub(BEHIND) }
     if new {
         if rows == 0 { r.windows = 1 }
-        r.next = n + if rows == 0 { 1 } else { t.whole(n, r.windows, rows, windows) }
+        r.next = n + if rows == 0 { 1 } else { std.num.min(t.whole(n, r.windows, rows, windows), if count >= MANY_ENDS { MOST_ENDS } else { std.u64.MAX }) }
         if rows != 0 { r.windows = std.num.min(LISTS_AHEAD, 2 * r.windows) }
     }
     (r.whole.clone(), from, if rows == 0 { (n, n) } else { (begin, r.next) })
@@ -618,8 +652,8 @@ priv fn Snapshot.expect_stretch(s: Snapshot, move lists: Vec<Listed>, from: u64,
 /// if `to` was told about the hits.
 /// Of the other lists only the documents in `bits` are asked for. `all` tells which documents of a window have all the words: if `bits` has
 /// at least half of them here, those of the next windows are asked for too.
-/// It's for a search that found pages missing before. If it's true, call `rows_read` once they are read.
-pub fn Snapshot.expect_rows(s: Snapshot, words: [Postings], n: u64, bits: [u64], mut to: Reach, all: (Window) -> Vec<u64>) -> bool {
+/// It's for a search that found pages missing before. If it's true, call `rows_read` once they are read. Once `stop` says so, no more windows are looked at.
+pub fn Snapshot.expect_rows(s: Snapshot, words: [Postings], n: u64, bits: [u64], mut to: Reach, stop: () -> bool, all: (Window) -> Vec<u64>) -> bool {
     if words.is_empty() || !s.missed() { return false }
     let count = 0u64
     for b in bits { count += b.popcount() }
@@ -648,7 +682,7 @@ pub fn Snapshot.expect_rows(s: Snapshot, words: [Postings], n: u64, bits: [u64],
                     s.expect_stretch(move lists, first, last, false, .Nothing)
                 }
                 let at = first
-                while at < last && docs.len() < MOST_AHEAD {
+                while at < last && docs.len() < MOST_AHEAD && !stop() {
                     if at == n { push_rows(bits, at << 16, mut docs) } else { push_rows(all(Window.new(at)), at << 16, mut docs) }
                     // The last one may not have fit.
                     if docs.len() < MOST_AHEAD || at == n { at += 1 }
@@ -662,17 +696,21 @@ pub fn Snapshot.expect_rows(s: Snapshot, words: [Postings], n: u64, bits: [u64],
         let ends = least == 0 && (count < MANY_ENDS || !whole[..words.len].any({ x => x }))
         if !lists.is_empty() || ends { s.leave_word(move lists, docs, true, if ends { .Ends } else { .Nothing }) }
     }
-    Shared.with(s.missing) { word => let _ = word.fetch_or(8, .Relaxed) }
+    s.rows_known()
     true
 }
 
-/// What `expect_rows` was about is read, so each word asks for itself again.
+/// What's read next was asked for together, so no word asks for itself until `rows_read`.
+pub fn Snapshot.rows_known(s: Snapshot) { Shared.with(s.missing) { word => let _ = word.fetch_or(8, .Relaxed) } }
+
+/// What was asked for together is read, so each word asks for itself again.
 pub fn Snapshot.rows_read(s: Snapshot) { Shared.with(s.missing) { word => let _ = word.fetch_and(~8, .Relaxed) } }
 
 // Whether what's read next was asked for together already.
 fn Snapshot.rows_asked(s: Snapshot) -> bool { (Shared.with(s.missing) { word => word.load(.Relaxed) }) & 8 != 0 }
 
-priv fn push_rows(bits: [u64], base: u64, mut docs: Vec<u32>) {
+// The rows chosen here, as documents from `base` on, up to as many as are asked for at once.
+fn push_rows(bits: [u64], base: u64, mut docs: Vec<u32>) {
     for i in 0..bits.len {
         let word = bits[i]
         while word != 0 && docs.len() < MOST_AHEAD {
