@@ -104,6 +104,8 @@ And because it's up to a program: the sizes in statistics. The order of names in
 
 ## 4. Where sic differs on purpose
 
+**Use `--search-mode=meilisearch` for Meilisearch's default order.** The comparisons above use this option when the program offers it. On a single request, set `matchingStrategy` to `last`. See [word searches](../server/README.md#word-searches) for what changes without it.
+
 The tests named here count as failures in the scores.
 
 - Which of several mistakes is named first when both servers refuse a request. The random comparison still reports such differences.

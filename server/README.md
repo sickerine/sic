@@ -6,6 +6,16 @@ Nothing depends on this package, so it has no interface other than HTTP.
 
 [Download sic and try a search](../README.md#running-it). The examples use `data` for the database. Run the start command from the same folder each time.
 
+## Word searches
+
+Use `--search-mode=meilisearch` to keep Meilisearch's order throughout the server, or `"matchingStrategy":"last"` for one request. The option also works as `MEILI_SEARCH_MODE=meilisearch` or `search_mode = "meilisearch"` in the configuration file. The default is `sic`.
+
+From five words on, ordinary searches rank documents matching any [question word](../bm25/README.md) by relevance. Hits with every quoted phrase come first. Exclusions apply throughout. The best score is at most one. With phrases, the first group has scores in the upper half and the rest in the lower half.
+
+`estimatedTotalHits` and numbered pages’ `totalHits` count the different matching documents after filters up to `maxTotalHits`. Facets describe the same matches before that cap. The order applies to GET, POST and each separate result of multi-search, also with field restrictions.
+
+An explicit matching strategy, a custom ranking order, sort, distinct, a score threshold, score details, search rules, personalization, federation, Boolean queries and vector or hybrid queries keep their own order.
+
 ## Moving from Meilisearch
 
 sic can't read Meilisearch's own files, so moving takes a dump. Indexes, documents, settings, keys, tasks, webhooks, chats and search rules come along, and a dump of sic goes back into Meilisearch the same way, apart from [one case](../conformance/not-tested.md#4-where-sic-differs-on-purpose).

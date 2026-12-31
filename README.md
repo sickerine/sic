@@ -2,7 +2,7 @@
 
 [![Checks](https://github.com/sickerine/sic/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/sickerine/sic/actions/workflows/checks.yml?query=branch%3Amain)
 
-A search engine written from scratch in [Blood](https://github.com/anomalyco/blood). It searches by words, by meaning, or by both at once. It speaks [Meilisearch](https://github.com/meilisearch/meilisearch)'s API and gives the same answers, in less time and on much less disk.
+A search engine written from scratch in [Blood](https://github.com/anomalyco/blood). It searches by words, by meaning, or by both at once. It speaks [Meilisearch](https://github.com/meilisearch/meilisearch)'s API. Use `--search-mode=meilisearch` to keep its [word search order](server/README.md#word-searches).
 
 **It's an experiment, so don't use it for real work yet.** A new version may ask you to load your documents again.
 
@@ -31,7 +31,7 @@ A search engine written from scratch in [Blood](https://github.com/anomalyco/blo
 <sub>[Titles](bench/load.md): sic c9d9038f, Meilisearch 1.60.1 and Elasticsearch 9.5.5, the size of the program from sic nightly.32. Papers: sic nightly.19 and Meilisearch 1.60.1 ([numbers](bench/meilisearch.md)), sic 129870fd and Elasticsearch 9.5.5 ([numbers](bench/elasticsearch.md#five-runs-in-turns)). Paper pages: sic nightly.31, Meilisearch 1.60.2 and Elasticsearch 9.5.5, the others tuned to find 95% of the similar papers, where sic finds 99.8% ([numbers](bench/pages.md)).</sub>
 <!-- end -->
 
-- **The same answers.** sic passes 1,174 of Meilisearch's own 1,180 tests and 1,763 of the 1,765 of its JavaScript SDK. In 54,000 ordinary searches every document, order, score and total was the same. [All results](conformance/README.md#results)
+- **In Meilisearch mode.** sic passes 1,174 of Meilisearch's own 1,180 tests and 1,763 of the 1,765 of its JavaScript SDK. In 54,000 ordinary searches every document, order, score and total was the same. [All results](conformance/README.md#results)
 - **All of OpenAlex, 465 million papers, in one index on one machine.** 277 GB on the disk, loaded in 5.9 hours in two parts, on 8 cores and with 1.6 GB of memory. Short searches take 84 ms in the middle there, and the hardest one we tried 19 s. [What it took, and what's slow](bench/all-of-openalex.md)
 - **A fifth of it in 53 minutes.** That long it took until 93 million papers could be searched, on 16 cores and with 1.5 GB of memory. [How they load](bench/load.md#93-million-papers) and [what 100 million smaller records take](bench/goals.md#100-million-papers)
 - **Other languages too.** With Chinese, Japanese, Korean, Thai and German texts sic gives Meilisearch's answers, and loading takes 7 to 27 times fewer instructions. German compounds are the exception. [Six languages](bench/languages.md)
@@ -172,7 +172,7 @@ Give a search `boolean` in place of `q`, and it takes brackets, phrases, wildcar
 - **Many features in one search.** Among a million records one in twenty of such searches takes sic 0.29 seconds or more, and Meilisearch 0.03.
 - **Common words in larger shops.** With 100,000 products one in twenty takes 2.7 ms or more, and 2.0 in Meilisearch.
 - **Some very common words, in any language.** Among 80,000 articles 102 of 360 such searches take sic more instructions than Meilisearch, and the worst, in Japanese, 26 times as many. On average it's 0.6 to 1.2 times as many, and in the middle of each language's searches 0.4 to 0.6.
-- **Whole questions in the ordinary search.** It's made for a few words, as in Meilisearch, and Elasticsearch finds better answers. sic has [`/ask`](bm25/README.md) for questions, which is still experimental.
+- **Whole questions in Meilisearch mode.** Elasticsearch found better answers in the comparison below. The default now uses [question ranking](server/README.md#word-searches) from five words on.
 
 <sub>[10 million papers](bench/elasticsearch.md#five-runs-in-turns): sic nightly.23. [Many features](bench/meilisearch.md#three-sets-of-records): c2b819ed. [Shops](bench/meilisearch.md#small-shops): nightly.26. [Common words](bench/languages.md): nightly.32. [Whole questions](bench/retrieval.md#three-engines): 3d6367af.</sub>
 
@@ -181,6 +181,7 @@ Give a search `boolean` in place of `q`, and it takes brackets, phrases, wildcar
 - **Every number:** against [Meilisearch](bench/meilisearch.md), [Elasticsearch](bench/elasticsearch.md) and [six other engines](bench/engines.md), in [Boolean search](bench/boolean.md), and [at rest and with many clients](bench/load.md)
 - **[Where it's going](bench/goals.md):** fast searches among all 465 million papers of OpenAlex, on a small machine
 - **[How it works](DESIGN.md)**
+- Use `--search-mode=meilisearch` for Meilisearch’s order, or `"matchingStrategy":"last"` for one request.
 - **[What differs from Meilisearch](conformance/not-tested.md)**, and [what its files survive](server/README.md#what-it-needs-and-after-a-crash)
 - **[Build it, test it, report a problem](CONTRIBUTING.md)**
 
