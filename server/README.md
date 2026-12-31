@@ -220,8 +220,8 @@ until the tab is closed.
 
 1. `accept` takes a connection. Its socket goes into the kernel's queue ([queue.blood](queue.blood)).
 2. One of the quick threads, 10 or one for each processor, reads what's there. If that's a whole request which needs no waiting, as most
-   searches are, it answers at once ([serve.blood](serve.blood)).
-3. What waits for a disk or another server, or has a long body, goes to one of 10 patient threads.
+   searches and short lists of documents are, it answers at once ([serve.blood](serve.blood)).
+3. What waits for a disk or another server, has a long body or asks for a list of more than 20 documents goes to one of 10 patient threads.
 4. `App.answer` finds the place and the door ([routes.blood](routes.blood)), asks whether the key opens
    it, and goes to the page ([pages.blood](pages.blood)).
 5. The body is checked against its form ([forms.blood](forms.blood), [check.blood](check.blood)). The
@@ -314,8 +314,8 @@ its stack of 28 KB gets a whole one. With `madvise` only programs that ask get a
 
 ## Adding things
 
-- A route: a `Page`, a line in `all_places`, and an arm in `Call.turn`. Set `quick` only if it never waits
-  for a disk, the network or a task. A page that finds out too late that it has to wait fails with
+- A route: a `Page`, a line in `all_places`, and an arm in `Call.turn`. Searches and most GET requests start on a quick thread.
+  A page that finds out it has to wait fails with
   `sic.tasks.elsewhere()`, and a patient thread begins the request anew.
 - A member of a body: a line in its form, at the place where Meilisearch has it. The order shows in the
   messages.
