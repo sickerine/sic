@@ -31,7 +31,8 @@ found.find(snapshot, window, mut room, mut bits)                      // one win
 ```
 
 Asking a window needs no bitmap of the whole index. `found.settled(snapshot)` looks for the documents once and keeps their numbers
-if they're few, or a bit for each row; use it if a finder is asked several times. `Finder.of`, `among`, `and`, `or` and `without` make new ones.
+if they're few, or a bit for each row; use it if a finder is asked several times.
+For one page and a total that's cut off, `settled(snapshot, upto, false)` stops once it has `upto`. `Finder.of`, `among`, `and`, `or` and `without` make new ones.
 
 Conditions on other indexes (`_foreign`) are asked first: `Filter.joins` says what to ask, `with_joins` puts in what was found.
 
