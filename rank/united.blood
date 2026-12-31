@@ -1,0 +1,157 @@
+namespace sic.rank
+
+// Where the first word is enough to be found, nearly every document that counts has it as it was typed, and the index knows how many
+// those are. So the page is ranked as if fewer were counted, and then only the documents are looked for that have the word another way:
+// with a typo, cut in two, joined with the next words or as a synonym.
+
+/// With this many documents in a window that have the rarer one of two words, looking for the two side by side takes longest.
+priv const HALVES: u64 = 512
+
+/// Whether the page is ranked as if fewer were counted, and all are counted once it's there.
+fn Query.counts_apart<S: Source>(q: Query, s: S, disk: sic.index.Snapshot, settings: Settings, parsed: Parsed, start: u64) -> bool {
+    if settings.maximum <= settings.counted || q.strategy != "last" || parsed.parts.is_empty() || !parsed.negatives.is_empty() || !(Source.selection(s) is .All) { return false }
+    if q.uncounted || q.distinct.is_some() || q.threshold.is_some() || !q.sort.is_empty() || settings.limits(q) || settings.by_attribute { return false }
+    let page = Page.new(s, q, settings.maximum)
+    if page.offset + page.limit > settings.counted { return false }
+    let word = parsed.parts[0].words[0]
+    if word.len() > sic.text.MAX_WORD { return false }
+    // With hardly more than are counted anyway, ranking goes through nearly all of them, and then it has the total too. A word that next to
+    // none have is most likely a typo of a frequent one.
+    let own = disk.at_most(word)
+    if own >= settings.counted / 10 && own < 2 * settings.counted { return false }
+    // Two frequent halves have to be compared in most documents, whether for the page or for the total. That's done once.
+    let counts = Counts { until: settings.ends(start) }
+    !counts.cuts(s, word, 0, .None).any({ i => std.num.min(disk.at_most(word[0..i]), disk.at_most(word[i..word.len()])) >= HALVES * disk.windows() })
+}
+
+/// How many documents have any of the first terms, if no more than one is needed on any path. The lists of a stretch go into one set, so a
+/// spelling that few documents have costs no look at every window.
+fn Search.united_total<S: Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, paths: [Vec<u64>]) -> Option<u64> {
+    if settings.maximum <= settings.counted || !(Source.selection(s) is .All) || !job.plan.negative.is_empty() || job.plan.together.is_some() || settings.limits(q) { return .None }
+    if paths.is_empty() || paths.any({ path => path.len() != 1 }) { return .None }
+    let p: view Plan = job.plan
+    let (own, total) = (GAP, 0u64)
+    let (words, found, beside, common) = (Vec.new<u64>(), Vec.new<u32>(), Vec.new<(Form, bool)>(), Vec.new<(Form, bool)>())
+    for path in paths {
+        let t: view Term = p.terms[path[0]]
+        for f in t.forms {
+            if f.words.len() > 1 {
+                // Going through all windows once does the same as looking up so many.
+                if f.words.all({ i => i == GAP || p.cursors[i].df() >= HALVES * disk.windows() }) { return .None }
+                beside.push((f.clone(), t.size > 1 || f.edits > 0))
+                continue
+            }
+            let i = f.words[0]
+            if i == GAP { return .None }
+            if own == GAP && t.first == 0 && t.size == 1 && f.exact && p.cursors[i].disjoint_count(disk) is .Some(n) { own = i; total = n }
+            else if !words.contains(i) { words.push(i) }
+        }
+    }
+    words.retain { i => i != own }
+    for i in 0..beside.len() {
+        let derived = beside[i].1
+        if !p.few_beside(disk, settings, q, beside[i].0, derived, own, mut found) { common.push((beside[i].0.clone(), derived)) }
+    }
+    found.sort_unstable()
+    // Getting ready to go through all windows takes longer than most counts.
+    let x = if common.is_empty() { Slots.new(p, sic.index.Window.new(0)) } else { Slots.through(p) }
+    let ahead = if common.is_empty() { [] } else { job.joined(paths, 0) }
+    let reached = Vec.filled<bool>(disk.windows(), true)
+    let (first, next, ids) = (0u64, 0u64, Vec.new<u32>())
+    while first < disk.windows() {
+        let end = std.num.min(first + settings.room.stretch, disk.windows())
+        let w = sic.index.Window { start: (first << 16).to_u32(), end: end << 16 }
+        let bits = Vec.filled<u64>((end - first) * 1024, 0)
+        for i in words { p.cursors[i].unite(disk, w, mut bits) }
+        while next < found.len() && found[next].to_u64() < w.end {
+            let row = (found[next] - w.start).to_u64()
+            bits[row >> 6] |= 1u64 << (row & 63)
+            next += 1
+        }
+        for n in first..end {
+            if common.is_empty() { break }
+            x.next(n)
+            for j in mut ahead { j.reach(mut x, p, disk, settings, q, reached) }
+            let at = (n - first) * 1024
+            for (f, derived) in common {
+                let (some, sure) = x.candidates(p, disk, settings, q, f, derived, [~bits[at + j] for j in 0..1024])
+                for j in 0..sure.len() { bits[at + j] |= sure[j] }
+                if own != GAP { without_word(p.cursors[own], disk, x.window, mut some, mut ids) }
+                if some.all({ b => b == 0 }) { continue }
+                let more = x.form(p, disk, settings, q, f, derived, some)
+                for j in 0..more.len() { bits[at + j] |= more[j] }
+            }
+        }
+        if own != GAP { without_word(p.cursors[own], disk, w, mut bits, mut ids) }
+        for b in bits { total += b.popcount() }
+        first = end
+    }
+    .Some(total)
+}
+
+/// Adds the documents that have the words of a form side by side if one of these words is rare. Then only its documents are looked at, and
+/// if more have the word `own` than the next of these, first those with it are taken out.
+priv fn Plan.few_beside(p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query, f: Form, derived: bool, own: u64, mut out: Vec<u32>) -> bool {
+    let slots: Vec<u64> = []
+    for i in f.words { if i != GAP && !slots.contains(i) { slots.push(i) } }
+    slots.sort_by { a, b => p.cursors[a].df().cmp(p.cursors[b].df()) }
+    if slots.is_empty() || p.cursors[slots[0]].df() >= SCARCE * disk.windows() { return false }
+    let ids: Vec<u32> = []
+    p.cursors[slots[0]].ids(disk, sic.index.Window { start: 0, end: 1u64 << 32 }, mut ids)
+    let none: Vec<u32> = []
+    if own != GAP && slots.len() > 1 && !ids.is_empty() && p.cursors[own].df() > p.cursors[slots[1]].df() {
+        let has = Vec.filled<u64>(mask_width(ids), 0)
+        let _ = disk.expect_lists(p.cursors, [own], ids, false, false, disk.missed())
+        p.cursors[own].mark_ids(disk, ids, mut has)
+        let left = 0u64
+        for i in 0..ids.len() {
+            if has[i >> 6] >> (i & 63) & 1 != 0 { continue }
+            ids[left] = ids[i]
+            left += 1
+        }
+        ids.truncate(left)
+    }
+    for i in 1..slots.len() {
+        if ids.is_empty() { return true }
+        let bits = Vec.filled<u64>(mask_width(ids), 0)
+        p.mark([slots[i]], 1, disk, ids, mut bits, mut none)
+        keep_marked(mut ids, bits)
+    }
+    if ids.is_empty() { return true }
+    if disk.missed() { let _ = disk.expect_lists(p.cursors, slots, ids, true, true, true) }
+    let i = 0u64
+    while i < ids.len() {
+        let n = (ids[i] >> 16).to_u64()
+        let x = Slots.new(p, sic.index.Window.new(n))
+        let within = Vec.filled<u64>(1024, 0)
+        while i < ids.len() && (ids[i] >> 16).to_u64() == n {
+            let row = (ids[i] - x.window.start).to_u64()
+            within[row >> 6] |= 1u64 << (row & 63)
+            i += 1
+        }
+        sic.filter.push_documents(x.form(p, disk, settings, q, f, derived, within), x.window, mut out)
+    }
+    true
+}
+
+/// Takes the documents with this word out of a set, which starts at the window. If the set has few, each is looked up.
+priv fn without_word(word: sic.index.Postings, disk: sic.index.Snapshot, w: sic.index.Window, mut some: [u64], mut ids: Vec<u32>) {
+    let count = 0u64
+    for b in some { count += b.popcount() }
+    if count == 0 { return }
+    // A look-up takes about as long as going past 64 documents of the list or 64 places of the set.
+    if count * 64 > word.df() * some.len / (disk.windows() * 1024) + some.len {
+        let has = word.bitmap(disk, w)
+        for j in 0..some.len { some[j] &= ~has[j] }
+        return
+    }
+    ids.clear()
+    sic.filter.push_documents(some, w, mut ids)
+    let has = Vec.filled<u64>(mask_width(ids), 0)
+    word.mark_ids(disk, ids, mut has)
+    for i in 0..ids.len() {
+        if has[i >> 6] >> (i & 63) & 1 == 0 { continue }
+        let row = (ids[i] - w.start).to_u64()
+        some[row >> 6] &= ~(1u64 << (row & 63))
+    }
+}
