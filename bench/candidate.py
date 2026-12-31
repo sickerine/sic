@@ -327,7 +327,7 @@ def told(state, pair, names, too=None):
     why += wrong
     missing = [] if state.get("cold_whole") else ["cold searches not all asked, time was up"]
     if state.get("also") and not too:
-        missing.append(f"{state['also']} not asked, time was up")
+        missing.append(f"{state['also']} NOT ASKED, time was up")
     if dirty := sum(not r["clean"] for r in runs.values()):
         missing.append(f"{dirty} cold searches had something in memory")
     verdict = "NOT GOOD: " + ", ".join(why) if why else "NO ANSWER: " + ", ".join(missing) if missing else "GOOD"
@@ -369,6 +369,16 @@ def main():
     a = p.parse_args()
     until, work = time.time() + a.minutes * 60, a.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
+    if a.also:
+        # Before anything is loaded: without these searches there would be no answer.
+        try:
+            given = json.loads(a.also.read_text())
+        except (OSError, ValueError) as error:
+            raise SystemExit(f"NOT ASKED: {a.also.name} can't be read: {error}")
+        given = given if isinstance(given, dict) else {"searches": given}
+        if not given.get("searches"):
+            raise SystemExit(f"NOT ASKED: {a.also.name} has no searches")
+        write(work / f"{ALSO}.json", json.dumps({**given, "settings": {"searchCutoffMs": 600_000, **given.get("settings", {})}}, ensure_ascii=False))
     os.environ["MEILI_EXPERIMENTAL_ASK"] = "true"
     known = [program(name, work) for name in (a.base, a.new)]
     servers, names = [path for path, _ in known], [short(about) for _, about in known]
@@ -410,9 +420,6 @@ def main():
         pair = warm(work, places, servers, MORE, min(4, a.cores))
     too, state["also"] = None, a.also and a.also.stem
     if a.also and time.time() < until - 900:
-        given = json.loads(a.also.read_text())
-        given = given if isinstance(given, dict) else {"searches": given}
-        write(work / f"{ALSO}.json", json.dumps({**given, "settings": {"searchCutoffMs": 600_000, **given.get("settings", {})}}, ensure_ascii=False))
         too = warm(work, places, servers, ROUNDS, min(4, a.cores), work / f"{ALSO}.json")
         if told_too("", too)[1] and time.time() < until - 900:
             too = warm(work, places, servers, MORE, min(4, a.cores), work / f"{ALSO}.json")
