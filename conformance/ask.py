@@ -81,10 +81,10 @@ FORMS = {"plant": ["plant", "plants", "planted"], "drought": ["drought", "drough
 
 
 def check_pages(c, path, question, hits, about):
-    """Five pages one after another are the start of one long page, with the same scores. Words that follow each other move the best 50 only, and that's within the fourth page."""
+    """Five pages one after another are the start of one long page, with the same scores. Words that follow each other move the best 20 only, and that's within the second page."""
     pages = [c.call("POST", path + "/ask", {**question, "showRankingScore": True, "page": n, "hitsPerPage": 13, **({"facets": ["year"]} if n == 2 else {})}) for n in range(1, 6)]
     assert [h for p in pages for h in p["hits"]] == hits[:65], about
-    assert c.call("POST", path + "/ask", {**question, "showRankingScore": True, "offset": 45, "limit": 10})["hits"] == hits[45:55], about
+    assert c.call("POST", path + "/ask", {**question, "showRankingScore": True, "offset": 15, "limit": 10})["hits"] == hits[15:25], about
 
 
 def check_boost(records, plain, got, about):
@@ -121,7 +121,7 @@ def orders(c):
                     plain = c.call("POST", path + "/ask", {**question, "showRankingScore": True})
                     counted = c.call("POST", path + "/ask", {**question, "showRankingScore": True, "facets": ["year", "kind"]})
                     assert counted["hits"] == plain["hits"] and counted["estimatedTotalHits"] == plain["estimatedTotalHits"] == min(300, len(some)), about
-                    # Where the words are counts for the best 50 by the words alone, and those aren't the same without the share.
+                    # Where the words are counts for the best 20 by the words alone, and those aren't the same without the share.
                     if share is not None and strategy == "last" and len(some) <= 300 and len(set(words)) < 2:
                         every = c.call("POST", path + "/ask", {k: v for k, v in question.items() if k != "matchingShare"} | {"showRankingScore": True})
                         scores = {h["id"]: h["_rankingScore"] for h in every["hits"]}
