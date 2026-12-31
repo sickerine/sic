@@ -385,16 +385,43 @@ priv struct LeastCosts {
     bits: Vec<Vec<u64>> = []
 }
 
-// Adds a cost, given by its bits, to the numbers of 64 documents. `from` is the lowest bit.
-@inline(always)
-priv fn LeastCosts.add(mut x: LeastCosts, at: u64, from: u64, cost: [u64]) {
-    let carry = 0u64
-    for j in 0..cost.len {
-        let (a, b) = (x.bits[from + j][at], cost[j])
-        x.bits[from + j][at] = a ^ b ^ carry
-        carry = (a & b) | (carry & (a ^ b))
+// Adds what a term costs to the numbers of a window's documents from a multiple of 64 on, and leaves only those that have it. `within` and
+// `near` are those in each field and at each step, of which the first counts. For each bit of a cost `fields` and `steps` say in which of
+// them it's set.
+priv fn LeastCosts.add(mut x: LeastCosts, from: u64, low: u64, within: [Vec<u64>], near: [Vec<u64>], fields: [[u64; 5]; 3], steps: [[u64; 5]; 4]) {
+    let i = 0u64
+    while i < 1024 {
+        let at = from + i
+        let some = std.simd.u64x8.splat(0)
+        for j in 0..within.len { some |= std.simd.u64x8.load_slice(within[j], i) }
+        some &= std.simd.u64x8.load_slice(x.open, at)
+        std.simd.u64x8.store_slice(some, mut x.open, at)
+        x.sum(at, i, low, 3, some, within, fields)
+        if low != 0 { x.sum(at, i, 0, low, some, near, steps) }
+        i += 8
     }
-    if carry != 0 { for j in 0..cost.len { x.bits[from + j][at] |= carry } }
+}
+
+// The same for one part of the number, `n` bits from `low` on, of 512 documents.
+@inline(always)
+priv fn LeastCosts.sum(mut x: LeastCosts, at: u64, i: u64, low: u64, n: u64, some: simd<u64, 8>, sets: [Vec<u64>], costs: [[u64; 5]]) {
+    let none = std.simd.u64x8.splat(0)
+    let cost: [simd<u64, 8>; 4] = [none; 4]
+    let left = some
+    for j in 0..sets.len {
+        let here = left & std.simd.u64x8.load_slice(sets[j], i)
+        left ^= here
+        for b in 0..n { cost[b] |= here & std.simd.u64x8.splat(costs[b][j]) }
+    }
+    let carry = none
+    let sum: [simd<u64, 8>; 4] = [none; 4]
+    for b in 0..n {
+        let old = std.simd.u64x8.load_slice(x.bits[low + b], at)
+        let one = old ^ cost[b]
+        sum[b] = one ^ carry
+        carry = (old & cost[b]) | (carry & one)
+    }
+    for b in 0..n { std.simd.u64x8.store_slice(sum[b] | carry, mut x.bits[low + b], at) }
 }
 
 // Which of 64 documents cost less.
@@ -415,9 +442,20 @@ priv fn LeastCosts.below(x: LeastCosts, at: u64, limit: u64) -> u64 {
 // How many documents cost less, or some number of at least `enough`.
 priv fn LeastCosts.count(x: LeastCosts, limit: u64, enough: u64) -> u64 {
     let rows = 0u64
-    for i in 0..x.open.len() {
-        rows += x.below(i, limit).popcount()
+    let all = limit >> x.bits.len() != 0
+    let i = 0u64
+    while i < x.open.len() {
+        let same = std.simd.u64x8.load_slice(x.open, i)
+        let less = if all { same } else { std.simd.u64x8.splat(0) }
+        let j = if all { 0 } else { x.bits.len() }
+        while j != 0 {
+            j -= 1
+            let bit = same & std.simd.u64x8.load_slice(x.bits[j], i)
+            if limit >> j & 1 != 0 { less |= same ^ bit; same = bit } else { same ^= bit }
+        }
+        rows += std.simd.u64x8.reduce_add(std.simd.u64x8.popcount(less))
         if rows >= enough { return rows }
+        i += 8
     }
     rows
 }
@@ -464,40 +502,28 @@ priv fn Search.by_sets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.
     for i in 1..settings.fields.len() { if settings.weight(i) < settings.weight(i - 1) { return .None } }
     let low: u64 = if placed { 4 } else { 0 }
     let least = LeastCosts { bits: [[] for _ in 0..low + 3] }
+    // Which bits of the cost are set in which fields, and for each term at which steps.
+    let by_field: [[u64; 5]; 3] = [[0; 5]; 3]
+    for b in 0..3 { for j in 0..fields.len() + 1 { if worth[j] >> b & 1 != 0 { by_field[b][j] = std.u64.MAX } } }
+    let by_step: Vec<[[u64; 5]; 4]> = [[[0; 5]; 4] for _ in p.terms]
+    for i in 0..p.terms.len() {
+        for step in 0..sic.index.SET_PLACES {
+            let cost = p.terms[i].step_cost(step)
+            for b in 0..4 { if cost >> b & 1 != 0 { by_step[i][b][step] = std.u64.MAX } }
+        }
+    }
+    let within: Vec<Vec<u64>> = [Vec.filled<u64>(1024, 0) for _ in 0..fields.len() + 1]
+    let near: Vec<Vec<u64>> = [Vec.filled<u64>(1024, 0) for _ in 0..sic.index.SET_PLACES]
     let next = 0u64
     for n in 0..disk.windows() {
         let w = sic.index.Window.new(n)
         least.open.append_copy(open_rows(s, w, selected, [], mut next))
-        for j in 0..low + 3 { for _ in 0..1024 { least.bits[j].push(0) } }
-        for t in p.terms {
-            let all = Vec.filled<u64>(1024, 0)
-            let within: Vec<Vec<u64>> = [Vec.filled<u64>(1024, 0) for _ in 0..fields.len()]
-            let near: Vec<Vec<u64>> = [Vec.filled<u64>(1024, 0) for _ in 0..if placed { sic.index.SET_PLACES - 1 } else { 0 }]
-            for f in t.forms { p.cursors[f.words[0]].add_by_class(disk, w, fields, mut all, mut within, mut near) }
-            let steps: [u64; 5] = [0; 5]
-            for step in 0..sic.index.SET_PLACES { steps[step] = t.step_cost(step) }
-            for i in 0..1024 {
-                let at = 1024 * n + i
-                let left = all[i] & least.open[at]
-                least.open[at] = left
-                if left == 0 { continue }
-                let rest = left
-                let cost: [u64; 3] = [0; 3]
-                for j in 0..fields.len() + 1 {
-                    let some = if j < fields.len() { left & within[j][i] } else { left }
-                    left &= ~some
-                    for b in 0..3 { if worth[j] >> b & 1 != 0 { cost[b] |= some } }
-                }
-                least.add(at, low, cost)
-                if !placed { continue }
-                let cost: [u64; 4] = [0; 4]
-                for j in 0..near.len() + 1 {
-                    let some = if j < near.len() { rest & near[j][i] } else { rest }
-                    rest &= ~some
-                    for b in 0..4 { if steps[j] >> b & 1 != 0 { cost[b] |= some } }
-                }
-                least.add(at, 0, cost)
-            }
+        for b in 0..low + 3 { least.bits[b].resize(1024 * (n + 1), 0) }
+        for i in 0..p.terms.len() {
+            for j in 0..within.len() { within[j].fill(0) }
+            for j in 0..near.len() { near[j].fill(0) }
+            for f in p.terms[i].forms { p.cursors[f.words[0]].add_by_class(disk, w, fields, mut within, mut near) }
+            least.add(1024 * n, low, within, near, by_field, by_step[i])
         }
     }
     let matches = row_count(least.open)
