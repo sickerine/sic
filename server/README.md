@@ -255,7 +255,8 @@ for each processor and at least 10 (`QUICK`), however many clients ask, and up t
 | Rows with a word in some fields | 4 MiB | search at once | `MOST_KEPT` in [kept.blood](../index/kept.blood) |
 | Rows with a beginning of a word | 8 MiB in a segment | search at once | `MOST_HELD` in [postings.blood](../index/postings.blood) |
 | Lists of a large beginning, laid out once for all searches | 128 MiB, but at most 1/8 of `--max-indexing-memory`. Without room a search goes on by itself | server | `COMMONS` in [commons.blood](../index/commons.blood) |
-| Which documents a filter finds | 8 MB | search at once | `KEEP` in [find.blood](../filter/find.blood) |
+| Which documents a filter finds, if there are no words | 8 MB | search at once | `KEEP` in [find.blood](../filter/find.blood) |
+| Which documents a filter finds, for words | 64 MiB for all searches. Without room a search works them out again | server | `REMEMBERED` in [find.blood](../filter/find.blood) |
 | Tables to count facets | 4 bytes for each value of the fields asked for, **with no limit** | thread that counts | `Part.counts` in [facets.blood](../filter/facets.blood) |
 | A long question | 60 bytes for each list and 5.4 MB for blocks | search at once | `HELD` in [long.blood](../bm25/long.blood) |
 | Buffers left for the next search | 32 of each of two kinds, about 3 MB each, and no more than searches ran at once in the index | index | `MOST_SPARE`, `MOST_LINKED` and `MOST_OPENED` in [spare.blood](../index/spare.blood) |
