@@ -504,8 +504,9 @@ as long as `searchable` has `*`. All other updates write the document again, als
 After a start the first changes need the table of keys and the columns of their fields. Both are requested at once then, and
 not before, so a server without changes doesn't read them.
 
-A search holds a mapping of all files. Of the mappings that nobody holds anymore one is closed after each small commit, so that
-a commit doesn't have to wait for all of them.
+A search holds a mapping of all files, which the next one takes over: it maps only what's new. If there are more searches at once
+than mappings, one of them maps all files, and the others wait for that or for one that comes back. Of the mappings that nobody has
+used for 15 seconds one is closed after each small commit, so that a commit doesn't have to wait for all of them.
 
 Merging follows the same order of surviving documents as the stored records and
 embeddings. A segment can omit a field. When a segment contains deletions, only

@@ -1,8 +1,12 @@
 namespace sic.index
 
 // Each simultaneous reader uses one set of mappings. Idle sets go back in the pool. Those of an older generation wait
-// there, without the files that are gone, for a reader that maps what's new. Each commit lets go of one that nobody used, until
-// one is left. The mutex never covers opening, closing or reading files.
+// there, without the files that are gone, for a reader that maps what's new. Each commit lets go of one that nobody has used for
+// a while, until one is left. The mutex never covers opening, closing or reading files.
+
+/// For how many nanoseconds nobody should have used a set of mappings before it's closed. There can be many commits in a second, and
+/// what's closed after one is missing once as many search at the same moment again.
+const UNUSED: u64 = 15_000_000_000
 
 linear struct Pool {
     info: Manifest
@@ -73,6 +77,8 @@ pub linear struct Store {
     // What new columns take in memory, of this index and all others that share it.
     priv holding: Shared<Mutex<Holding>>
     priv commons: Shared<Mutex<Commons>>
+    // Held by the one reader that may map every file when no set is left.
+    priv maker: Shared<std.sync.Semaphore> = Shared.new(std.sync.Semaphore.new(1))
     // Whether small commits are left to the owner's log.
     logged: bool = false
     hints: Option<std.sync.Sink<Upcoming>> = .None
@@ -171,7 +177,7 @@ pub fn Store.open(dir: str) -> Store needs { std.sys.Fs } fails { Error } {
 
 /// Gives another worker a handle on the same index.
 pub fn Store.share(s: Store) -> Store {
-    Store { dir: s.dir.clone(), pool: s.pool.share(), writer: s.writer.share(), round: s.round.share(), meanwhile: s.meanwhile.share(), stops: s.stops.share(), holding: s.holding.share(), commons: s.commons.share(), logged: s.logged, hints: share_sink(s.hints), large_join: s.large_join, group_after: s.group_after }
+    Store { dir: s.dir.clone(), pool: s.pool.share(), writer: s.writer.share(), round: s.round.share(), meanwhile: s.meanwhile.share(), stops: s.stops.share(), holding: s.holding.share(), commons: s.commons.share(), maker: s.maker.share(), logged: s.logged, hints: share_sink(s.hints), large_join: s.large_join, group_after: s.group_after }
 }
 
 /// Gives the sole writer of a logged index a separate pool for a change of settings.
@@ -191,7 +197,7 @@ pub fn Store.separate(s: Store) -> Store {
 
 /// Releases this handle. Readers can finish on their own snapshots.
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
-    let Store { pool, writer, stops, round, meanwhile, holding, commons, hints, .. } = move s
+    let Store { pool, writer, stops, round, meanwhile, holding, commons, maker, hints, .. } = move s
     drop_sink(move hints)
     release(move pool)
     Shared.release_mutex(move writer)
@@ -200,6 +206,7 @@ pub fn Store.close(move s: Store) needs { std.sys.Fs } {
     Shared.release_atomic(move stops)
     Shared.release_mutex(move holding)
     Commons.release(move commons)
+    Shared.release(move maker)
 }
 
 /// Requests cancellation of a write in progress. A later write starts at the new counter.
@@ -210,7 +217,8 @@ pub fn Store.stop(s: Store) {
 fn Store.stopped(s: Store) -> u64 { Shared.with(s.stops) { word => word.load(.Acquire) } }
 
 fn Store.acquire(s: Store, reading: bool = false) -> Generation needs { std.sys.Fs } fails { Error } {
-    let state = s.mapped()?
+    let state = s.mapped(reading)?
+    state.used = std.perf.now_ns()
     if !reading {
         if std.mem.replace(mut state.full, .None) is .Some(full) {
             Shared.with(full) { m => for i in 0..m.pieces.len() { state.info.pieces[i].dead = m.pieces[i].dead.clone() } }
@@ -221,19 +229,27 @@ fn Store.acquire(s: Store, reading: bool = false) -> Generation needs { std.sys.
     state
 }
 
-priv fn Store.mapped(s: Store) -> Generation needs { std.sys.Fs } fails { Error } {
+// While a file is mapped or its pages are found, all other threads that do the same wait. So to map every file takes many readers at
+// once longer than one after the other, and mostly a set comes back before that: only one does it, and the others look for a set again
+// each millisecond. The writer never waits, for readers could take each set that comes back before it does.
+priv fn Store.mapped(s: Store, reading: bool) -> Generation needs { std.sys.Fs } fails { Error } {
+    let makes = false
+    defer if makes { s.maker.with { m => m.release(1) } }
     loop {
-        let pick: Result<Generation, (Generation, Manifest, Vec<Checked>, Option<Shared<Manifest>>)> = Shared.with_mutex(s.pool) { mut p =>
-            let full = p.share_rows()
+        let pick: Option<Result<Generation, (Generation, Manifest, Vec<Checked>, Option<Shared<Manifest>>)>> = Shared.with_mutex(s.pool) { mut p =>
             match try p.idle.pop_linear() {
-                .Ok(state) => { release_rows(std.mem.replace(mut state.full, move full)); .Ok(move state) },
-                .Err(_) => {
-                    let older = match try p.old.pop_linear() { .Ok(g) => move g, .Err(_) => Generation.none(s.dir) }
-                    .Err((move older, p.info.clone(), share_checked(p.checked), move full))
-                }
+                .Ok(state) => { release_rows(std.mem.replace(mut state.full, p.share_rows())); .Some(.Ok(move state)) },
+                .Err(_) => match try p.old.pop_linear() {
+                    .Ok(older) => .Some(.Err((move older, p.info.clone(), share_checked(p.checked), p.share_rows()))),
+                    .Err(_) => if makes || !reading { .Some(.Err((Generation.none(s.dir), p.info.clone(), share_checked(p.checked), p.share_rows()))) } else { .None },
+                },
             }
         }
-        match move pick {
+        let .Some(found) = move pick else {
+            makes = s.maker.with { m => m.acquire_timeout(1, std.time.millis(1)) }
+            continue
+        }
+        match move found {
             .Ok(state) => return move state,
             .Err((older, info, checked, full)) => {
                 defer close_checked(move checked)
