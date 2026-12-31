@@ -410,15 +410,16 @@ are set. The segment's block checksums cover the whole attachment.
 
 ### Lists of near words
 
-A segment with at least 32,768 rows may have a `\0close` attachment. It says
-in which rows two very common words come near each other, in either order and
-in one field, so `NEAR` between them finds and counts its rows without
-positions. A missing pair says nothing. Ordered `NEAR`, a word next to itself,
-prefixes and chosen fields still use positions.
+A segment with at least 32,768 rows and 64 times as many words of text may
+have a `\0close` attachment. It says in which rows two very common words come
+near each other, in either order and in one field, so `NEAR` between them
+finds and counts its rows without positions. A missing pair says nothing.
+Ordered `NEAR`, a word next to itself, prefixes and chosen fields still use
+positions.
 
 The writer takes up to five of the most frequent words that are in at least an
-eighth of the rows, and lists each pair of them. The seven lists have the rows
-by the least distance between the two words: 1, 2, up to 3, 4, 5 or 6, 7 to
+eighth of the rows, and lists each pair of them. The eight lists have the rows
+by the least distance between the two words: 1, 2, up to 3, 4, 5, 6, 7 to
 11, and 12 to 16. The third one repeats the rows of the first two. `NEAR/2`
 allows two words between, which is a distance of 3, so it takes only that
 list. A distance between two of these limits needs positions, but only in the
@@ -439,11 +440,11 @@ those inputs. The rows of other inputs are read from the joined positions.
 Later deletions leave the lists alone. Readers apply the mask of live rows.
 
 All numbers are little-endian. Each stretch of 65,536 rows has the first rows
-of its blocks as u16s, then for each pair the seven lists and after them the
+of its blocks as u16s, then for each pair the eight lists and after them the
 codes, by limit and then by block. A list with fewer than 4,096 rows has them
 as u16s, others are a bitmap of 8,192 bytes. The table behind the stretches has
 for each a u64 offset, the number of blocks as a u32, and for each pair a u32
-offset from the start of the stretch and the seven row counts as u32s. Then come
+offset from the start of the stretch and the eight row counts as u32s. Then come
 two u64 word list offsets for each pair, and the footer: the table's offset as
 a u64, the average length as an f32, and the number of pairs, the number of
 stretches and version 1 as u32s.
