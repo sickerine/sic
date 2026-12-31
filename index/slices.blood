@@ -1,0 +1,197 @@
+namespace sic.index
+
+// Several indexes that were filled apart from each other become one without their documents being read again. What a file says of
+// the whole index has to be settled before the first document: every slice begins as a copy of the same index, whose settings, fields
+// and model it keeps, and gives its files and its documents numbers that no other slice has.
+
+/// How many files a slice may make for each number that it leaves to its documents.
+priv const FILES_EACH: u64 = 256
+
+/// Takes the documents out of the index in `dir`, which nobody has open, and numbers those that come from `row` on.
+pub fn begin_slice(dir: str, row: u64) needs { std.sys.Fs } fails { Error } {
+    if row >= END_DOC { fail Error { code: "internal", message: "An index has no document number $row." } }
+    let m = Manifest.read(dir)?
+    for w in m.settings.vector_writers()? {
+        if w.compact && m.table_of(w.name) is .None { fail Error { code: "internal", message: "The snapshot has no vector of the built-in embedder `${w.name}`, so each slice would make a table of its own to find vectors by. ${another_sample(w.name)}" } }
+    }
+    let model = m.latest_model()
+    m.pieces = []
+    m.bits = .None
+    m.learned = 0
+    m.assets.retain { a => a.owner is .None && (a.name is .Some(_) || a.id == model) }
+    m.counts = Vec.filled<u64>(m.names.len(), 0)
+    m.docs = 0
+    m.free = row
+    m.next += row * FILES_EACH
+    m.generation += 1
+    if m.save(dir, true)? is .Some(e) { fail e }
+}
+
+/// Makes one index in `dir` of these, which stay as they are. Nobody has them open, and all is in their files. If several have the same
+/// document, only the one in the last of them is taken. Says how many were left out for that.
+pub fn join_slices(dir: str, parts: [str]) -> u64 needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.make_dir_all(dir) catch { e => fail io(e) }
+    let all = Manifest.read(parts[0])?
+    all.learned = 0
+    for p in all.pieces { take_file(segment_path(parts[0], p.id), segment_path(dir, p.id))? }
+    for a in all.assets { take_file(asset_path(parts[0], a.id), asset_path(dir, a.id))? }
+    let shared = [a.id for a in all.assets if a.is_model()]
+    let ends: Vec<u64> = [all.pieces.len()]
+    let fields = Fields.new(all.names)
+    for part in parts[1..] {
+        let m = Manifest.read(part)?
+        if m.primary != all.primary || m.settings != all.settings { fail unlike_slice("${parts[0]} and $part have different settings or primary keys") }
+        let changed: Vec<u16> = []
+        for i in 0..m.names.len() {
+            let name = m.names[i]
+            let id = fields.id(mut all, name)?.to_u64()
+            // Segments only have the numbers of fields that are searched or have a column.
+            if id != i && (m.settings.priority(name) != std.u64.MAX || m.settings.column(name)) {
+                changed.push(i.to_u16())
+                changed.push(id.to_u16())
+            }
+            all.counts[id] += m.counts[i]
+        }
+        if !changed.is_empty() {
+            complete(mut changed)
+            // In every document the first of the searched fields has to come first, or its words would be missed.
+            let (some, others) = (all.settings.search_order(all.names).0, m.settings.search_order(m.names).0)
+            if !some.is_empty() && !others.is_empty() {
+                let (first, other) = (all.names[some[0].to_u64()].clone(), m.names[others[0].to_u64()].clone())
+                if first != other && m.names.contains(first) {
+                    fail Error { code: "internal", message: "These can't become one index: the first searched field is `$first`, but `$other` in $part. Begin all slices with one snapshot of documents that have `$first`." }
+                }
+            }
+            if m.assets.any({ a => a.is_columns() }) {
+                fail Error { code: "internal", message: "These can't become one index: $part has got other new fields than those before it, and some of its documents were changed in part. Load their final versions, or begin all slices with one snapshot of documents that have all fields that are searched, filtered or sorted by." }
+            }
+        }
+        let next = 0u64
+        for p in all.pieces { next = std.num.max(next, p.last.to_u64() + 1) }
+        for p in m.pieces {
+            if p.first.to_u64() < next { fail unlike_slice("the documents in $part have numbers below $next, which those before it have") }
+            if all.pieces.any({ x => x.id == p.id }) { fail unlike_slice("$part and one before it have a file ${p.id}") }
+            take_file(segment_path(part, p.id), segment_path(dir, p.id))?
+        }
+        for a in m.assets {
+            if a.owner is .None && a.name is .Some(name) && all.table_of(name) is .Some(id) && id != a.id {
+                fail Error { code: "internal", message: "These can't become one index: $part and one before it have different tables to find the vectors of `$name` by. ${another_sample(name)}" }
+            }
+            if all.assets.find_index({ x => x.id == a.id }) is .Some(i) {
+                if all.assets[i].hash != a.hash { fail unlike_slice("$part and one before it have a file ${a.id}") }
+                continue
+            }
+            take_file(asset_path(part, a.id), asset_path(dir, a.id))?
+            all.assets.push(a.clone())
+        }
+        shared.retain { id => m.assets.any({ a => a.id == id }) }
+        for p in m.pieces {
+            let x = p.clone()
+            x.renumbered = both(p.renumbered, changed)
+            all.pieces.push(move x)
+        }
+        all.docs += m.docs
+        // New documents come after all others, as if they had been loaded in one go. Numbers left over before stay unused.
+        all.free = m.free
+        all.next = std.num.max(all.next, m.next)
+        all.generation = std.num.max(all.generation, m.generation)
+        ends.push(all.pieces.len())
+    }
+    // New documents get the last model, which has to be the one that all slices began with.
+    let usual: Vec<Asset> = [a.clone() for a in all.assets if shared.contains(a.id)]
+    all.assets.retain { a => !shared.contains(a.id) }
+    for a in usual { all.assets.push(a.clone()) }
+    all.trained_for = std.num.max(all.trained_for, all.docs)
+    all.generation += 1
+    all.bits = .None
+    let st = Generation.open(dir, move all)?
+    defer Generation.close(move st)
+    let gone = st.leave_out_older(ends)?
+    if st.info.save(dir, true)? is .Some(e) { fail e }
+    gone
+}
+
+// Removes the documents of each slice that a later one has too.
+priv fn Generation.leave_out_older(mut st: Generation, ends: [u64]) -> u64 fails { Error } {
+    let gone = 0u64
+    let all = st.info.pieces.len()
+    if repeated_keys([st.segment(i) for i in 0..all]) is .Some(keys) {
+        for key in keys {
+            let last = all - 1
+            while last > 0 && st.segment(last).lookup(key) is .None { last -= 1 }
+            gone += st.leave_out(key, last)?
+        }
+        return gone
+    }
+    // Other keys are looked up one by one.
+    for k in 1..ends.len() {
+        for i in ends[k - 1]..ends[k] {
+            for local in 0..st.info.pieces[i].docs { if st.segment(i).alive(local) { gone += st.leave_out(st.segment(i).key(local), ends[k - 1])? } }
+        }
+    }
+    gone
+}
+
+// Removes a document from the segments before this one.
+priv fn Generation.leave_out(mut st: Generation, key: str, before: u64) -> u64 fails { Error } {
+    let gone = 0u64
+    for piece in 0..before {
+        let .Some(local) = st.segment(piece).lookup(key) else { continue }
+        let p = Place { piece, local }
+        st.info.free = std.num.min(st.info.free, st.segment(piece).global(local).to_u64())
+        let names = st.names(p, Fields.new(st.info.names))?
+        st.retire(p, .Some(names), true)
+        st.info.docs -= 1
+        gone += 1
+    }
+    gone
+}
+
+// Completes the pairs of a part's number and the index's, so that no two fields get one number: where only one side has a number, the
+// other gets one that's left over.
+priv fn complete(mut pairs: Vec<u16>) {
+    for i in 0..pairs.len() / 2 {
+        let start = pairs[2 * i]
+        let given = false
+        for k in 0..pairs.len() / 2 { if pairs[2 * k + 1] == start { given = true } }
+        if given { continue }
+        let end = start
+        loop {
+            let next = renumbered(pairs, end)
+            if next == end { break }
+            end = next
+        }
+        pairs.push(end)
+        pairs.push(start)
+    }
+}
+
+// What a file's numbers become if these pairs come first and those after them.
+priv fn both(one: [u16], two: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for pairs in [one, two] {
+        for i in 0..pairs.len / 2 {
+            let k = pairs[2 * i]
+            let to = renumbered(two, renumbered(one, k))
+            if to != k && renumbered(out, k) == k { out.push(k); out.push(to) }
+        }
+    }
+    out
+}
+
+/// The number of the table of centers that all vectors of a built-in embedder are found by.
+priv fn Manifest.table_of(m: Manifest, embedder: str) -> Option<u64> {
+    for a in m.assets { if a.owner is .None && a.name is .Some(n) && n == embedder { return .Some(a.id) } }
+    .None
+}
+
+priv fn another_sample(embedder: str) -> str { "Begin all slices with one snapshot whose documents have vectors of `$embedder`, best 100,000 or more." }
+
+priv fn unlike_slice(why: str) -> Error { Error { code: "internal", message: "These can't become one index: $why. Begin all of them with the same snapshot and with numbers that leave room for the documents of the one before." } }
+
+// Files never change, so a second name is enough, and what's there twice takes no room. Not every disk can do that, and none for
+// another.
+priv fn take_file(from: str, to: str) needs { std.sys.Fs } fails { Error } {
+    if (try std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))).is_ok() { return }
+    let _ = std.sys.Fs.copy_file(from, to) catch { e => fail io(e) }
+}
