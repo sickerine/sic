@@ -239,6 +239,8 @@ only the points that weren't there for the one before, of the others all. A poin
 - A search can give missing or garbled documents without an error if a file was damaged on disk and sic hasn't checked it yet.
 - A nested Boolean `NEAR` can still run out of memory if an inner expression has many matching pairs in one document.
 - A search by meaning with a built-in model shows nothing new after its first 200 hits: later pages repeat papers from earlier ones.
+- A search pasted from Embase lets one more word stand between the words of `NEAR/n` and `NEXT/n` than Embase does, so `NEAR/1` also finds words with one between them.
+- Of 200 published searches from other databases 177 run as they stand, but most don't mean quite the same here: headings such as MeSH are looked for as words in the text, and limits sic doesn't know are left out, sometimes with a `NOT` in front. A note in the reply names nearly all of it.
 - If a search runs out of time (`searchCutoffMs`), a hit with a higher score can very rarely stand behind one with a lower score.
 - If the disk refuses to save an upload while a snapshot or dump is being made, the backup can still contain that upload, although its sender was told that it failed.
 - On a full disk, a power cut in the same moment can, very rarely, lose an accepted change. The cause is known, and a mend is being tested.

@@ -123,7 +123,7 @@ Give a search `boolean` in place of `q`, and it takes brackets, phrases, wildcar
 ```
 
 - **The total is always complete**, however many match.
-- **It reads searches from other databases** as they stand: Ovid, PubMed, Embase, Scopus, Web of Science, EBSCO, the Cochrane Library and the ACM Digital Library.
+- **It reads searches from other databases** as they stand: Ovid, PubMed, Embase, Scopus, Web of Science, EBSCO, the Cochrane Library and the ACM Digital Library. Headings become words, and a note says what was changed or left out.
 
 <!-- few_boolean -->
 | 10.3 million papers | Elasticsearch | sic | sic is |
