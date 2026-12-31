@@ -1,0 +1,144 @@
+namespace sic.bm25
+
+// A second look at the best hits of a question. How often its words are in a record says nothing about where they are, so for these
+// few records the places of the words are read from their lists.
+
+/// What's added to a score: these parts of each word's weight if the record has it and if its first field has it, and this part of
+/// what two words weigh that follow each other as in the question.
+priv const THERE: f32 = 0.2
+priv const FIRST: f32 = 0.4
+priv const FOLLOW: f32 = 0.2
+/// Two words follow each other with at most one word between them.
+priv const STEP: u32 = 2
+/// Of a longer question only so many words are looked at.
+priv const WORDS_AGAIN: u64 = 64
+
+/// One word of a question in a segment.
+priv struct Seen { set: sic.index.Union, places: sic.index.Places, there: bool }
+
+/// Adds to the scores of these hits what the places of the question's words say, and puts them into their new order. `first` has the fields
+/// that count most, or none if all count alike.
+pub fn Cache.look_again(c: Cache, s: sic.index.Snapshot, q: Question, first: [u16], parts: u64, mut hits: Vec<Hit>) needs { std.sys.Fs } {
+    if hits.is_empty() { return }
+    let held = c.pin(s)
+    defer Slots.close(move held)
+    let groups = held.groups(s, q)
+    let n = std.num.min(groups.len(), WORDS_AGAIN)
+    let weights = held.weights(s, q, groups, n)
+    let pairs = if parts & 4 != 0 { q.pairs(n) } else { [] }
+    let (base, title) = (if parts & 1 != 0 { THERE } else { 0.0f32 }, if parts & 2 != 0 { FIRST } else { 0.0f32 })
+    // By segment and row, so that every list is read from its beginning to its end.
+    let order: Vec<(u64, u32, u64)> = []
+    for i in 0..hits.len() { if s.row(hits[i].doc) is .Some((piece, row)) { order.push((piece, row, i)) } }
+    order.sort_unstable()
+    let (words, rows, marks, met): (Vec<Seen>, Vec<u32>, Vec<u64>, Vec<(u64, u32)>) = ([], [], [], [])
+    let at = 0u64
+    while at < order.len() {
+        let piece = order[at].0
+        let part = s.segment(piece)
+        let end = at
+        while end < order.len() && order[end].0 == piece { end += 1 }
+        words.clear()
+        for j in 0..n {
+            let set = sic.index.Union.new()
+            for w in groups.of(j) { if part.rows(w) is .Some(r) { set.add(r) } }
+            set.ready(part)
+            words.push(Seen { there: set.len() > 0, set, places: sic.index.Places.new() })
+        }
+        if s.missed() || words.any({ w => w.there && w.set.absent(part) }) { s.want_again(piece, order[at..end], mut words) }
+        let columns = part.columns_of(first)
+        while at < end {
+            // Lists are read a stretch at a time.
+            let from = order[at].1 & 0xffff_0000
+            let stop = at
+            rows.clear()
+            while stop < end && order[stop].1 & 0xffff_0000 == from { rows.push(order[stop].1); stop += 1 }
+            for w in mut words { if w.there { w.set.open_places(part, from, rows, mut w.places) } }
+            for k in at..stop {
+                let row = order[k].1
+                let (low, high) = if columns is .Some((a, b)) { part.columns_range(row, a, b, std.u32.MAX) } else { (0u32, 0u32) }
+                marks.clear()
+                let more = 0.0f32
+                for j in 0..n {
+                    if !words[j].there { continue }
+                    words[j].places.look(part, row)
+                    let here: [u32] = words[j].places.here
+                    if here.is_empty() { continue }
+                    let in_first = if parts & 2 == 0 { false } else if columns is .Some(_) { here.any({ p => p >= low && p < high }) }
+                        else { !first.is_empty() && here.any({ p => first.contains(part.field_at(row, p).0) }) }
+                    more += weights[j] * (if in_first { base + title } else { base })
+                    if !pairs.is_empty() { for p in here { marks.push((p.to_u64() << 32) | j) } }
+                }
+                if !pairs.is_empty() {
+                    marks.sort_unstable()
+                    more += FOLLOW * followed(part, row, marks, pairs, weights, mut met)
+                }
+                hits[order[k].2].score += more
+            }
+            at = stop
+        }
+    }
+    hits.sort_unstable_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.doc.cmp(b.doc) } }
+}
+
+/// What the pairs of the question come to in a row, whose words are given in the order of their places.
+priv fn followed(part: sic.index.Segment, row: u32, marks: [u64], pairs: [u64], weights: [f32], mut met: Vec<(u64, u32)>) -> f32 {
+    met.clear()
+    let bounds = (0u32, 0u32)
+    for i in 1..marks.len {
+        let (a, b) = (marks[i - 1], marks[i])
+        let (p, q) = ((a >> 32).to_u32(), (b >> 32).to_u32())
+        if q - p > STEP || q == p { continue }
+        let pair = ((a & 0xffff_ffff) << 32) | (b & 0xffff_ffff)
+        if !pairs.contains(pair) { continue }
+        if p < bounds.0 || p >= bounds.1 { bounds = part.field_bounds(row, p) }
+        if q >= bounds.1 { continue }
+        if met.position({ m => m.0 == pair }) is .Some(k) { met[k].1 += 1 } else { met.push((pair, 1)) }
+    }
+    let sum = 0.0f32
+    for (pair, count) in met {
+        let n = count.to_f32()
+        sum += n / (n + sic.index.K1) * (weights[pair >> 32] + weights[pair & 0xffff_ffff]) / 2.0
+    }
+    sum
+}
+
+/// Asks the disk at once for all places that will be read of a segment.
+priv fn sic.index.Snapshot.want_again(s: sic.index.Snapshot, piece: u64, order: [(u64, u32, u64)], mut words: Vec<Seen>) needs { std.sys.Fs } {
+    let (part, wanted, rows, at) = (s.segment(piece), sic.index.Wanted.new(), Vec.new<u32>(), 0u64)
+    while at < order.len {
+        let from = order[at].1 & 0xffff_0000
+        rows.clear()
+        while at < order.len && order[at].1 & 0xffff_0000 == from { rows.push(order[at].1); at += 1 }
+        for w in mut words { if w.there { w.set.want(part, from, rows, mut wanted) } }
+        wanted.lengths(rows)
+    }
+    for w in mut words { w.set.rewind() }
+    s.fetch(piece, mut wanted)
+}
+
+/// The weights that the first `n` words of a question have in its scores.
+priv fn Slots.weights(held: Slots, s: sic.index.Snapshot, q: Question, groups: Groups, n: u64) -> Vec<f32> {
+    let (filled, df, list) = (0u64, Vec.filled<u64>(n, 0), Posting {})
+    let roots = q.words.keys_view()
+    for i in 0..s.segments() {
+        let part = s.segment(i)
+        filled += Table.of(part).live(part).1
+        for j in 0..n {
+            list.open(part, groups.of(j))
+            df[j] += held.frequency(i, part, roots[j], list)
+        }
+    }
+    [if df[j] == 0 { 0.0f32 } else { q.times[j].to_f32() * term_weight(std.num.min(df[j], filled).to_u32(), filled.to_u32()) } for j in 0..n]
+}
+
+/// The pairs of different words that follow each other in the question, the first one's number above the second's.
+priv fn Question.pairs(q: Question, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 1..q.order.len() {
+        let (a, b) = (q.order[i - 1].to_u64(), q.order[i].to_u64())
+        let pair = (a << 32) | b
+        if a != b && a < n && b < n && !out.contains(pair) { out.push(pair) }
+    }
+    out
+}
