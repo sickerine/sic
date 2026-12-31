@@ -96,6 +96,30 @@ Send a day's changes in one upload if they fit. Updating 100,000 of 10.3 million
 
 The default limit is **100 MB (100,000,000 bytes) per request after unpacking**. For a larger file, send smaller batches to the same index. Keep whole records together. Give each JSON batch its own brackets and each CSV batch its header. Once an upload's task succeeds, send the next batch. Merging can continue in the meantime.
 
+## Loading with several servers
+
+A very large set can be loaded in slices, each by a server of its own, also on other computers. In the end one server starts from their folders. It doesn't read the documents again and needs no more room on the disk.
+
+First load a small sample with the settings you want, and [make a snapshot](https://www.meilisearch.com/docs/reference/api/snapshots). Take the sample from the whole set, so that it has every field and sic learns from all kinds of documents how to pack them. Each server then starts from that snapshot, without the sample's documents:
+
+```sh
+./sic --db-path slice0 --import-snapshot sample.snapshot --slice-from 0
+./sic --db-path slice1 --import-snapshot sample.snapshot --slice-from 8000000
+```
+
+`--slice-from` is the number of the slice's first document. Leave each slice room for at least as many documents as it gets: numbers that nobody uses cost next to nothing. Upload each server's documents, wait until its tasks are done, and stop it. Then name all folders in the order of their numbers:
+
+```sh
+./sic --db-path data --import-slices slice0,slice1
+```
+
+On later starts, leave out `--import-slices`. If this one is cut short, run it again: the slices' folders stay whole until you delete them. On one disk their files only get a second name. From another disk they're copied.
+
+- It answers right away, and joins the slices' many segments in the background.
+- **Equal results** are in the order of the slices, as if one server had got all documents in that order. If several slices have the same document, the one in the last of them counts, and it also takes its place there. In a single load it would keep the place of the first.
+- Settings, API keys and all else come from the first folder. The tasks of the slices are left out.
+- sic refuses folders that don't fit together: with other settings, numbers that overlap, tasks that aren't done, or different new fields that the sample didn't have.
+
 ## Docker
 
 ```sh
@@ -119,6 +143,8 @@ messages and the exit codes. `--help` lists what each option does. These are dif
 | `--ssl-auth-path`, `--ssl-require-auth` | sic can't check who a client is by its certificate, and refuses to start with them |
 | `--s3-…`, `--experimental-s3-…` | aren't there yet, and sic refuses to start with them |
 | `ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` | do nothing yet: sic asks other servers directly, such as those of embedders and webhooks |
+
+`--slice-from` and `--import-slices` are sic's own, see [above](#loading-with-several-servers).
 
 What does nothing is named at the start if it was given, except `--no-analytics`, and so is every variable that begins with
 `MEILI_` and isn't known. [options.blood](options.blood) has them all,
