@@ -12,9 +12,10 @@ work() {
 # Built here, so that it's for exactly this processor.
 (cd storm && RUSTFLAGS="-C target-cpu=native" timeout 20m cargo build -q --release --offline -p seekstorm_server) && cp target/release/seekstorm_server programs/ && rm -rf target cargo \
   && timeout 10m sh sic/bench/bm25/build.sh $PWD/split && cp split/lucene programs/words && cp storm/seekstorm/benches/test_data/search-benchmark-game-queries.txt programs/their-questions.txt \
-  || { echo "NOT BUILT"; return 1; }
+  || { echo "WRONG: NOT BUILT"; return 1; }
   python3 "$BATCH/lib/seekstorm.py" run $JOB.json work ${TURNS:-5} 3 ${MINUTES:-165} "$OPENALEX"/*.ndjson.*
   local s=$?
+  [ -s $JOB.json ] || { echo "WRONG: it ended before there was a result, see above"; return 1; }
   python3 "$BATCH/lib/seekstorm.py" show $JOB.json || return
   return $s
 }

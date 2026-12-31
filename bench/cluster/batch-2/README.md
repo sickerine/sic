@@ -34,7 +34,7 @@ Tried on a PC, six of the cases in one job, with 3,000 papers, 6 processors, 2 G
 
 `capacity-1.sh` as it is, with 100,000 papers, one turn, 3 processors for the servers, 2 GB and nightly.30: ends with `RIGHT`, all nine rows there. Million instructions for an answer at the highest rate held (typos, exact, usual): sic 6, 1, 7; Elasticsearch 37, 17, 42; Meilisearch 31, 5, 33. sic and Meilisearch counted the same for all 100 questions in each kind, sic and Elasticsearch for 65 (typos) and 89 (exact), since they split words and forgive mistakes differently. The rates of that PC say nothing about the cluster.
 
-**Not to be sent yet: `seekstorm.sh`,** which hasn't been tried as it is.
+**Not to be sent yet: `seekstorm.sh`.** Tried as it is with 20,000 papers, it builds and runs, but SeekStorm counts one paper more than sic for one word of 200 (671 and 670), and the reason isn't known yet.
 
 ## What would make us stop early
 - **`NOT FINISHED IN THE TIME` is a result,** not a fault: an engine was too slow for the case. Likely with one paper at a time.
