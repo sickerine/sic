@@ -14,25 +14,36 @@ fn write_bits(bits: [u64], mut out: std.bytes.Bytes) {
     for word in bits { out.push_u64_le(word) }
 }
 
-priv fn pack_page(bits: [u64], mut low: std.bytes.Bytes, mut packed: std.bytes.Bytes, mut out: std.bytes.Bytes) -> u64 {
+priv const FEW_LOW: u64 = 512
+
+/// Adds up to 65,536 rows as low numbers, bits or packed gaps, whichever is smallest, and says which of 0, 1 and 2 it was. If the first of
+/// very many rows show that gaps take much more than bits, the others aren't tried. `total` has to be how many rows there are.
+fn pack_page(bits: [u64], total: u64, mut low: std.bytes.Bytes, mut packed: std.bytes.Bytes, mut out: std.bytes.Bytes) -> u64 {
     let raw = bits.len() * 8
     let gaps: [u32; 128] = [0; 128]
     let count = 0u64
     let prior = 0u64
+    // Low numbers take 16 bits each. So many gaps can't all be that wide, since together they aren't more than 65,536.
+    let few = total < FEW_LOW
+    let sparse = total * 4 < bits.len()
     low.clear()
     packed.clear()
-    for j in 0..bits.len() {
+    let next = 0u64
+    while count < total {
+        if sparse && next + 4 <= bits.len() && bits[next] | bits[next + 1] | bits[next + 2] | bits[next + 3] == 0 { next += 4; continue }
+        let j = next
+        next += 1
         let group = bits[j]
         while group != 0 {
             let pos = (j << 6) + group.trailing_zeros()
             group &= group - 1
             gaps[count & 127] = (pos - prior).to_u32()
-            if count * 2 < raw { low.push_u16_le(pos.to_u16()) }
+            if few && count * 2 < raw { low.push_u16_le(pos.to_u16()) }
             prior = pos + 1
             count += 1
             if count & 127 == 0 {
                 store_steps(gaps, mut packed)
-                if count * 2 >= raw && packed.len() + 2 >= raw {
+                if packed.len() + 2 >= raw && (!few || count * 2 >= raw) || count == FEW_LOW && packed.len() * total / FEW_LOW > raw + raw / 2 {
                     write_bits(bits, mut out)
                     return 1
                 }
@@ -41,11 +52,11 @@ priv fn pack_page(bits: [u64], mut low: std.bytes.Bytes, mut packed: std.bytes.B
     }
     let tail = count & 127
     if tail != 0 { store_steps(gaps[..tail], mut packed) }
-    if raw <= std.num.min(count * 2, packed.len() + 2) {
+    if raw <= packed.len() + 2 && (!few || raw <= count * 2) {
         write_bits(bits, mut out)
         return 1
     }
-    if count * 2 <= packed.len() + 2 {
+    if few && count * 2 <= packed.len() + 2 {
         out.push_bytes(low)
         return 0
     }
@@ -66,7 +77,9 @@ priv fn by_page(bits: [u64], limit: u64, mut out: std.bytes.Bytes) -> bool {
     for page in 0..pages {
         let first = page << 10
         let end = std.num.min(bits.len(), first + 1024)
-        let kind = pack_page(bits[first..end], mut low, mut packed, mut out)
+        let total = 0u64
+        for group in bits[first..end] { total += group.popcount() }
+        let kind = pack_page(bits[first..end], total, mut low, mut packed, mut out)
         if out.len() - at >= limit {
             out.resize(at, 0)
             return false
@@ -121,20 +134,20 @@ fn check_plane(bytes: [u8], code: u64, rows: u64, limit: u64) -> u64 fails { Err
         let next = base + if mixed { marker & PAGE_END } else { 2 * marker }
         let size = std.num.min(65536, rows - (page << 16))
         if next < pos || next > limit { fail damaged("prefix page ends") }
-        if !mixed || marker >> 30 == 0 {
-            if (next - pos) % 2 != 0 || next - pos > size * 2 { fail damaged("prefix page length") }
-        } else if marker >> 30 == 1 {
-            if next - pos != plane_size(size) { fail damaged("prefix dense page") }
-        } else if marker >> 30 != 2 || next - pos < 3 || next - pos > plane_size(size) {
-            fail damaged("prefix gaps")
-        }
+        if !page_fits(if mixed { marker >> 30 } else { 0 }, next - pos, size) { fail damaged("prefix page length") }
         pos = next
     }
     pos
 }
 
-priv fn dense_groups(s: Segment, at: u64, base: u64, lo: u64, hi: u64, emit: (u64, u64) -> bool) -> bool {
-    let bytes = s.words()
+/// Whether a page of so many rows can take so many bytes, see `pack_page`.
+fn page_fits(kind: u64, bytes: u64, rows: u64) -> bool {
+    if kind == 0 { bytes % 2 == 0 && bytes <= rows * 2 }
+    else if kind == 1 { bytes == plane_size(rows) }
+    else { kind == 2 && bytes >= 3 && bytes <= plane_size(rows) }
+}
+
+priv fn dense_groups(s: Segment, bytes: [u8], at: u64, base: u64, lo: u64, hi: u64, emit: (u64, u64) -> bool) -> bool {
     for i in (lo >> 6)..((hi + 63) >> 6) {
         let bits = std.bytes.load_u64_le(bytes, at + (i - base) * 8)
         if s.has_deletions() { bits &= ~s.removed().word(i) }
@@ -147,27 +160,63 @@ priv fn dense_groups(s: Segment, at: u64, base: u64, lo: u64, hi: u64, emit: (u6
 }
 
 // Check block widths here so opening a store reads only the page ends.
-priv fn gap_groups(s: Segment, first: u64, end: u64, row: u64, lo: u64, hi: u64, emit: (u64, u64) -> bool) -> bool {
-    let bytes = s.words()
-    let gaps: [u32; 128] = [0; 128]
-    let left = 1 + std.bytes.load_u16_le(bytes, first).to_u64()
-    let at = first + 2
-    let doc = row
+priv fn gap_groups(s: Segment, bytes: [u8], first: u64, end: u64, row: u64, lo: u64, hi: u64, emit: (u64, u64) -> bool) -> bool {
+    let rows: [u32; 128] = [0; 128]
+    let g = Gaps.new(bytes, first, end)
     let limit = std.num.min(row + 65536, hi)
-    while left > 0 {
-        let n = std.num.min(left, 128)
-        if at >= end || bytes[at] > 16 { return false }
-        let block = at
-        skip_steps(bytes, mut at, n)
-        if at > end { return false }
-        read_range(bytes, block, n, 0, n, mut gaps)
+    while g.left > 0 {
+        let n = g.next(bytes, mut rows)
+        if n == 0 { return false }
         for i in 0..n {
-            doc += gaps[i].to_u64()
+            let doc = row + rows[i].to_u64()
             if doc >= limit { return false }
             if doc >= lo && s.alive(doc.to_u32()) && emit(doc, 1) { return true }
-            doc += 1
         }
-        left -= n
+    }
+    false
+}
+
+/// Goes through the packed gaps of a page.
+struct Gaps { at: u64, end: u64, left: u64, row: u32 = 0 }
+
+fn Gaps.new(bytes: [u8], at: u64, end: u64) -> Gaps { Gaps { at: at + 2, end, left: 1 + std.bytes.load_u16_le(bytes, at).to_u64() } }
+
+/// The next rows from the start of the page, and how many these are. None if the file is damaged.
+fn Gaps.next(mut g: Gaps, bytes: [u8], mut rows: [u32; 128]) -> u64 {
+    let n = std.num.min(g.left, 128)
+    if n == 0 || g.at >= g.end || bytes[g.at] > 16 { return 0 }
+    let block = g.at
+    skip_steps(bytes, mut g.at, n)
+    if g.at > g.end { return 0 }
+    read_range(bytes, block, n, 0, n, mut rows)
+    for i in 0..n {
+        g.row += rows[i]
+        rows[i] = g.row
+        g.row += 1
+    }
+    g.left -= n
+    n
+}
+
+/// The live rows among those of a page, which begins with `row` and lies at `at` until `end`. They come as the bits of 64 rows from a
+/// row on, or one row at a time. Stops if `emit` returns true.
+fn page_groups(s: Segment, bytes: [u8], kind: u64, at: u64, end: u64, row: u64, lo: u64, hi: u64, emit: (u64, u64) -> bool) -> bool {
+    if kind == 1 { return dense_groups(s, bytes, at, row >> 6, std.num.max(row, lo), std.num.min(row + 65536, hi), emit) }
+    if kind == 2 { return gap_groups(s, bytes, at, end, row, lo, hi, emit) }
+    let first = 0u64
+    let stop = (end - at) >> 1
+    if row < lo {
+        let right = stop
+        let target = (lo & 65535).to_u16()
+        while right > first + 16 {
+            let mid = (first + right) >> 1
+            if std.bytes.load_u16_le(bytes, at + mid * 2) < target { first = mid + 1 } else { right = mid }
+        }
+    }
+    for i in first..stop {
+        let doc = row | std.bytes.load_u16_le(bytes, at + i * 2).to_u64()
+        if doc >= hi { break }
+        if doc >= lo && s.alive(doc.to_u32()) && emit(doc, 1) { return true }
     }
     false
 }
@@ -175,7 +224,7 @@ priv fn gap_groups(s: Segment, first: u64, end: u64, row: u64, lo: u64, hi: u64,
 fn plane_groups(s: Segment, code: u64, lo: u64, hi: u64, emit: (u64, u64) -> bool) -> bool {
     let base = plane_start(code)
     let mixed = code & BY_WINDOW != 0
-    if !mixed && code & 1 == 0 { return dense_groups(s, base, 0, lo, hi, emit) }
+    if !mixed && code & 1 == 0 { return dense_groups(s, s.words(), base, 0, lo, hi, emit) }
     let bytes = s.words()
     let data = base + 4 * ((s.docs.to_u64() + 65535) >> 16)
     let from = lo >> 16
@@ -186,28 +235,7 @@ fn plane_groups(s: Segment, code: u64, lo: u64, hi: u64, emit: (u64, u64) -> boo
         let at = end
         end = data + if mixed { marker & PAGE_END } else { 2 * marker }
         if at == end { continue }
-        let row = page << 16
-        if mixed && marker >> 30 == 1 {
-            if dense_groups(s, at, row >> 6, std.num.max(row, lo), std.num.min(row + 65536, hi), emit) { return true }
-        } else if mixed && marker >> 30 == 2 {
-            if gap_groups(s, at, end, row, lo, hi, emit) { return true }
-        } else {
-            let first = 0u64
-            let stop = (end - at) >> 1
-            if row < lo {
-                let right = stop
-                let target = (lo & 65535).to_u16()
-                while right > first + 16 {
-                    let mid = (first + right) >> 1
-                    if std.bytes.load_u16_le(bytes, at + mid * 2) < target { first = mid + 1 } else { right = mid }
-                }
-            }
-            for i in first..stop {
-                let doc = row | std.bytes.load_u16_le(bytes, at + i * 2).to_u64()
-                if doc >= hi { break }
-                if doc >= lo && s.alive(doc.to_u32()) && emit(doc, 1) { return true }
-            }
-        }
+        if page_groups(s, bytes, if mixed { marker >> 30 } else { 0 }, at, end, page << 16, lo, hi, emit) { return true }
     }
     false
 }

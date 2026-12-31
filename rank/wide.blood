@@ -276,6 +276,11 @@ fn Search.wide<S: Source>(job: Search, s: S, disk: sic.index.Snapshot, settings:
         if job.crowded(s, disk, settings, q, p, graph, base, begin, selected, known, k) is .Some(page) { return page }
         if k <= 128 && job.first_matches(s, disk, settings, q, p, graph, base, begin, selected, known, k) is .Some(page) { return page }
     }
+    if !joined && !split && leading && edits == 0 && minimum == 0 && p.count >= 2 && p.count <= 16 && k > 0 && k < LARGE_PAGE && known.is_empty() &&
+        q.fields.is_none() && q.distinct.is_none() && !settings.by_attribute && settings.fields.len() > 1 && settings.weight(0) == 0 && settings.weight(1) != 0 &&
+        job.order.len() > begin + 1 && job.order[begin] == "proximity" && job.order[begin + 1] == "attributeRank" {
+        if job.by_sets(s, disk, settings, q, p, graph, base, sort, begin, selected, k, help) is .Some(page) { return page }
+    }
     // Neighbours in the best field are rare if they don't fill the page. Then all rows are read at once.
     let tried = false
     // A set of documents alone says nothing about the best field.
@@ -365,6 +370,293 @@ fn Search.wide<S: Source>(job: Search, s: S, disk: sic.index.Snapshot, settings:
         }
     }
     result
+}
+
+// What a document costs at the least by attributeRank and wordPosition as one number: three bits for the fields and below them four for
+// the places. The highest number of each stands for all from there on.
+priv const DEAR_FIELDS: u64 = 7
+priv const DEAR_PLACES: u64 = 15
+// Below so many documents the usual way costs less than the sets.
+priv const COMMON_ROWS: u64 = 4096
+// With a letter at the end each document read costs a whole record. That only pays for a word in one of so many documents and so many more.
+priv const LETTER_SHARE: u64 = 20
+priv const LETTER_ROWS: u64 = 32_000
+// So many documents that match are looked at in each of a few parts of so many, to tell how many have their words side by side. Of two
+// words at least one in ten has to, or with many that match one in so many if there are a thousand times as many.
+priv const SAMPLE_ROWS: u64 = 16
+priv const SAMPLE_PART: u64 = 4096
+priv const MANY_MATCHES: u64 = 16_000
+priv const MATCHES_A_TRY: u64 = 1000
+priv const SIDE_BY_SIDE: u64 = 5
+// At most one of so many documents that match is read, and the first time no more than fill so many pages.
+priv const READ_PART: u64 = 4
+priv const FIRST_PAGES: u64 = 16
+priv const WINDOWS_AT_ONCE: u64 = 8
+// A word that stands for so many others has all their lists gone through for each window with something to read, so that has to be little.
+priv const BROAD_LISTS: u64 = 256
+
+priv struct LeastCosts {
+    /// The documents that match, 64 in each number.
+    open: Vec<u64> = []
+    /// The bits of the numbers, the lowest first.
+    bits: Vec<Vec<u64>> = []
+}
+
+// Adds what a term costs to the numbers of the documents of some windows from a multiple of 64 on, and leaves only those that have it. `within` and
+// `near` are those in each field and at each step, of which the first counts. For each bit of a cost `fields` and `steps` say in which of
+// them it's set.
+priv fn LeastCosts.add(mut x: LeastCosts, from: u64, low: u64, within: [Vec<u64>], near: [Vec<u64>], fields: [[u64; 5]; 3], steps: [[u64; 5]; 4]) {
+    let i = 0u64
+    while i < within[0].len() {
+        let at = from + i
+        let some = std.simd.u64x8.splat(0)
+        for j in 0..within.len { some |= std.simd.u64x8.load_slice(within[j], i) }
+        some &= std.simd.u64x8.load_slice(x.open, at)
+        std.simd.u64x8.store_slice(some, mut x.open, at)
+        x.sum(at, i, low, 3, some, within, fields)
+        if low != 0 { x.sum(at, i, 0, low, some, near, steps) }
+        i += 8
+    }
+}
+
+// The same for one part of the number, `n` bits from `low` on, of 512 documents.
+@inline(always)
+priv fn LeastCosts.sum(mut x: LeastCosts, at: u64, i: u64, low: u64, n: u64, some: simd<u64, 8>, sets: [Vec<u64>], costs: [[u64; 5]]) {
+    let none = std.simd.u64x8.splat(0)
+    let cost: [simd<u64, 8>; 4] = [none; 4]
+    let left = some
+    for j in 0..sets.len {
+        let here = left & std.simd.u64x8.load_slice(sets[j], i)
+        left ^= here
+        for b in 0..n { cost[b] |= here & std.simd.u64x8.splat(costs[b][j]) }
+    }
+    let carry = none
+    let sum: [simd<u64, 8>; 4] = [none; 4]
+    for b in 0..n {
+        let old = std.simd.u64x8.load_slice(x.bits[low + b], at)
+        let one = old ^ cost[b]
+        sum[b] = one ^ carry
+        carry = (old & cost[b]) | (carry & one)
+    }
+    for b in 0..n { std.simd.u64x8.store_slice(sum[b] | carry, mut x.bits[low + b], at) }
+}
+
+// Which of 512 documents from a multiple of 64 on cost less.
+@inline(always)
+priv fn LeastCosts.below(x: LeastCosts, at: u64, limit: u64) -> simd<u64, 8> {
+    let same = std.simd.u64x8.load_slice(x.open, at)
+    if limit >> x.bits.len() != 0 { return same }
+    let less = std.simd.u64x8.splat(0)
+    let j = x.bits.len()
+    // After its last bit a limit has nothing more to be below of.
+    let last = limit.trailing_zeros()
+    while j > last {
+        j -= 1
+        let bit = same & std.simd.u64x8.load_slice(x.bits[j], at)
+        if limit >> j & 1 != 0 { less |= same ^ bit; same = bit } else { same ^= bit }
+    }
+    less
+}
+
+// How many documents cost less, or some number of at least `enough`.
+priv fn LeastCosts.count(x: LeastCosts, limit: u64, enough: u64) -> u64 {
+    let rows = 0u64
+    let i = 0u64
+    while i < x.open.len() {
+        rows += std.simd.u64x8.reduce_add(std.simd.u64x8.popcount(x.below(i, limit)))
+        if rows >= enough { return rows }
+        i += 8
+    }
+    rows
+}
+
+// The least limit above `from` that so many documents are below. None if there aren't as many below `most`.
+priv fn LeastCosts.limit_for(x: LeastCosts, from: u64, most: u64, rows: u64) -> Option<u64> {
+    if x.count(most, rows) < rows { return .None }
+    .Some(std.num.max(from, if rows == 0 { 0 } else { x.limit_within(rows - 1) }) + 1)
+}
+
+// The highest cost that at most so many documents are below. It's found bit by bit from the highest on, as those with few are counted faster.
+priv fn LeastCosts.limit_within(x: LeastCosts, rows: u64) -> u64 {
+    let limit = 0u64
+    let j = x.bits.len()
+    while j != 0 {
+        j -= 1
+        if x.count(limit | 1u64 << j, rows + 1) <= rows { limit |= 1u64 << j }
+    }
+    limit
+}
+
+// What a term costs at the least by its place if it comes first at this step. Before its own place there can be a nearer one behind the first.
+priv fn Term.step_cost(t: Term, step: u64) -> u64 {
+    let place = sic.index.step_start(step)
+    std.num.min(DEAR_PLACES, if place <= t.start { t.least_place() } else { position_cost(t, place) })
+}
+
+// So many numbers of nothing, in what's there already.
+priv fn empty(mut bits: Vec<u64>, size: u64) {
+    bits.truncate(size)
+    for i in 0..bits.len() { bits[i] = 0 }
+    while bits.len() < size { bits.push(0) }
+}
+
+// For common words of many documents it's stored which field they're in at best and how early they come first, so what a document costs at
+// the least by attributeRank and wordPosition is known before any place is read. Neighbours decide first and then these two. A full page
+// of neighbours out of the documents that can cost no more than its last hit therefore beats all others, wherever those have theirs.
+priv fn Search.by_sets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, p: Plan, graph: Graph,
+    base: Candidate, sort: u64, begin: u64, selected: [u32], k: u64, help: (LongSearch) -> Option<(Vec<Candidate>, u64)>) -> Option<Top> {
+    if settings.over(job.start) { return .None }
+    let rarest = GAP
+    for i in 0..p.terms.len() { rarest = std.num.min(rarest, p.rows_of(i)) }
+    // Few documents are read faster than the sets of all.
+    let tail = p.cursors.len() - 1
+    let letter = p.cursors[tail].spread()
+    let enough = if letter { disk.len() / LETTER_SHARE + LETTER_ROWS } else { COMMON_ROWS }
+    if rarest < std.num.max(enough, disk.len() / 128) || p.cursors.any({ c => c.many() }) { return .None }
+    let placed = settings.position && begin + 2 < job.order.len() && job.order[begin + 2] == "wordPosition"
+    // If most have all the words in the first field, only their places leave something out.
+    let rare = placed
+    for t in p.terms {
+        let (first, all) = (0u64, 0u64)
+        for f in t.forms { let (a, b) = p.cursors[f.words[0]].leading_rows(disk); first += a; all += b }
+        if 2 * all > p.rows_of(t.first) && 8 * first < all { rare = true }
+    }
+    if !rare { return .None }
+    // How many documents have to be read for one with its words side by side.
+    let tries = FIRST_PAGES
+    if !letter {
+        let (seen, near) = job.sample(s, disk, settings, q, p, graph, base, sort, begin, selected, k) ?? return .None
+        tries = std.num.min(FIRST_PAGES, if p.cursors[tail].many(BROAD_LISTS) { seen / near } else { 2 * seen / near })
+    }
+    let fields = settings.fields.slice(0, std.num.min(3, settings.fields.len()))
+    let worth: [u64; 4] = [0; 4]
+    for i in 0..4 { worth[i] = std.num.min(DEAR_FIELDS, if i < settings.fields.len() { settings.weight(i) } else { DEAR_FIELDS }) }
+    for i in 1..settings.fields.len() { if settings.weight(i) < settings.weight(i - 1) { return .None } }
+    let low: u64 = if placed { 4 } else { 0 }
+    let least = LeastCosts { bits: [Vec.filled<u64>(1024 * disk.windows(), 0) for _ in 0..low + 3] }
+    // Which bits of the cost are set in which fields, and for each term at which steps.
+    let by_field: [[u64; 5]; 3] = [[0; 5]; 3]
+    for b in 0..3 { for j in 0..fields.len() + 1 { if worth[j] >> b & 1 != 0 { by_field[b][j] = std.u64.MAX } } }
+    let by_step: Vec<[[u64; 5]; 4]> = [[[0; 5]; 4] for _ in p.terms]
+    for i in 0..p.terms.len() {
+        for step in 0..sic.index.SET_PLACES {
+            let cost = p.terms[i].step_cost(step)
+            for b in 0..4 { if cost >> b & 1 != 0 { by_step[i][b][step] = std.u64.MAX } }
+        }
+    }
+    let within: Vec<Vec<u64>> = [[] for _ in 0..fields.len() + 1]
+    let near: Vec<Vec<u64>> = [[] for _ in 0..sic.index.SET_PLACES]
+    let next = 0u64
+    // An unfinished word can stand for hundreds of short lists. Each window would go through all of them again.
+    let n = 0u64
+    while n < disk.windows() {
+        let end = std.num.min(n + WINDOWS_AT_ONCE, disk.windows())
+        for i in n..end { least.open.append_copy(open_rows(s, sic.index.Window.new(i), selected, [], mut next)) }
+        let w = sic.index.Window { start: (n << 16).to_u32(), end: end << 16 }
+        for i in 0..p.terms.len() {
+            for j in 0..within.len() { empty(mut within[j], 1024 * (end - n)) }
+            for j in 0..near.len() { empty(mut near[j], 1024 * (end - n)) }
+            for f in p.terms[i].forms { p.cursors[f.words[0]].add_by_class(disk, w, fields, mut within, mut near) }
+            least.add(1024 * n, low, within, near, by_field, by_step[i])
+        }
+        n = end
+    }
+    let matches = row_count(least.open)
+    // As many as fill the page if each has its words side by side, and more if the first ones show that few have. The hits so far stay,
+    // and only what wasn't read yet is. A page by a sort isn't put together from two, so there all are read again.
+    let end = DEAR_FIELDS << low
+    let page = Top {}
+    let from = 0u64
+    // Reading anything goes through all lists of a word that isn't finished, so the first time a few more are taken than a page has.
+    let few = std.num.min(end, least.limit_within(std.num.max(k, std.num.min(matches / READ_PART, tries * k))))
+    let limit: Option<u64> = if least.count(few, k) >= k { .Some(few) } else { least.limit_for(few, end, k) }
+    while !settings.over(job.start) {
+        // If few have their words side by side, most would have to be read, and the usual way does that in one go.
+        let most = limit ?? return .None
+        if least.count(most, matches / READ_PART + 1) > matches / READ_PART { return .None }
+        let ids: Vec<u32> = []
+        let some: [u64; 8] = [0; 8]
+        let at = 0u64
+        while at < least.open.len() {
+            // All below the one are below the other too.
+            std.simd.u64x8.store_slice(least.below(at, most) ^ least.below(at, from), mut some, 0)
+            for i in 0..8 {
+                let bits = some[i]
+                while bits != 0 {
+                    ids.push((64 * (at + i) + bits.trailing_zeros()).to_u32())
+                    bits &= bits - 1
+                }
+            }
+            at += 8
+        }
+        if !ids.is_empty() {
+            let found = job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, GAP, straight, help, ids, 0, false, false, page.best).0
+            // The mark of a hit further on can cost it its place to one that's only worse by the last rule.
+            if !page.best.is_empty() { found.best = merged(as_reached(found.best, job.order.len() - 1, GAP), page.best, k) }
+            page = move found
+        }
+        let (beside, last) = (0u64, 0u64)
+        for c in page.best {
+            let cost = std.num.min(DEAR_FIELDS, c.costs[begin + 1].to_u64()) << low
+            if placed { cost |= std.num.min(DEAR_PLACES, c.costs[begin + 2].to_u64()) }
+            if c.costs[begin] == 0 { last = std.num.max(last, cost); if cost < most { beside += 1 } }
+        }
+        if beside == k { return .Some(move page) }
+        let full = page.best.len() == k && page.best[k - 1].costs[begin] == 0
+        // With a page of neighbours it's known how much a document may cost.
+        if full && last < end { limit = .Some(last + 1) } else {
+            let rows = least.count(most, GAP)
+            limit = least.limit_for(most, end, rows + (k - beside) * rows / (beside + 1) + 1)
+        }
+        if sort == MOST_RULES { from = most } else { from = 0; page = Top {} }
+    }
+    .None
+}
+
+// How many documents that match were looked at, and in how many of them all words are side by side. None if that's too few, or if too few
+// match to tell. What came in together is often alike, so they're from several places.
+priv fn Search.sample<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, p: Plan, graph: Graph,
+    base: Candidate, sort: u64, begin: u64, selected: [u32], k: u64) -> Option<(u64, u64)> {
+    let size = std.num.min(SAMPLE_PART, disk.len() / 4) & ~63
+    let literal = graph.literal(p)
+    let pairs = Pairs { used: Set.new<u64>() }
+    let (seen, near, part, matches) = (0u64, 0u64, 0u64, 0u64)
+    for place in [2u64, 10, 6, 14, 4, 12, 8, 15] {
+        let start = disk.len() * place / 16 & ~63
+        start = std.num.min(start, (start >> 16 << 16) + 65536 - size)
+        let w = sic.index.Window { start: start.to_u32(), end: start + size }
+        let next = 0u64
+        let open = open_rows(s, sic.index.Window.new(start >> 16), selected, [], mut next)
+        let bits = p.together(disk, w, p.cursors.len())
+        part += 1
+        for i in 0..bits.len() {
+            let left = bits[i] & open[(start & 65535) / 64 + i]
+            matches += left.popcount()
+            bits[i] = 0
+            while left != 0 && seen < part * SAMPLE_ROWS {
+                bits[i] |= left & ~(left - 1)
+                left &= left - 1
+                seen += 1
+            }
+        }
+        p.visit(disk, w, bits) { mut d =>
+            d.match_terms(p, settings, q)
+            if !d.supports(graph.paths[0], p) { return }
+            let judged = job.judge(s, settings, q, p, graph, base, begin, sort, d, literal, pairs, [], k)
+            if judged.cost is .Some(c) { if c.costs[begin] == 0 { near += 1 } }
+        }
+        if part < 2 { continue }
+        if seen >= 2 * SAMPLE_ROWS && 3 * near >= seen { break }
+        // The more match, the more there is to save, and the more may be read to find out.
+        let all = matches * disk.len() / (part * size)
+        if all < MANY_MATCHES && part == 2 && seen >= SAMPLE_ROWS && near < 2 { return .None }
+        if part < 4 { continue }
+        if seen < 2 * SAMPLE_ROWS { return .None }
+        let most = std.num.max(SIDE_BY_SIDE * p.count, if all < MANY_MATCHES { 0 } else { all / MATCHES_A_TRY })
+        if near >= 2 && seen <= near * most { break }
+        if all < MANY_MATCHES || part == 8 { return .None }
+    }
+    .Some((seen, near))
 }
 
 // Before trying to find starts in the best field, rank the first few
