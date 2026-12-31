@@ -37,13 +37,14 @@ def files_of(kind,n,every):
     return files,probes
 changed={}
 class TimedWatch(Watch):
-    def look(self,files=False):
+    def look(self,files=False,*,pages=False):
         t=time.monotonic_ns()
-        result=super().look(files)
+        result=super().look(files,pages=pages)
+        if not pages:return result
         with open(out+".watch","a") as f:
             print(t,time.monotonic_ns(),file=f)
         return result
-def step(kind, rate, questions):
+def step(kind, rate, questions, pages):
     n = max(1, SECONDS * rate // SIZE); files, probes = files_of(kind, n, max(1, math.ceil(rate / SIZE / 20)))
     # A separate generator preserves the product sequence.
     jitter=random.Random(124587)
@@ -69,7 +70,7 @@ def step(kind, rate, questions):
             p["seen"] = now() - origin; assert got == ([] if p["vanish"] else [p["id"]]), (p, got)
     import hashlib
     Path(out+".body-hash").write_text(hashlib.sha256(b"\n".join(files)).hexdigest())
-    if N==2000000 and os.environ["UNEVEN"]=="0":
+    if pages.mode=="natural":
         import re,csv
         with open(out+".sizes","w") as z:
             writer=csv.writer(z)
@@ -102,6 +103,7 @@ def step(kind, rate, questions):
         os._exit(code)
     from beat_sample import sample_worker
     stop_sampling=sample_worker(engine.folder,out)
+    observe=pages.time_it(origin,now,engine.folder)
     import beat_usage as usage
     finish_usage=usage.begin(engine.process.pid,out)
     with cf.ThreadPoolExecutor(13) as pool:
@@ -112,6 +114,7 @@ def step(kind, rate, questions):
     for pid, path in kids: assert os.waitpid(pid, 0)[1] == 0, "a sender failed"; sent += pickle.load(open(path, "rb"))
     assert len(sent)==n and len(looked)==n
     while engine.waiting(engine.http) and now() - origin < SECONDS + DRAIN: time.sleep(.02)
+    observe.join()
     stop_sampling()
     finish_usage()
     clocks.append(both()); through = now() - origin; left_over = engine.waiting(engine.http); used = watch.result(); a, b = sum(map(len, files)) if kind != "delete" else 0, len(probes) // 3
@@ -160,7 +163,8 @@ def main():
     engine.settle(60)
     engine.stop()
     # All runs restart from copies of the same completed load, with identical file, offer and query sequences.
-    for mode in (["even","uneven","shared"] if N==2000000 else ["even","uneven"]):
+    from beat_pages import Pages
+    for mode in ["natural","before","beside"]:
         dest=Path(store)/mode
         dest.mkdir()
         shutil.copytree(Path(store)/"data",dest/"data")
@@ -168,16 +172,26 @@ def main():
         local=threading.local()
         out=os.path.join(os.path.dirname(start_path),mode,"shop")
         os.makedirs(os.path.dirname(out),exist_ok=True)
-        os.environ["SIC_SHARE_END"]=str(int(mode=="shared"))
-        os.environ["UNEVEN"]=str(int(mode!="even"))
+        os.environ["SIC_SHARE_END"]="0"
+        os.environ["UNEVEN"]="1"
+        pages=Pages(dest,mode,out)
+        # Run the usual eviction once here, so it cannot discard advice issued before exec.
+        assert engine.cold
+        left=race.machine.evict(engine.data)
+        engine.cold=False
+        pages.event("cache_left",left)
+        pages.observe("evicted")
+        entered=time.monotonic_ns()
+        if mode=="before":pages.ask()
         start(engine)
         try:
+            pages.event("answer",[entered,engine.took])
             for q in questions[-500:]:engine.search(client(),q)
             # Reload price changes from the immutable source before generating the second request stream.
             for k,v in changed.items():price[k]=v
             global marks
             marks=0;priced.clear();r.seed(50)
-            step("whole",int(os.environ["RATES"]),questions)
+            step("whole",int(os.environ["RATES"]),questions,pages)
             serial()
             t=engine.http.ask("GET", "/tasks?limit=1&statuses=failed,canceled");assert t["total"]==0,t
             assert engine.http.ask("GET","/indexes/docs/stats")["numberOfDocuments"]==N
@@ -190,7 +204,7 @@ def main():
         assert (Path(out).parent/"marks").stat().st_size>0
         import subprocess
         subprocess.run([sys.executable,str(Path(__file__).with_name("beat_report.py")),str(Path(out).parent)],check=True)
-        assert Path(out+".body-hash").read_text()==(Path(start_path).parent/"even"/"shop.body-hash").read_text()
+        assert Path(out+".body-hash").read_text()==(Path(start_path).parent/"natural"/"shop.body-hash").read_text()
         shutil.rmtree(dest)
         say(complete=True,mode=mode,at=time.strftime("%F %T UTC",time.gmtime()))
 def stop(*_):
