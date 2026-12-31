@@ -113,6 +113,24 @@ First load a small sample with the settings you want, and [make a snapshot](http
 ./sic --db-path data --import-slices slice0,slice1
 ```
 
+With **one index in the snapshot**, each server can instead read its slice from a folder as it starts:
+
+```sh
+./sic --db-path slice1 --import-snapshot sample.snapshot --slice-from 8000000 \
+  --slice-documents part1 --ignore-snapshot-if-db-exists
+```
+
+Put one JSON object on each line, including in compressed files. Use only `.ndjson`, `.ndjson.gz` or `.ndjson.zst` files in the folder.
+The server reads them by filename (`0002.ndjson` before `0010.ndjson`), following links to regular files. Concatenated gzip members
+and zstd frames are allowed. Each zstd frame needs a window of at most 8 MiB. Keep the folder and its files outside the database
+and unchanged until the import ends. The server only reads them. Empty files, blank lines and unexpected entries stop the import.
+Each unpacked line may have up to 100,000,000 bytes, excluding LF or CRLF. A document larger than the batch budget gets
+a batch of its own. Put each object on its own line and leave out the surrounding array brackets.
+
+There are no upload tasks. The server answers once the whole slice is in. After an interruption, repeat the command to rebuild an
+incomplete slice. With `--ignore-snapshot-if-db-exists` an already published database opens as it is. Use a separate, new database
+folder for each slice. Once loaded, stop the server before joining its folder with the others.
+
 On later starts, leave out `--import-slices`. If this one is cut short, run it again: the slices' folders stay whole until you delete them. They have to be writable, for sic first brings what their logs hold into their files. On one disk their files only get a second name. From another disk they're copied.
 
 - It answers right away, and joins the slices' many segments in the background.
