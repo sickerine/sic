@@ -63,6 +63,18 @@ If a try says anything else, please send its output and start nothing more of th
    - `sbatch 1b-count.sh ed856082d2f711aa7b6884b78b0bfc2438322f3f 258ee76bff151634feb472b985f27b27178cecb1 10 searches/at465.json`, once 3 has left a store in format 9: whether reading stored starts before places goes on. Its `replies.ndjson` is needed too.
    - What an exact total costs, one program against itself, so `N=258ee76bff151634feb472b985f27b27178cecb1` twice. **Please send `counts.json` of each**, and stop after the first until somebody has read it: `sbatch 1b-count.sh $N $N 10 searches/total-full.json`, at most 3.1 SU, then `… 10 searches/total-capped.json`, at most 3.1, and only then `sbatch --mem=32G --time=01:15:00 1b-count.sh $N $N 93 searches/total-full.json`, at most 8. If the only store of 93 million is in format 8, the last one is for `44de44c3d7e7993a79599e8c16ba972d0262702a` twice.
 5. **1b and 1** for all else, any number side by side. Stores from before that are only named by their format, like `stores/sic-9`, still work, under the commit that wrote them.
+   - **Five counts for nightly.32, one after the other,** in the store that nightly.31 wrote. `./stores.sh` has to show `stores/sic-9`, 10,300,310 papers, written by 031a5045. If nightly.31's store has another name, put that name in place of `sic-9`. Likely 7 SU together, at most 15.5. Each goes out whatever the one before said, and each result is wanted, with its `counts.json`:
+
+         P=8cacfbb4fea5b7f4d744d9aee2e6c98ba1daaf92 Y=acd25d53521975326cf7b09da5f1c9ab3a04cce1 O=47d22a83a8705f7572a45f1e77364b7158db3847
+         B=031a504536da2a5d9eaa7eb20cb2802cdb789446 A=aa0b826ded52312bf7cdd16cf2b64cb6ffd5c72e; ./fetch.sh $P $Y $O $B $A
+         next() { j=$(sbatch --parsable ${j:+--dependency=afterany:$j} "$@"); echo $j; }; j=
+         next 1b-count.sh $P $B sic-9 searches/pairs-in-or.json      # whether pairs in OR go into nightly.32
+         next 1b-count.sh $P $B sic-9 searches/reviews.json          # the same, for 1,823 searches of published reviews
+         next 1b-count.sh $Y $A sic-9 searches/typos3.json           # whether a typo costs nothing extra
+         QUIET=yes next 1b-count.sh $O $B sic-9                      # whether format 10 stores the classes of common words
+         QUIET=yes next 1b-count.sh $O $B sic-9 searches/common-words.json
+   - `QUIET=yes` is for a build that prepares something when it opens the store: counting starts once each server has nothing left to do, and the result says how long that took.
+   - What a build refuses over HTTP stands in a line of its own, apart from replies that differ, and isn't counted.
 6. **3** once the lead names the commit, then **4**. **2** again for each nightly: `… HASH SEED large` and `… random` are the older kinds.
 
 ## Can many machines load one index: `6-slices.sh`
