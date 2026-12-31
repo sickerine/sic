@@ -1,0 +1,158 @@
+namespace sic.index
+
+// Makes an index safe while the writer goes on. The writer begins such a round between two batches: it notes the state as it is
+// then and which of its files were never synced. Another thread syncs these and writes the manifest of that state. Then the writer
+// tells the owner's log that all up to there is safe without it, and removes the files that nothing names any more. The log has
+// everything meanwhile, so nobody waits for a round to learn that a change is safe, and a crash costs nothing.
+//
+// There's one round at most for a directory. Whoever else syncs files of the index or writes a manifest waits until nobody works
+// on it, for the system tells only once that a sync failed.
+
+/// How far a round is.
+enum Step {
+    None
+    /// The state it's about, and the files that were never synced.
+    Begun { info: Manifest, files: Vec<u64> }
+    /// The manifest is safe.
+    Made { info: Manifest, files: Vec<u64> }
+    /// Whether files may be lost that can still be read.
+    Failed { why: Error, lost: bool }
+}
+
+/// The round of a directory. Whoever works on it holds it all the time.
+struct Round { step: Step = .None }
+
+/// What may be looked at while somebody works on it.
+struct Meanwhile {
+    /// The files that the manifest of a round names, from its beginning on. They stay, though newer ones replace them.
+    names: Vec<u64> = []
+    /// Whether there was a large commit since it began, and whether a join has replaced files.
+    large: bool = false
+    replaced: bool = false
+}
+
+/// Begins a round, only between batches and once the owner's log has all of them for sure. False if there's nothing to do or if only
+/// the writer itself can do it: columns that are only in memory have no file, and after a failed sync files have to be written again.
+pub fn Store.begin_round(s: Store) -> bool {
+    Shared.with_mutex(s.writer) { mut _ =>
+        Shared.with_mutex(s.round) { mut r =>
+            if !(r.step is .None) { return false }
+            let found: Option<(Manifest, Vec<u64>)> = Shared.with_mutex(s.pool) { mut p => p.to_settle() }
+            let .Some((info, files)) = found else { return false }
+            if !s.logged { return false }
+            Shared.with_mutex(s.meanwhile) { mut m =>
+                // The manifest of a round that the log wasn't told of is still the one on disk.
+                for id in info.numbers() { if !m.names.contains(id) { m.names.push(id) } }
+                m.large = false
+                m.replaced = false
+            }
+            r.step = .Begun { info, files }
+            true
+        }
+    }
+}
+
+/// All files that a manifest names.
+priv fn Manifest.numbers(m: Manifest) -> Vec<u64> {
+    let out: Vec<u64> = [p.id for p in m.pieces]
+    for a in m.assets { out.push(a.id) }
+    if m.bits is .Some(file) { out.push(file.id) }
+    out
+}
+
+/// The state as it is, with all its removed rows, and a number of its own for a list of these.
+priv fn Pool.to_settle(mut p: Pool) -> Option<(Manifest, Vec<u64>)> {
+    if !p.behind || p.uncounted || p.separate || p.lost || p.failed || !p.saved || !p.named || !p.records.is_empty() { return .None }
+    // Newer commits are changes of this one, so the log has to know it.
+    if p.told != .Some(p.info.generation) || p.checked.any({ c => c.held is .Some(_) }) { return .None }
+    let info = p.info.clone()
+    p.with_rows { m => for i in 0..m.pieces.len() { info.pieces[i].dead = m.pieces[i].dead.clone() } }
+    // The writer goes on giving out numbers.
+    p.info.next += 1
+    for i in 0..p.idle.len() { p.idle[i].info.next = p.info.next }
+    .Some((info, p.unsynced.clone()))
+}
+
+/// Does what was begun, on any thread.
+pub fn Store.do_round(s: Store) needs { std.sys.Fs } {
+    Shared.with_mutex(s.round) { mut r =>
+        let .Begun { info: found, files: some } = r.step else { return }
+        let (info, files) = (found.clone(), some.clone())
+        // Noting how it went is the last thing that's done.
+        r.step = match try sync_all(s.dir, info, files) {
+            .Err(e) => .Failed { why: e.clone(), lost: true },
+            .Ok(_) => match try info.save(s.dir, false) {
+                .Ok(.None) => .Made { info, files },
+                .Ok(.Some(e)) => .Failed { why: e.clone(), lost: true },
+                // Nothing but the new manifest is missing then.
+                .Err(e) => .Failed { why: e.clone(), lost: e.code != "no_space_left_on_device" },
+            },
+        }
+    }
+}
+
+priv fn sync_all(dir: str, info: Manifest, files: [u64]) needs { std.sys.Fs } fails { Error } {
+    for id in files { if info.path(dir, id) is .Some(path) { sync_part(path)? } }
+    if files.len() > 0 { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { e => fail io(e) } }
+}
+
+/// Waits until nobody works on a round, and takes over what went wrong with it. One that nobody has begun to work on is called off.
+pub fn Store.await_round(s: Store) needs { std.sys.Fs } { let _ = s.settled_round() }
+
+/// The same. Tells why it failed, if that's news.
+priv fn Store.settled_round(s: Store) -> Option<Error> needs { std.sys.Fs } {
+    Shared.with_mutex(s.round) { mut r =>
+        if r.step is .Begun { .. } { r.step = .None }
+        let .Failed { why, lost } = r.step else { return .None }
+        let e = why.clone()
+        if lost {
+            mark_lost(s.dir)
+            Shared.with_mutex(s.pool) { mut p =>
+                p.lost = true
+                p.failed = true
+            }
+        }
+        r.step = .None
+        .Some(e)
+    }
+}
+
+/// Whether the name of a new file may be lost although the folder was synced since, as only a round was told. Waits until that's over.
+fn Store.may_lack_names(s: Store) -> bool { (Shared.with_mutex(s.round) { mut r => r.step is .Failed { lost: true, .. } }) || s.is_lost() }
+
+/// Fails if files of the index have to be written again, also if that comes from a round.
+fn Store.check_files(s: Store) needs { std.sys.Fs } fails { Error } {
+    s.await_round()
+    if s.is_lost() { fail Error { code: "io_error", message: "Some files of the index have to be written again before it can change." } }
+}
+
+/// Notes that there's a newer manifest, so that a round before it is of no use. Until that's `safe`, the one before may come back.
+fn Store.outdo_round(s: Store, safe: bool) {
+    Shared.with_mutex(s.round) { mut r => r.step = .None }
+    if safe { Shared.with_mutex(s.meanwhile) { mut m => m.names.clear() } }
+}
+
+/// The files that have to stay for the manifest of a round.
+fn Store.in_round(s: Store) -> Vec<u64> { Shared.with_mutex(s.meanwhile) { mut m => m.names.clone() } }
+
+/// Ends the round if its manifest is safe, only between batches. `tell` is given the generation up to which the owner's log can do without
+/// its commits. If it says yes, the log has all commits up to now for sure, as some file may be named by an older one of them only.
+/// False if there's none, if it isn't done yet or if the log didn't take it. Then nothing is removed.
+pub fn Store.end_round(s: Store, tell: (u64) -> bool) -> bool needs { std.sys.Fs } fails { Error } {
+    if (Shared.with_mutex(s.round) { mut r => r.step is .Begun { .. } }) { return false }
+    if s.settled_round() is .Some(e) { fail e }
+    let step: Step = Shared.with_mutex(s.round) { mut r => std.mem.replace(mut r.step, .None) }
+    let .Made { info, files } = step else { return false }
+    if !tell(info.generation) { return false }
+    let now = Shared.with_mutex(s.meanwhile) { mut m => std.mem.replace(mut m, Meanwhile {}) }
+    let (state, aside) = Shared.with_mutex(s.pool) { mut p =>
+        p.unsynced.retain { id => !files.contains(id) }
+        p.behind = p.info.generation != info.generation
+        p.large = now.large
+        p.replaced = now.replaced
+        (p.info.clone(), p.aside)
+    }
+    // Like after any commit, what can't be removed now goes later.
+    let _ = try state.collect(s.dir, true, .Some(info), aside)
+    true
+}

@@ -7,16 +7,20 @@ namespace sic.tasks
 //   COMMITS   u8 whether they count even if no batch follows, then until the end
 //             u32 directory number of the index, u32 length, a record of `sic.index.Store.records`
 //
-// A record without bytes says that all of the index is safe without the log.
+// A record without bytes says that all of the index is safe without the log, and one with only a generation that all up to
+// that one is.
 
 const COMMITS: u8 = 5
 
 /// How many bytes of commits the log may have for an index before that's made safe by itself.
-priv const LARGE: u64 = 4 << 20
+const LARGE: u64 = 4 << 20
 
 /// Where a commit is within its record, and where that starts.
 @derive(Copy)
-struct Logged { dir: u32, at: u64, size: u64, record: u64 }
+struct Logged { dir: u32, at: u64, size: u64, record: u64, generation: u64 }
+
+/// Whether that's a commit, not word that the log can do without some. One begins with its generation.
+priv fn is_commit(record: [u8]) -> bool { record.len() > 8 }
 
 struct Commits {
     /// Where the log has those that count.
@@ -29,6 +33,8 @@ struct Commits {
     leaves: u64 = KEPT
     /// The index whose new ones are of a batch that isn't written down yet. All others are of joins, which can be done without.
     batch: Option<u32> = .None
+    /// From how many bytes on an index is made safe by itself. Tests set it lower.
+    many: u64 = LARGE
 }
 
 fn Commits.new() -> Commits { Commits { logged: Map.new() } }
@@ -49,7 +55,8 @@ fn Commits.take(mut c: Commits, record: [u8], at: u64) fails { Error } {
     while f.r.remaining() > 0 {
         let dir = f.r.u32_le() ?? fail bad_record()
         let size = f.count(1)?.to_u64()
-        c.awaiting.push(Logged { dir, at: f.r.pos(), size, record: at })
+        let generation: u64 = if size >= 8 && f.r.remaining() >= size { std.bytes.load_u64_le(record, f.r.pos()) } else { 0 }
+        c.awaiting.push(Logged { dir, at: f.r.pos(), size, record: at, generation })
         let _ = f.r.skip(size)
     }
     if record[1] == 1 { c.accept() }
@@ -63,8 +70,8 @@ fn Commits.accept(mut c: Commits) {
             continue
         }
         let all: Vec<Logged> = c.logged.remove(x.dir) ?? []
-        all.push(x)
-        c.logged.insert(x.dir, all)
+        if x.size == 8 { all.retain { old => old.generation > x.generation } } else { all.push(x) }
+        if !all.is_empty() { c.logged.insert(x.dir, all) }
     }
     c.awaiting.clear()
 }
@@ -87,7 +94,7 @@ fn Commits.large(c: Commits) -> Vec<u32> {
     for (dir, all) in c.logged.entries() {
         let n: u64 = 0
         for x in all { n += x.size }
-        if n > LARGE { out.push(dir) }
+        if n > c.many { out.push(dir) }
     }
     out
 }
@@ -101,7 +108,7 @@ fn Queue.log_commits(mut q: Queue, alone: bool) needs { std.sys.Fs } fails { Err
     b.push_byte(COMMITS)
     b.push_byte(if alone { 1 } else { 0 })
     for (dir, record) in q.commits.new { push_commit(mut b, dir, record) }
-    let at: u64 = q.append(b, if q.commits.new.all({ x => x.1.is_empty() }) { 0 } else { q.commits.leaves })?
+    let at: u64 = q.append(b, if q.commits.new.all({ x => !is_commit(x.1) }) { 0 } else { q.commits.leaves })?
     q.commits.take(b, at)?
 }
 
@@ -126,7 +133,10 @@ fn Queue.open_commits(mut q: Queue, dir: u32) -> (Vec<std.bytes.Bytes>, bool) ne
     for (d, record) in q.commits.new {
         if d != dir { continue }
         sure = false
-        if record.is_empty() { out.clear() } else { out.push(record.clone()) }
+        if record.is_empty() { out.clear() } else if is_commit(record) { out.push(record.clone()) } else {
+            let safe: u64 = std.bytes.load_u64_le(record, 0)
+            out.retain { old => std.bytes.load_u64_le(old, 0) > safe }
+        }
     }
     (out, sure && (try q.log.clear()) is .Ok(_))
 }
@@ -203,6 +213,7 @@ fn Engine.keep_commits(e: Engine, dir: u32, store: sic.index.Store, batch: bool 
 fn Engine.take_back(e: Engine, dir: Option<u32>) needs { std.sys.Fs } {
     let .Some(d) = dir else { return }
     e.give_up_join(.Some(d))
+    e.await_round(.Some(d))
     // Nobody may open it before its commits are gone.
     Shared.with_mutex(e.shelf) { mut s =>
         // An index that was closed since was opened again with them.
@@ -224,14 +235,15 @@ fn Engine.take_back(e: Engine, dir: Option<u32>) needs { std.sys.Fs } {
 /// can't count.
 fn Engine.lighten(e: Engine, dir: Option<u32>, leaves: u64) -> bool needs { std.sys.Fs } {
     e.give_up_join()
+    e.await_round()
     let (new, batch): (Vec<(u32, std.bytes.Bytes)>, Option<u32>) = Shared.with_mutex(e.ledger.queue) { mut q => (q.commits.new.clone(), q.commits.batch) }
     let written: Option<u32> = if batch == dir { batch } else { .None }
     if written is .Some(d) { if !(Shared.with_mutex(e.shelf) { mut s => s.is_uncounted(d) }) { return false } }
     for (d, record) in new {
-        if record.is_empty() || written == .Some(d) { continue }
+        if !is_commit(record) || written == .Some(d) { continue }
         Shared.with_mutex(e.shelf) { mut s =>
             s.let_go(d)
-            Shared.with_mutex(e.ledger.queue) { mut q => q.commits.new.retain { x => x.0 != d || x.1.is_empty() } }
+            Shared.with_mutex(e.ledger.queue) { mut q => q.commits.new.retain { x => x.0 != d || !is_commit(x.1) } }
         }
     }
     let .Some(d) = written else {
@@ -243,7 +255,7 @@ fn Engine.lighten(e: Engine, dir: Option<u32>, leaves: u64) -> bool needs { std.
     let light: Vec<std.bytes.Bytes> = []
     for (n, record) in new {
         if n != d { continue }
-        if record.is_empty() { light.push(record.clone()); continue }
+        if !is_commit(record) { light.push(record.clone()); continue }
         let .Ok(less) = try store.lighten(record) else { return false }
         light.push(move less)
     }
@@ -256,17 +268,31 @@ fn Engine.lighten(e: Engine, dir: Option<u32>, leaves: u64) -> bool needs { std.
 }
 
 /// Makes the indexes safe that have many commits in the log, and the one that the last batch was about if that frees files.
-fn Engine.settle_indexes(e: Engine, last: Option<u32>) needs { std.sys.Fs } fails { Error } {
+/// With `beside` that's left to another thread if there's one, and then no batch waits for it.
+fn Engine.settle_indexes(e: Engine, last: Option<u32>, beside: bool = false) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let large: Vec<u32> = Shared.with_mutex(e.ledger.queue) { mut q => q.commits.large() }
     if last is .Some(d) {
         let frees: bool = Shared.with_mutex(e.shelf) { mut s => s.is_large(d) }
         if frees && !large.contains(d) { large.push(d) }
     }
-    for dir in large { e.settle_index(dir)? }
+    for dir in large {
+        if beside {
+            if e.is_settling(dir) && (Shared.with_mutex(e.ledger.queue) { mut q => q.commits.size(.Some([dir])) }) <= TOO_LONG { continue }
+            if e.begin_round(dir)? { continue }
+        }
+        e.settle_index(dir)?
+    }
 }
 
 /// Makes an index safe without the log.
 fn Engine.settle_index(e: Engine, dir: u32) needs { std.sys.Fs } fails { Error } {
+    let asleep: bool = Shared.with_mutex(e.shelf) { mut s =>
+        s.syncing = true
+        s.asleep
+    }
+    defer Shared.with_mutex(e.shelf) { mut s => s.syncing = false }
+    // A server that's told to stop may have noted by now that nothing is left to do.
+    if asleep && (Shared.with_mutex(e.busy) { mut b => b.over }) { return }
     // A manifest must never outlive the batch that created the index or edited its documents.
     e.ledger.settle_found()?
     let store = e.open_index(dir, true)?
