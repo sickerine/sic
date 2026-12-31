@@ -96,8 +96,20 @@ test "readers opened and closed in any order see their own generation, and nothi
             assert !stale && count <= most + 1
         }
         while readers.len_linear() > 0 { if (try readers.pop_linear()) is .Ok(x) { Reader.drop(move x) } }
-        // Each commit lets go of one that nobody used, and one stays for the next reader.
+        // Commits that follow each other fast leave all of them for as many readers at once.
         for step in 0..most + 2 {
+            let (before, _) = store.waiting()
+            let b = Batch.new()
+            b.put("{\"id\":0,\"text\":\"soon after all readers $step\"}")
+            let _ = store.write(b, 64 << 20)?
+            assert store.waiting() == (before, false)
+        }
+        // Later each commit lets go of one that nobody used, and one stays for the next reader.
+        for step in 0..most + 2 {
+            Shared.with_mutex(store.pool) { mut p =>
+                for i in 0..p.idle.len() { p.idle[i].used = 0 }
+                for i in 0..p.old.len() { p.old[i].used = 0 }
+            }
             let (before, _) = store.waiting()
             let b = Batch.new()
             b.put("{\"id\":0,\"text\":\"after all readers $step\"}")
@@ -106,6 +118,83 @@ test "readers opened and closed in any order see their own generation, and nothi
             assert !stale && after <= std.num.max(before, 2) && after + 1 >= before
         }
         assert store.waiting() == (2, false)
+    }
+}
+
+/// Takes a while to map a file, and notes how many threads do that now and how many did at most.
+priv layer SlowMaps(all: Shared<Mutex<(u64, u64)>>): std.sys.Fs needs { std.sys.Fs } {
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } {
+        Shared.with_mutex(all) { mut x =>
+            x.0 += 1
+            x.1 = std.num.max(x.1, x.0)
+        }
+        let until = std.perf.now_ns() + 200_000
+        while std.perf.now_ns() < until {}
+        Shared.with_mutex(all) { mut x => x.0 -= 1 }
+        std.sys.Fs.mmap_ro_fd(fd)?
+    }
+    ..
+}
+
+priv fn sees_now(store: Store, sees: Expected) -> bool needs { std.sys.Fs } fails { Error } {
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    s.has(sees)?
+}
+
+test "of many readers that find no mappings one maps all files, and each sees everything" (seed: u64) {
+    let all: Shared<Mutex<(u64, u64)>> = Shared.new_mutex((0u64, 0u64))
+    defer Shared.release_mutex(move all)
+    provide { std.sys.MemFs, SlowMaps(all), std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let sees = Expected { docs: [], table: "" }
+        for i in 0..5 + r.below(10) {
+            let json = "{\"id\":$i,\"text\":\"${r.below(1000)}\"}"
+            sees.docs.push(.Some(json.clone()))
+            let b = Batch.new()
+            b.put(json)
+            let _ = store.write(b, 64 << 20)?
+        }
+        // Somebody else has all that there are.
+        let held: Vec<Snapshot> = []
+        defer held.drain_with { move s => Snapshot.close(move s) }
+        while store.waiting().0 > 0 { held.push_linear(store.snapshot()?) }
+        Shared.with_mutex(all) { mut x => x = (0, 0) }
+        let right = std.tasks.run_workers<bool>(6) { _ => (try sees_now(store, sees)) is .Ok(true) }
+        assert right.len() == 6 && right.all({ x => x })
+        assert Shared.with_mutex(all) { mut x => x } == (0, 1)
+        // The next one may map them again.
+        assert store.maker.with { m => m.acquire_timeout(1, std.time.millis(1)) }
+        store.maker.with { m => m.release(1) }
+        assert !store.waiting().1
+    }
+}
+
+test "a batch doesn't wait for a reader that maps all files" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let b = Batch.new()
+        b.put("{\"id\":1,\"text\":\"first\"}")
+        let _ = store.write(b, 64 << 20)?
+        let held: Vec<Snapshot> = []
+        defer held.drain_with { move s => Snapshot.close(move s) }
+        while store.waiting().0 > 0 { held.push_linear(store.snapshot()?) }
+        assert store.maker.with { m => m.acquire_timeout(1, std.time.millis(1)) }
+        let written = std.sync.WaitFlag.new()
+        let right = std.tasks.run_workers<bool>(2) { k =>
+            if k == 1 {
+                let there = written.wait_timeout(5_000_000_000)
+                store.maker.with { m => m.release(1) }
+                return there
+            }
+            let ok = (try store.write(b, 64 << 20)) is .Ok(_)
+            written.notify_all()
+            ok
+        }
+        assert right == [true, true]
     }
 }
 
