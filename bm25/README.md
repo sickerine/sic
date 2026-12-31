@@ -50,7 +50,7 @@ A Boolean search keeps a set of rows for each list, which is too much for a past
 
 For a question requiring all words, the scorer normally intersects the word lists first and checks the filter on surviving rows. If even the rarest word occurs in more than 65,536 records, it samples the filter. A smaller estimate lets the scorer start with the filter's rows and look each one up in the word lists. The estimate only chooses the order of the checks. It never contributes to the reported total.
 
-Segments carry the lengths and bounds themselves. To find other spellings, the scorer walks a range of the segment dictionary and checks each candidate's stem. For each segment it remembers the 2,048 words last asked for, and up to as many from before.
+Segments carry the lengths and bounds themselves. To find other spellings, the scorer walks a range of the segment dictionary and checks each candidate's stem. For each segment it remembers the 2,048 words last asked for, and up to as many from before. Words with fewer than 32 candidates are remembered apart from the others, as many again, so that they don't push out what took longer to find.
 
 A question holds a lock only while looking up or updating what's remembered of the words. Dictionary scans and scoring run outside the lock. When an upload retires a segment, its outstanding readers can finish on their own snapshot.
 
