@@ -183,11 +183,12 @@ test "many removed rows are read before a search needs them, and few are left to
             assert kept.is_behind(s) == many
             rules.look_at_removed(s, kept, "")
             let asked = 0u64
-            while kept.asked.try_recv() is .Ok(x) { kept.number(s, x); kept.done(x); asked += 1 }
+            while kept.asked.try_recv() is .Ok(x) { assert x.ahead; kept.number(s, x); kept.done(x); asked += 1 }
             assert asked == if many { 4 } else { 0 } && !kept.is_behind(s)
             let gone = Vec.new<Gone>()
             defer gone.drain_with { move x => Gone.release(move x) }
             assert kept.gone(s, "", [s.field("a") ?? 0, s.field("b") ?? 0, s.field("c") ?? 0, s.field("d") ?? 0], if many { 0 } else { 1 << 16 }, mut gone)
+            assert Shared.with_mutex(kept.inner, { mut l => !l.all.any({ x => x.ahead }) })
         }
     }
 }
@@ -401,6 +402,119 @@ test "the numbers of a field's values in many small files hold no value twice af
             assert s.segments() == 17
             let got = rules.count(s, Faceting {}, ["s"], filter.prepare(s, rules)?, kept, "")?
             assert got[0].values == (if turn == 1 { [want[i].clone() for i in 1..want.len()] } else { want.clone() })
+        }
+    }
+}
+
+test "a sweep of many fields does not age the group numbers a search just used" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("sweep")?
+        defer sic.index.Store.close(move store)
+        let fields: Vec<str> = ["f$i" for i in 0..24]
+        let rules = Rules.read(std.json.encode(fields))?
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { filterable: fields.clone(), searchable: ["none"] })
+        let values = std.text.join(["\"$f\":1" for f in fields], ",")
+        for i in 0..3000 { batch.put("{\"id\":$i,$values}") }
+        let _ = store.write(batch, 1 << 24)?
+        let remove = sic.index.Batch.new()
+        for i in 0..2800 { remove.delete("$i") }
+        let _ = store.write(remove, 1 << 24)?
+        let s = store.snapshot()?
+        defer sic.index.Snapshot.close(move s)
+        // One count fits alone. Together with the shared numbers it doesn't.
+        let kept = Numberings.with_room(450)
+        defer Numberings.close(move kept)
+        let f = s.field("f0") ?? 0
+        kept.keep_shares(s, f, sic.index.Shares {})
+        let before = Shared.with_mutex(kept.inner) { mut l => l.clock }
+        rules.look_at_removed(s, kept, "")
+        let asked = 0u64
+        while kept.asked.try_recv() is .Ok(x) { kept.number(s, x); kept.done(x); asked += 1 }
+        assert asked == fields.len()
+        assert Shared.with_mutex(kept.inner, { mut l => l.clock }) == before
+        assert kept.shares(s, f, { x => .Some(x.clone()) }).is_some()
+    }
+}
+
+test "a refreshed count keeps its last use and lack of room ahead only stops another sweep" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("refresh")?
+        defer sic.index.Store.close(move store)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { filterable: ["v"], searchable: ["none"] })
+        for i in 0..4096 { batch.put("{\"id\":$i,\"v\":$i}") }
+        let _ = store.write(batch, 1 << 24)?
+        // The figures and a few removals fit. A thousand removals don't.
+        let kept = Numberings.with_room(36 << 10)
+        defer Numberings.close(move kept)
+        let used = 0u64
+        for upto in [1u64, 2, 1024] {
+            let b = sic.index.Batch.new()
+            for i in 0..upto { b.delete("$i") }
+            let _ = store.write(b, 1 << 24)?
+            let s = store.snapshot()?
+            defer sic.index.Snapshot.close(move s)
+            let f = s.field("v") ?? 0
+            let counts = Vec.new<Gone>()
+            defer counts.drain_with { move x => Gone.release(move x) }
+            if upto == 1 {
+                assert kept.gone(s, "", [f], 1, mut counts)
+                used = Shared.with_mutex(kept.inner) { mut l => l.all[0].used }
+                // Another search advances the clock.
+                kept.keep_shares(s, f, sic.index.Shares {})
+                continue
+            }
+            kept.bring_gone(s, f, true)
+            if upto == 2 {
+                assert Shared.with_mutex(kept.inner, { mut l => l.clock > used && l.all.any({ x => x.gone.is_some() && !x.ahead && x.used == used }) })
+                continue
+            }
+            kept.ask(s, "", gone_of(f), true)
+            assert !(kept.asked.try_recv() is .Ok(_))
+            assert !kept.gone(s, "", [f], 0, mut counts)
+            let .Ok(asked) = kept.asked.try_recv() else { assert false; return }
+            assert !asked.ahead && asked.key == gone_of(f)
+            kept.done(asked)
+        }
+    }
+}
+
+test "a growing count used by searches displaces an unused count in a full cache" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("growing")?
+        defer sic.index.Store.close(move store)
+        let kept = Numberings.new()
+        defer Numberings.close(move kept)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { filterable: ["a", "b"], searchable: ["none"] })
+        for i in 0..256 { batch.put("{\"id\":$i,\"a\":$i,\"b\":$i}") }
+        let _ = store.write(batch, 1 << 24)?
+        for (from, end) in [(0u64, 1u64), (1, 16)] {
+            let remove = sic.index.Batch.new()
+            for i in from..end { remove.delete("$i") }
+            let _ = store.write(remove, 1 << 24)?
+            let s = store.snapshot()?
+            defer sic.index.Snapshot.close(move s)
+            let (a, b) = (s.field("a") ?? 0, s.field("b") ?? 0)
+            let counts = Vec.new<Gone>()
+            defer counts.drain_with { move x => Gone.release(move x) }
+            if from == 0 {
+                // The oldest entry belongs to a search. Only the newest can give way.
+                kept.keep_shares(s, a, sic.index.Shares {})
+                assert kept.gone(s, "", [a], 1, mut counts)
+                kept.bring_gone(s, b, true)
+                kept.room = Shared.with_mutex(kept.inner) { mut l =>
+                    let bytes = 0u64
+                    for i in 0..l.all.len() { bytes += l.all[i].bytes }
+                    bytes
+                }
+                continue
+            }
+            kept.bring_gone(s, a, true)
+            assert kept.gone(s, "", [a], 0, mut counts)
+            assert kept.shares(s, a, { x => .Some(x.clone()) }).is_some()
+            assert Shared.with_mutex(kept.inner, { mut l => l.all.any({ x => x.key == gone_of(b) && x.is_note() && x.ahead }) })
         }
     }
 }
