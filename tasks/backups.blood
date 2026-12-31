@@ -3,7 +3,9 @@ namespace sic.tasks
 // Only the batch worker chooses the point of a backup and writes its outcome. Between the two, the
 // writer of the archive has its own log and names for the files. A crash leaves the tasks enqueued.
 
-fn Engine.backup_dir(e: Engine) -> str { "${e.options.dir}/scratch/saving" }
+priv fn saving_dir(dir: str) -> str { "$dir/scratch/saving" }
+
+fn Engine.backup_dir(e: Engine) -> str { saving_dir(e.options.dir) }
 
 /// Takes a fixed view before another batch may touch the indexes or remove files of tasks.
 fn Engine.back_up(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Error } {
@@ -109,12 +111,12 @@ priv fn Engine.save_pending(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.ta
     if (try e.write_backup(d.group, d.started, mut d.result)) is .Err(x) {
         if x.code != "aborted" { d.result.all_failed(d.group, x) }
     }
-    e.saved_backup(move d)
+    saved_backup(e.busy, e.ledger.queue, move d)
 }
 
-priv fn Engine.saved_backup(e: Engine, move d: Done) {
-    Shared.with_mutex(e.busy) { mut b => b.saved = .Some(d); b.yield_space = false }
-    Shared.with_mutex(e.ledger.queue) { mut q => q.wake() }
+priv fn saved_backup(busy: Shared<Mutex<Busy>>, queue: Shared<Mutex<Queue>>, move d: Done) {
+    Shared.with_mutex(busy) { mut b => b.saved = .Some(d); b.yield_space = false }
+    Shared.with_mutex(queue) { mut q => q.wake() }
 }
 
 priv fn Engine.write_backup(e: Engine, g: Group, started: i64, mut r: Result) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Ranges } fails { Error } {
@@ -152,8 +154,8 @@ priv fn retained(path: str, disk: u64) -> u64 needs { std.sys.Fs } {
     held
 }
 
-fn Engine.held_back(e: Engine, disk: u64) -> u64 needs { std.sys.Fs } {
-    let dir = e.backup_dir()
+fn UploadRoom.held_back(e: UploadRoom, disk: u64) -> u64 needs { std.sys.Fs } {
+    let dir = saving_dir(e.dir)
     let held = retained("$dir/indexes", disk) + retained("$dir/files", disk)
     let path = Shared.with_mutex(e.busy) { mut b => b.archive.clone() }
     if path != "" && (try std.sys.Fs.stat(path)) is .Ok(s) && s.dev == disk && s.nlink <= 1 {
@@ -181,8 +183,31 @@ layer ShortOf(bytes: Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
 
 priv fn given_up() -> Error { Error.new(FULL, "The disk ran out of space during an upload. The backup was stopped to release the files it kept.") }
 
+/// Only the shared state needed to release a backup. The engine itself belongs to one thread.
+pub linear struct UploadRoom {
+    dir: str
+    busy: Shared<Mutex<Busy>>
+    queue: Shared<Mutex<Queue>>
+}
+
+pub fn Engine.upload_room(e: Engine) -> UploadRoom {
+    UploadRoom { dir: e.options.dir.clone(), busy: e.busy.share(), queue: e.ledger.queue.share() }
+}
+
+pub fn UploadRoom.close(move room: UploadRoom) needs { std.sys.Fs } {
+    let UploadRoom { busy, queue, .. } = move room
+    close_busy(move busy)
+    close_queue(move queue)
+}
+
+fn Engine.release_backup(e: Engine, bytes: u64) -> bool needs { std.sys.Fs } {
+    let room = e.upload_room()
+    defer UploadRoom.close(move room)
+    room.release_backup(bytes)
+}
+
 /// Only used while receiving documents, before taking the queue to record their task.
-pub layer UploadFiles(e: Engine): std.sys.Fs needs { std.sys.Fs } {
+pub layer UploadFiles(e: UploadRoom): std.sys.Fs needs { std.sys.Fs } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
         match move (try std.sys.Fs.open(path, how)) {
             .Ok(fd) => move fd,
@@ -203,21 +228,21 @@ pub layer UploadFiles(e: Engine): std.sys.Fs needs { std.sys.Fs } {
 
 /// Asked only when the disk has actually refused a write. A pending backup can be ended here.
 /// Otherwise the writer gives up at the next piece. Don't hold the queue or wait for publication.
-fn Engine.release_backup(e: Engine, bytes: u64) -> bool needs { std.sys.Fs } {
-    let .Some(uid) = Shared.with_mutex(e.ledger.queue) { mut q => match q.saving { .Some(d) => .Some(d.uid), .None => .None } } else { return false }
-    let .Ok(s) = try std.sys.Fs.stat("${e.options.dir}/indexes") else { return false }
+fn UploadRoom.release_backup(e: UploadRoom, bytes: u64) -> bool needs { std.sys.Fs } {
+    let .Some(uid) = Shared.with_mutex(e.queue) { mut q => match q.saving { .Some(d) => Option.Some(d.uid), .None => Option<u32>.None } } else { return false }
+    let .Ok(s) = try std.sys.Fs.stat("${e.dir}/indexes") else { return false }
     // We can't know how much later writes will need. At least cover what just failed.
     if e.held_back(s.dev) < (if bytes == 0 { 4096 } else { bytes }) { return false }
     let (same, pending) = Shared.with_mutex(e.busy) { mut b =>
-        if b.saved.is_some() || !(Shared.with_mutex(e.ledger.queue) { mut q => q.saving is .Some(d) && d.uid == uid }) { return (false, Option<Done>.None) }
+        if b.saved.is_some() || !(Shared.with_mutex(e.queue) { mut q => q.saving is .Some(d) && d.uid == uid }) { return (false, Option<Done>.None) }
         b.yield_space = true
         (true, std.mem.take(mut b.waiting))
     }
     match move pending {
         .Some(d) => {
-            let _ = try std.sys.Fs.remove_tree(e.backup_dir())
+            let _ = try std.sys.Fs.remove_tree(saving_dir(e.dir))
             d.result.all_failed(d.group, given_up())
-            e.saved_backup(move d)
+            saved_backup(e.busy, e.queue, move d)
         },
         .None => {},
     }
