@@ -43,8 +43,11 @@ If a try says anything else, please send its output and start nothing more of th
 1. **2**, before the release of nightly.31: `2-random.sh 258ee76bff151634feb472b985f27b27178cecb1 31`.
 2. **1b, the first count that waits,** if `stores.sh` shows the store in format 8: `sbatch --mem=32G --time=01:15:00 1b-count.sh e8d8a5ca925b9e7ef98841d9548c5d12e1f93cd6 911dbc8c2a58f3d510a3266eb033db9862472c1c 93 searches/hunt-years.json`. Decides whether distinct by year goes into nightly.32 as it is.
 3. **1**, once alone: `1-check.sh 258ee76bff151634feb472b985f27b27178cecb1 7163247a03c0b48276957b0289929139dfa50d16`. It says what the joined state costs against nightly.30, and leaves a store of 10.3 million papers in each format, 6 GB each. NOT GOOD is a likely answer.
-4. **1b and 1** for all else, any number side by side. If the lead says that a format changed under its old number, delete its folder in `$SHARE/sic-batch/stores` first.
-5. **3** once the lead names the commit, then **4**. **2** again for each nightly: `… HASH SEED large` and `… random` are the older kinds.
+4. **Two more counts that wait,** both for nightly.32:
+   - `SEARCHES=searches/near.json sbatch 1-check.sh 406de915429f69411543c3410bf584fc7193ef05 3f6d02d7ea314b7155b0a72c0e83a0e442c91074 --load`: whether NEAR between very common words gets lists of its own. Two loads, likely 7 SU. A second result stands below the first.
+   - `sbatch 1b-count.sh ed856082d2f711aa7b6884b78b0bfc2438322f3f 258ee76bff151634feb472b985f27b27178cecb1 10 searches/at465.json`, once 3 has left a store in format 9: whether reading stored starts before places goes on. Its `replies.ndjson` is needed too.
+5. **1b and 1** for all else, any number side by side. If the lead says that a format changed under its old number, delete its folder in `$SHARE/sic-batch/stores` first.
+6. **3** once the lead names the commit, then **4**. **2** again for each nightly: `… HASH SEED large` and `… random` are the older kinds.
 
 ## All 464.8 million papers, right after 2: from the separate 1,000
 `5-first465.sh` asks 200 searches of a copy on the node, so it needs the store's size and 10 GB more there, some 300 GB. The copy should take some 13 minutes, reckoned from the 395 MB/s of your downloads. After one minute the job knows, and ends if it would take over 55. It never starts sic on the store itself.
@@ -63,6 +66,6 @@ If a try says anything else, please send its output and start nothing more of th
 ## What comes back
 The output of each job is its result, at most 50 lines. All else is in `$SHARE/sic-batch/results`: every count, the 100 dearest searches (`dearest.tsv`), and each difference from Meilisearch as a small file that `compare.py --replay` runs again.
 
-- **NOT GOOD** isn't a failed job. It means over 1% more instructions for a kind of search or for loading, over 5% for one search, another reply, or more read when cold.
+- **NOT GOOD** isn't a failed job. It means over 1% more instructions for a kind of search or for loading, over 5% for one search, another reply, or more read when cold. A few more rounds alone are told but don't count, as that can be the disk's doing.
 - **NO ANSWER, NOT STARTED, NOT BUILT, MISSING** are. Please don't send such a job again before somebody has read why. After MISSING, jobs 1b and 4 go on where it stopped.
 - **Times mean nothing here,** only counts, bytes and rounds. If others use the node's disk, the rounds are missing and it says so.
