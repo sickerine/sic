@@ -417,6 +417,36 @@ with zeros past the last row. Then come u64s of unary counts, low bit first,
 one terminal bit per hit and zero padding. For counts 2 and 3, bits 1 and 4
 are set. The segment's block checksums cover the whole attachment.
 
+### Classes of common words
+
+A segment with at least 4,096 rows may have a `\0classes` attachment. It says for
+each word that more than one of 128 rows has, and at least 128 of them, which rows
+have it in the first searchable field and how early it comes first in any field
+(at place 0, at 1, at 2 or 3, at 4 to 7, or later), and which have it in the second
+field at best, in the third one, or only in others. Search can so leave out documents
+before it reads any place of a word. A missing word says nothing, and neither does an
+attachment made for another order of the first three fields.
+
+Every row with the word is in one of these eight classes. Its rows come in stretches
+of 65,536. Of each stretch the class with the most rows is left out: it's what the
+others leave of the word's list. All others are the smallest of low numbers (u16),
+bits, and gaps packed like positions behind a u16 with their number minus one. Behind
+a word's rows comes a table with 24 bytes for each stretch: eight u16s for where each
+class ends, and a u64 whose low 48 bits say where the stretch begins, from the start of
+the word's rows. Its high 16 bits are two for each class: 0, 1 and 2 for the three
+forms in this order, and 3 for the one that's left out.
+
+The attachment ends with 24 bytes for each word: the offset of its list (`docs` from
+the start of the word section) and that of its rows from the start of the attachment
+as u64s, then how many rows have it in the first field and how many bytes its rows
+take without their table as u32s. Entries are sorted by the word's offset. Then come
+the numbers of all searchable fields in their order as u16s, the number of words (u32),
+the number of fields (u16) and version 1 (u16).
+
+A batch notes the classes while it looks at the places of a word for its blocks. A join
+takes them over from its inputs and only looks at the places of rows whose segment has
+none, or none for the same fields.
+
 ## Columns
 
 ```blood
