@@ -20,11 +20,25 @@ Set `matchingStrategy` to `"all"` to require every remaining word. With `wordFor
 
 A long question finds most of a collection by one of its words, so the number of hits says little. With `"matchingShare": 0.75` a hit has at least 75% of the question's different words, rounded down but at least one, as with Elasticsearch's `minimum_should_match`. Words that no record has count too. Only the records found are scored, so a larger share is quicker. The scores stay the same, and in a hybrid question it applies to the word list only.
 
-Use `offset`, `limit`, `page`, `hitsPerPage`, `filter`, `sort`, `facets`, `attributesToRetrieve`, `attributesToHighlight`, `highlightPreTag`, `highlightPostTag`, `showMatchesPosition`, `attributesToCrop`, `cropLength`, `cropMarker` and `showRankingScore` as on `/search`. With `sort`, that alone decides the order, then the index's ranking rules. `facets` count everything the question finds, also beyond `maxTotalHits`. `sort` can't be used with a `semanticRatio` between 0 and 1. `distinct` and `attributesToSearchOn` only go with a Boolean search, and the index's `distinctAttribute` doesn't apply to questions. Unsupported fields return 400. A question with no searchable words has no hits. The response has the usual `hits` and `estimatedTotalHits`, capped at the index's `maxTotalHits`. A higher `_rankingScore` means a better match within this question. Raw BM25 scores can exceed one.
+Use `offset`, `limit`, `page`, `hitsPerPage`, `filter`, `sort`, `facets`, `attributesToRetrieve`, `attributesToHighlight`, `highlightPreTag`, `highlightPostTag`, `showMatchesPosition`, `attributesToCrop`, `cropLength`, `cropMarker` and `showRankingScore` as on `/search`. With `sort`, that alone decides the order, then the index's ranking rules. `facets` count everything the question finds, also beyond `maxTotalHits`. `sort` can't be used with a `semanticRatio` between 0 and 1. `distinct` and `attributesToSearchOn` only go with a Boolean search alone, and the index's `distinctAttribute` doesn't apply to questions. Unsupported fields return 400. A question with no searchable words has no hits. The response has the usual `hits` and `estimatedTotalHits`, capped at the index's `maxTotalHits`. A higher `_rankingScore` means a better match within this question. Raw BM25 scores can exceed one.
 
 For a hybrid question include `"hybrid": {"embedder": "sample", "semanticRatio": 0.7}`. An embedder configured as `userProvided` also needs a `vector`. A ratio of zero returns the BM25 list and a ratio of one returns the vector list. As on `/search`, the index and tenant filters apply to both sources.
 
 Intermediate ratios use reciprocal rank fusion. For ratio *r*, a word hit contributes *(1 − r) / (60 + rank)* and a vector hit contributes *r / (60 + rank)*. Ranks start at one. A hit in the first 100 of both lists earns both contributions. Otherwise only the larger one counts. This fixed cutoff keeps the order independent of page size. Ties go by internal document number. `_rankingScore` gives the fused score and `semanticHitCount` counts page hits where the vector contribution was larger. If embedding a mixed question fails, its word hits are still available.
+
+## With a Boolean search
+
+A question and a [Boolean search](../boolean/README.md) for the same thing find different records. Send both to get one list:
+
+```json
+{
+  "q": "Does exercise help people with heart failure?",
+  "boolean": "\"heart failure\" AND (exercis* OR \"physical activity\")",
+  "limit": 10
+}
+```
+
+The hits are in the order of the fusion above with a ratio of 0.5, where the Boolean search takes the place of the vectors. `estimatedTotalHits`, `totalHits` and `facets` count every record that either of the two finds. The number is exact and, as for every Boolean search, not cut at `maxTotalHits`. `filter` applies to both. `matchingStrategy` and `matchingShare` apply to the question only. Without `wordForms` the question finds other forms of its words and the Boolean search doesn't. If it's given, it applies to both. With `sort`, that alone decides the order. Words of both are highlighted. `hybrid`, `vector`, `distinct` and `attributesToSearchOn` can't be added, and the index's `distinctAttribute` doesn't apply. Without words in `q` it's the Boolean search alone.
 
 ## How it works
 

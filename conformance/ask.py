@@ -124,6 +124,73 @@ def orders(c):
                         ("invalid_search_distinct", {"distinct": "kind"}), ("invalid_search_attributes_to_search_on", {"attributesToSearchOn": ["text"]}),
                         ("invalid_search_sort", {"sort": ["kind:asc"]}), ("invalid_search_facets", {"facets": ["text"]}), ("invalid_search_matching_share", {"matchingShare": 1.5})]:
         assert c.call("POST", path + "/ask", {"q": "plants", **wrong}, 400)["code"] == code, wrong
+    return records
+
+
+BOOLEANS = [("plant* AND NOT soil", lambda w: bool(w & {"plant", "plants", "planted"}) and "soil" not in w), ("drought OR roots", lambda w: bool(w & {"drought", "roots"})),
+            ("\"leaf\" water", lambda w: {"leaf", "water"} <= w), ("text:soils", lambda w: "soils" in w), ("zebra", lambda w: False), ("NOT leaf", lambda w: "leaf" not in w)]
+
+
+def together(c, records):
+    """A question with a Boolean search for it, against the two asked alone and a look at every record. Goes after `orders`."""
+    r, path = random.Random(3), "/indexes/orders"
+
+    def ask(**body):
+        return c.call("POST", path + "/ask", body)
+
+    def filtered(least):
+        return {"filter": f"year >= {least}"} if least else {}
+
+    # The index's own distinct values count for a Boolean search alone, but not beside a question.
+    c.write("PATCH", path + "/settings", {"distinctAttribute": None})
+    alone = {(text, least): [h["id"] for h in ask(boolean=text, limit=300, **filtered(least))["hits"]] for text, _ in BOOLEANS for least in (None, 2004)}
+    c.write("PATCH", path + "/settings", {"distinctAttribute": "kind"})
+    for text, fits in BOOLEANS:
+        for words in [["plants"], ["drought", "soil"], ["leaf", "water", "root", "zebra"], ["zebra"]]:
+            strategy, least = r.choice(["last", "all"]), r.choice([None, 2004])
+            share = r.choice([None, 0.5, 1]) if strategy == "last" else None
+            groups = [next((v for v in FORMS.values() if w in v), [w]) for w in words]
+            need = len(groups) if strategy == "all" else max(1, int(len(groups) * (share or 0) + 1e-6))
+            half = {"q": " ".join(words), "matchingStrategy": strategy, **({} if share is None else {"matchingShare": share})}
+            more = {"limit": 300, "attributesToRetrieve": ["id"], "showRankingScore": True, **filtered(least)}
+            some = [d for d in records if (fits(set(d["text"].split())) or sum(bool(set(g) & set(d["text"].split())) for g in groups) >= need) and (not least or d["year"] >= least)]
+            about = text, half, least, len(some)
+            lists = [h["id"] for h in ask(**half, **more)["hits"]], alone[text, least]
+            places = {d: [some.index(d) + 1 for some in lists if d in some] for d in {*lists[0], *lists[1]}}
+            scores = {d: (sum if max(p) <= 100 else max)(0.5 / (60 + n) for n in p) for d, p in places.items()}
+            a = ask(**half, boolean=text, **more)
+            got = [h["id"] for h in a["hits"]]
+            assert a["estimatedTotalHits"] == len(some) and len(got) == min(300, len(some)) and set(got) <= {d["id"] for d in some}, (about, a["estimatedTotalHits"])
+            # Equal scores may come in either order.
+            assert len(set(got)) == len(got) and all(abs(h["_rankingScore"] - best) < 1e-9 and abs(scores[h["id"]] - best) < 1e-9 for h, best in zip(a["hits"], sorted(scores.values(), reverse=True))), about
+            for size, start in (0, 0), (10, 0), (7, 95), (150, 120), (20, 290), (5, 400):
+                b = ask(**half, boolean=text, **{**more, "limit": size, "offset": start}, facets=["year", "kind"])
+                assert b["hits"] == a["hits"][start:start + size] and b["estimatedTotalHits"] == len(some), (about, size, start)
+                assert b["facetDistribution"] == {f: {str(v): n for v in {d[f] for d in records} if (n := sum(d[f] == v for d in some))} for f in ("year", "kind")}, (about, size)
+            b = ask(**half, boolean=text, **{**more, "page": 2, "hitsPerPage": 9})
+            assert b["hits"] == a["hits"][9:18] and b["totalHits"] == len(some) and b["totalPages"] == -(-min(300, len(some)) // 9), about
+            b = ask(**half, boolean=text, **more, sort=["year:desc", "id:asc"], facets=["year"])
+            assert [h["id"] for h in b["hits"]] == [d["id"] for d in sorted(some, key=lambda d: (-d["year"], d["id"]))][:300] and b["estimatedTotalHits"] == len(some), about
+            assert sum(b["facetDistribution"].get("year", {}).values()) == len(some), about
+    # Words of one alone keep their own rule for word forms, and all are marked.
+    a = ask(q="planted", boolean="roots", limit=300, attributesToHighlight=["text"])
+    for h in a["hits"]:
+        words = h["text"].split()
+        assert h["_formatted"]["text"].split() == [f"<em>{w}</em>" if w in FORMS["plant"] + ["roots"] else w for w in words], h
+    # Without words in `q` it's the Boolean search alone.
+    for blank in "", "  ":
+        assert ask(q=blank, boolean="roots", showRankingScore=True)["hits"] == ask(boolean="roots", showRankingScore=True)["hits"]
+    a = ask(q="plants", boolean="1. plant*.mp.\n2. root$.mp.\n3. 1 or 2")
+    assert a["booleanRead"]["from"] == "Ovid" and a["hits"], a
+    for body, code, message in [
+        ({"boolean": "(plant"}, "boolean", "Index `orders`: Invalid `boolean`: The bracket at character 1 is never closed."),
+        ({"vector": [1, 0], "hybrid": {"embedder": "v", "semanticRatio": 0.5}}, "boolean", "`boolean` can't be used together with `hybrid`."),
+        ({"distinct": "kind"}, "distinct", "On this route `distinct` can only be used together with `boolean` and without `q`."),
+        ({"attributesToSearchOn": ["text"]}, "attributes_to_search_on", "On this route `attributesToSearchOn` can only be used together with `boolean` and without `q`."),
+    ]:
+        x = c.call("POST", path + "/ask", {"q": "plants", "boolean": "roots", **body}, 400)
+        assert (x["code"], x["message"]) == ("invalid_search_" + code, message), x
+    assert "boolean" in c.call("POST", path + "/search", {"q": "plants", "boolean": "roots"}, 400)["message"]
 
 
 def check(binary, folder):
@@ -202,7 +269,7 @@ def check(binary, folder):
         assert [h["id"] for h in tenant.call("POST", ask, hybrid)["hits"]] == [3]
         c.call("POST", ask, dict(hybrid, vector=[1]), 400)
         pages(c)
-        orders(c)
+        together(c, orders(c))
         c.write("POST", path + "/compact", {})
         c.call("POST", ask, {"q": "running"})
         c.write("POST", "/snapshots", {})
