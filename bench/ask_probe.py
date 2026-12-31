@@ -119,7 +119,7 @@ def measure(args, store, stack):
                 for variant in range(2):
                     kind = ("full", "bare")[(turn + variant) % 2]
                     for order in range(2):
-                        side = (order + bank + turn + variant) % 2
+                        side = (order + bank + turn) % 2
                         proc, client, _ = clients[side]
                         tids, read = readers[side]
                         values = {key: [] for key in events}
