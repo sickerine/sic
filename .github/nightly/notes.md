@@ -3,6 +3,8 @@ only the points that weren't there for the one before, of the others all. A poin
 
 ## What's new
 
+- Searches with a filter that leaves few papers need 57% fewer processor instructions since 0.1.0-nightly.39 among 10.3 million papers, as sic no longer searches twice and reads the few papers themselves where that's cheaper. That's also far less than with 0.1.0-nightly.36. The answers are the same.
+- sic is built with Blood 0.0.30 since 0.1.0-nightly.39. Loading needs 1 to 3% fewer processor instructions, and the program is 1 to 2% smaller.
 - Searches in a collection that changes are far cheaper since 0.1.0-nightly.38, as sic no longer counts a word's records one by one once any were deleted. Among made-up records three words need 4.0 million processor instructions instead of 18.7, a misspelled one among them 3.0 instead of 19.4 and a title 2.9 instead of 29.6. That's also less than with 0.1.0-nightly.36. The answers are the same.
 - A server with many indexes is back sooner after it was killed since 0.1.0-nightly.38: with 10,000 shops of 1,000 products it answers 16 ms after the start instead of 379 if something had changed before, and 17 ms instead of 193 right after a new setting in each. Meilisearch takes 30 and 29 ms.
 - Stopping such a server takes 5 ms right after loading it since 0.1.0-nightly.38 instead of 1,006, 6 ms after a new setting in each shop instead of 401, and 3 ms otherwise instead of 393.
