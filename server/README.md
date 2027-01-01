@@ -175,7 +175,7 @@ those it has a second time. If it knows how many come, it learns once, from at m
 That's worth it from about 400,000 documents on. A wrong number only costs time or room: with one that's far too large, up to 400,000 documents stay as the first small sample taught to pack them.
 While small uploads keep coming, or with little memory, it can only learn from fewer. Then it may learn a few times, each time from at least four times as many as before.
 Uploads don't wait while it learns, though those that follow take a little longer. What was there before is packed anew once they pause at the earliest, so on few processors
-the load takes some 5% longer until nothing is left to do than if they had waited. If half the memory for indexing isn't enough to learn, they do wait: with four processors some
+the load takes some 5 to 10% longer until nothing is left to do than if they had waited. If half the memory for indexing isn't enough to learn, they do wait: with four processors some
 ten seconds for a million documents, more for more.
 
 What does nothing is named at the start if it was given, except `--no-analytics`, and so is every variable that begins with
