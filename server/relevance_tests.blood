@@ -1,0 +1,165 @@
+namespace sic.server
+
+priv fn result_ids(reply: std.json.Value) -> Vec<u64> {
+    [member(hit, "id").as_u64() ?? 99 for hit in items_of(member(reply, "hits"))]
+}
+
+priv fn ordered_scores(reply: std.json.Value) needs { std.test.Asserts } {
+    let before = 1.0
+    for hit in items_of(member(reply, "hits")) {
+        let score = member(hit, "_rankingScore").as_f64() ?? -1.0
+        assert score >= 0.0 && score <= before
+        before = score
+    }
+}
+
+test "ordinary questions respect phrases, exclusions, fields and page boundaries" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        let app = App.new(Options {})?
+        defer App.close(move app)
+        let old = App.new(Options.read(["--search-mode=meilisearch"])?)?
+        defer App.close(move old)
+        let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+        defer sic.tasks.Engine.close(move e)
+        let settings = std.json.Value.parse(r#"{"filterableAttributes":["g","id"],"sortableAttributes":["id"],"searchableAttributes":["title","body"]}"#)?
+        let docs: Vec<str> = [r#"{"id":0,"g":"a","title":"red blue"}"#, r#"{"id":1,"g":"a","title":"blue red green pink"}"#,
+            r#"{"id":2,"g":"b","title":"black","body":"green"}"#, r#"{"id":3,"g":"b","title":"red blue white"}"#]
+        let file = e.new_file()
+        std.sys.Fs.write_atomic(file, std.bytes.of_str(std.text.join(docs, "\n")))?
+        let _ = e.enqueue(.Configure { index: "x", settings, reset: false, new_index: true }, .None)?
+        let _ = e.enqueue(.Add { index: "x", file, count: docs.len(), primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+        while e.step()? {}
+        let path = "/indexes/x/search"
+        let q = r#""q":"missing \"red blue\" green pink -white","showRankingScore":true"#
+        let page = answer_to(app, e, path, "{$q,\"facets\":[\"g\"],\"attributesToHighlight\":[\"title\"]}")
+        assert result_ids(page) == [0, 1, 2]
+        assert member(page, "estimatedTotalHits").as_u64() == .Some(3)
+        assert member(page, "facetDistribution").encode() == r#"{"g":{"a":2,"b":1}}"#
+        assert page.encode().contains("<em>blue</em>")
+        ordered_scores(page)
+        let narrow = answer_to(app, e, path, "{$q,\"attributesToSearchOn\":[\"title\"]}")
+        assert result_ids(narrow) == [0, 1]
+        assert result_ids(answer_to(app, e, path, "{$q,\"filter\":\"g = b\"}")) == [2]
+        for i in 0..3 {
+            let by_page = answer_to(app, e, path, "{$q,\"page\":${i + 1},\"hitsPerPage\":1}")
+            let by_offset = answer_to(app, e, path, "{$q,\"offset\":$i,\"limit\":1}")
+            assert result_ids(by_page) == [i] && result_ids(by_offset) == [i]
+            assert member(by_page, "totalHits").as_u64() == .Some(3)
+            assert member(by_page, "hits").encode() == member(by_offset, "hits").encode()
+        }
+        let plain = r#""q":"missing red blue green pink""#
+        let last = answer_to(app, e, path, "{$plain,\"matchingStrategy\":\"last\"}")
+        assert result_ids(last).is_empty()
+        assert result_ids(answer_to(old, e, path, "{$plain}")).is_empty()
+        assert result_ids(answer_to(app, e, path, "", "", .Get, "q=missing%20red%20blue%20green%20pink")).len() == 4
+        for extra in [r#""sort":["id:desc"]"#, r#""rankingScoreThreshold":0.1"#, r#""showRankingScoreDetails":true"#, r#""matchingStrategy":"all""#] {
+            assert result_ids(answer_to(app, e, path, "{$plain,$extra}")).is_empty()
+        }
+        let query = "{\"indexUid\":\"x\",$plain}"
+        let fed = answer_to(app, e, "/multi-search", "{\"federation\":{},\"queries\":[$query]}")
+        assert member(fed, "hits").encode() == "[]"
+        let count = "{\"indexUid\":\"x\",$plain,\"limit\":0,\"facets\":[\"g\"],\"filter\":\"g = a\"}"
+        let separate = answer_to(app, e, "/multi-search", "{\"queries\":[$query,$count,$count]}")
+        let results = items_of(member(separate, "results"))
+        assert results.len() == 3
+        assert result_ids(results[0]).len() == 4
+        for i in 1..3 { assert member(results[i], "facetDistribution").encode() == r#"{"g":{"a":2}}"# }
+        let distinct = r#""q":"red blue green pink white","distinct":"g","showRankingScore":true"#
+        let together = result_ids(answer_to(app, e, path, "{$distinct}"))
+        assert together.len() == 2
+        for i in 0..2 {
+            let number = i + 1
+            let by_page = answer_to(app, e, path, "{$distinct,\"page\":$number,\"hitsPerPage\":1}")
+            let by_offset = answer_to(app, e, path, "{$distinct,\"offset\":$i,\"limit\":1}")
+            assert result_ids(by_page) == [together[i]] && result_ids(by_offset) == [together[i]]
+            assert member(by_page, "totalHits").as_u64() == .Some(2)
+        }
+        let short = r#""q":"green red","showRankingScore":true"#
+        let full = answer_to(app, e, path, "{$short,\"attributesToHighlight\":[\"title\",\"body\"]}")
+        let ids = result_ids(full)
+        assert ids.len() == 4 && ids[0] == 1
+        ordered_scores(full)
+        assert full.encode().contains("<em>green</em>") && full.encode().contains("<em>red</em>")
+        assert result_ids(answer_to(app, e, path, "{$short,\"matchingStrategy\":\"all\"}")) == [1]
+        assert result_ids(answer_to(app, e, path, "{$short,\"matchingStrategy\":\"last\"}")) == result_ids(answer_to(old, e, path, "{$short}"))
+        let with_facets = answer_to(app, e, path, "{$short,\"facets\":[\"g\"]}")
+        assert result_ids(with_facets) == ids
+        assert member(with_facets, "facetDistribution").encode() == r#"{"g":{"a":2,"b":2}}"#
+        assert result_ids(answer_to(app, e, path, "{$short,\"attributesToSearchOn\":[\"title\"]}")).len() == 3
+        assert result_ids(answer_to(app, e, path, "{$short,\"filter\":\"g = b\"}")).len() == 2
+        for i in 0..4 {
+            let number = i + 1
+            let p = answer_to(app, e, path, "{$short,\"page\":$number,\"hitsPerPage\":1}")
+            assert member(p, "totalHits").as_u64() == .Some(4)
+            assert result_ids(p) == [ids[i]]
+            assert result_ids(answer_to(app, e, path, "{$short,\"offset\":$i,\"limit\":1}")) == [ids[i]]
+        }
+        let grouped = answer_to(app, e, path, "{$short,\"distinct\":\"g\",\"facets\":[\"g\"]}")
+        assert result_ids(grouped).len() == 2 && result_ids(grouped)[0] == 1
+        assert member(grouped, "facetDistribution").encode() == r#"{"g":{"a":1,"b":1}}"#
+        let second = answer_to(app, e, path, "{$short,\"distinct\":\"g\",\"page\":2,\"hitsPerPage\":1}")
+        assert result_ids(second) == [result_ids(grouped)[1]] && member(second, "totalHits").as_u64() == .Some(2)
+        let none = answer_to(app, e, path, "{$short,\"limit\":0}")
+        assert result_ids(none).is_empty() && member(none, "estimatedTotalHits").as_u64() == .Some(4)
+        let open = result_ids(answer_to(app, e, path, r#"{"q":"red gre"}"#))
+        assert open.len() == 3 && open[0] == 1
+        let long = result_ids(answer_to(app, e, path, r#"{"q":"missing absent gone red gre"}"#))
+        assert long.len() == 3 && !long.contains(2)
+        assert result_ids(answer_to(app, e, path, r#"{"q":"missing absent gone red green"}"#)).len() == 4
+        // The question scorer has no spelling for the misspelling. The old first page still has two hits.
+        let typo = r#""q":"grene nowhere""#
+        let kept = answer_to(app, e, path, "{$typo,\"facets\":[\"g\"]}")
+        let familiar = answer_to(old, e, path, "{$typo,\"facets\":[\"g\"]}")
+        assert result_ids(familiar).len() == 2
+        assert result_ids(kept) == result_ids(familiar)
+        assert member(kept, "facetDistribution").encode() == member(familiar, "facetDistribution").encode()
+        for i in 0..2 {
+            let part = answer_to(app, e, path, "{$typo,\"offset\":$i,\"limit\":1}")
+            assert result_ids(part) == [result_ids(familiar)[i]]
+        }
+        let longer = r#"{"q":"grene nowhere absent missing nonexistent"}"#
+        assert result_ids(answer_to(app, e, path, longer)) == result_ids(familiar)
+        let changed = std.json.Value.parse(r#"{"rankingRules":["words","typo"]}"#)?
+        let _ = e.enqueue(.Configure { index: "x", settings: changed, reset: false, new_index: false }, .None)?
+        while e.step()? {}
+        assert result_ids(answer_to(app, e, path, "{$plain}")).is_empty()
+    }
+}
+
+test "ordinary questions preserve a full page and its cap with a live prefix" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        let app = App.new(Options {})?
+        defer App.close(move app)
+        let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+        defer sic.tasks.Engine.close(move e)
+        let rng = std.rand.seeded(seed)
+        let most = 5 + rng.below(20)
+        let settings = "{\"searchableAttributes\":[\"t\"],\"filterableAttributes\":[\"g\"],\"pagination\":{\"maxTotalHits\":$most}}"
+        let _ = e.enqueue(.Configure { index: "x", settings: std.json.Value.parse(settings)?, reset: false, new_index: true }, .None)?
+        let docs: Vec<str> = []
+        for i in 0..100 {
+            let t = if i < most { "lunar quiet wind" } else if rng.below(2) == 0 { "wind quiet lunar" } else { "lunar" }
+            let g = rng.below(20)
+            docs.push("{\"id\":$i,\"t\":\"$t\",\"g\":$g}")
+        }
+        let file = e.new_file()
+        std.sys.Fs.write_atomic(file, std.bytes.of_str(std.text.join(docs, "\n")))?
+        let _ = e.enqueue(.Add { index: "x", file, count: docs.len(), primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+        while e.step()? {}
+        let path = "/indexes/x/search"
+        for text in ["lunar qu", "lunar quiet wind", "lunar quiet wi", "lunar qiuet"] {
+            let q = "\"q\":\"$text\",\"showRankingScore\":true"
+            let expected = result_ids(answer_to(app, e, path, "{$q,\"matchingStrategy\":\"all\",\"limit\":$most}"))
+            let page = answer_to(app, e, path, "{$q,\"limit\":$most}")
+            ordered_scores(page)
+            assert member(page, "estimatedTotalHits").as_u64() == .Some(most)
+            let got = result_ids(page)
+            assert got.len() == most && got.slice(0, expected.len()) == expected
+            assert result_ids(answer_to(app, e, path, "{$q,\"limit\":$most,\"facets\":[\"g\"]}")) == got
+            for i in 0..most {
+                let part = answer_to(app, e, path, "{$q,\"offset\":$i,\"limit\":1}")
+                assert result_ids(part) == [got[i]]
+            }
+        }
+    }
+}
