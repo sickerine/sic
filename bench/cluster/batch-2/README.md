@@ -25,7 +25,7 @@ Four jobs in the same folder, sent apart from the ten above and not in their sum
 
 **79.5 SU at most.** Hours are reckoned from runs on another machine with two million products, not measured here.
 
-    ./fetch.sh 33 && ./products-fetch.sh           # where there's internet
+    ./fetch.sh 35 && ./products-fetch.sh           # where there's internet
     sbatch products-try.sh                         # read it, then
     sbatch products-b.sh; sbatch products-a.sh     # read a, then
     sbatch products-c.sh
@@ -40,14 +40,14 @@ Four jobs in the same folder, sent apart from the ten above and not in their sum
 ## Before
 `SHARE` is lasting storage, `NODE` the node's own disk if neither `$SLURM_TMPDIR` nor `$TMPDIR` is, `OPENALEX` the folder with the 103 files of 10,300,310 papers, `PAPERS` the one with Semantic Scholar's papers-000.jsonl.gz to papers-127.jsonl.gz. `LIBRARIES` is only needed on nodes with a glibc older than 2.39, for Meilisearch: the folder with Ubuntu 24.04's libraries, `ld-linux-x86-64.so.2` among them, the same as for batch 1. The jobs make their own wrapper from it. All are exported and whole paths. In this folder, where there's internet:
 
-    ./fetch.sh 33 && CASES=default,1000,8 MINUTES=14 sbatch --time=00:21:00 uploads-6.sh
+    ./fetch.sh 35 && CASES=default,1000,8 MINUTES=14 sbatch --time=00:21:00 uploads-6.sh
     for i in 1 2 3 4 5 6; do sbatch uploads-$i.sh; done    # once that has been read
     sbatch capacity-1.sh                           # then
     ./seekstorm-fetch.sh && mkdir -p $SHARE/batch-2/one && ln -sf "$(ls "$OPENALEX"/*.ndjson.* | head -1)" $SHARE/batch-2/one/
     OPENALEX=$SHARE/batch-2/one TURNS=1 MINUTES=13 sbatch --time=00:45:00 seekstorm.sh
     sbatch seekstorm.sh                            # last, once that has been read
 
-The numbers are for nightly.33. No other version of sic goes into a table with it.
+The numbers are for nightly.35. No other version of sic goes into a table with it.
 
 ## First: at most 2.1, 5 and 9 SU, each read before the others of its kind go out
 
