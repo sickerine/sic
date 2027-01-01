@@ -5,7 +5,7 @@ as the server. It needs a list of local OpenAlex gzip files, one per line, each 
 paper count and one space. Order matters. The classifier also needs Python and NumPy.
 
 ```sh
-mkdir -p fitted/sample
+mkdir fitted
 ./subjects words fitted/sample training-files 10
 python3 bench/subject_order/learn.py fitted
 ```
@@ -31,10 +31,12 @@ BLOOD_THREADS=8 ./subjects sort fitted/tree files sample/indexes/0 scratch part0
 
 Replace `sample/indexes/0` with the actual index folder containing the manifest. Keep it unchanged.
 The last argument puts every eighth paper ahead of the subjects, preserving a mixed prefix.
-Within a subject, ties keep input order. Use `-` instead of an index directory to produce the
-same order as zstd-compressed NDJSON. Unsupported rows also take that path. Use unique OpenAlex IDs.
+Within a subject, papers keep input order. Use `-` instead of an index directory to produce the
+same order as zstd-compressed NDJSON. Unsupported rows also take that path and come after all others. Use unique OpenAlex IDs.
 
-Each input file gets one temporary file in scratch. Both scratch and output must be empty before
-sorting. Allow room for both copies until the sort succeeds. Use at least 256 MiB of indexing
-memory for the prepared files. Give each machine different output and scratch folders, and
-each slice its own range of document numbers. A nonzero exit means the output is incomplete.
+Both steps write to a folder of the same name with `.unfinished` and rename it after the last file,
+so a folder that's there is whole. To repeat a step, remove its folder first. What an interrupted run
+left is removed by itself. Each input file gets one temporary file in scratch until the sort ends.
+Allow room for both copies. Each thread holds up to 256 MiB of papers and 64 MiB to write them.
+Keep the source files unchanged meanwhile. Use at least 256 MiB of indexing memory for the prepared
+files. Give each slice its own range of document numbers.

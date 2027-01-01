@@ -14,7 +14,7 @@ priv const USAGE: str = """
     """
 
 priv const NODES: u64 = 4096
-/// How many bytes of papers a thread collects before it packs them, sorted.
+/// How many bytes of papers a thread collects at most before it packs them, sorted. One larger paper can go over.
 priv const TOGETHER: u64 = 256 << 20
 priv const PART: u64 = 32 << 20
 priv const GZIP_READ: u64 = 1 << 20
@@ -245,9 +245,10 @@ fn Reader.authors(mut r: Reader, s: sic.text.Splitter, line: [u8], from: u64, to
 
 priv fn wrong_paper(path: str, n: u64) -> SortError { SortError { what: "$path: paper $n isn't as expected" } }
 
-/// Writes the words of papers from all over the files, each word once a paper.
-priv fn words(to: str, list: str, every: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { SortError } {
+/// Writes the words of papers from all over the files, each word once a paper. The folder of papers `output` comes last.
+priv fn words(output: str, list: str, every: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { SortError } {
     let files = sources(list)?
+    let to = unfinished(output)?
     let s = sic.text.Splitter.new(sic.text.Settings {})
     let places = [i for i in 0..files.len()]
     let read = std.tasks.par_map_dynamic(places, 1, { i => try words_of(s, files[i], every, name(to, i, "ndjson")) })
@@ -258,8 +259,9 @@ priv fn words(to: str, list: str, every: u64) needs { std.sys.Fs, std.tasks.Task
             .Err(e) => fail e
         }
     }
-    std.sys.Fs.write_atomic("$to.papers", papers) catch { e => fail io(e) }
-    std.sys.Fs.write_atomic("$to.words", hashes) catch { e => fail io(e) }
+    std.sys.Fs.write_atomic("$output.papers", papers) catch { e => fail io(e) }
+    std.sys.Fs.write_atomic("$output.words", hashes) catch { e => fail io(e) }
+    publish(output)?
 }
 
 priv fn words_of(s: sic.text.Splitter, f: File, every: u64, path: str) -> (std.bytes.Bytes, std.bytes.Bytes) needs { std.sys.Fs } fails { SortError } {
@@ -352,14 +354,23 @@ priv fn scatter(file: u64, fd: std.os.Fd, mut offset: u64, payload: std.bytes.By
         total += n
     }
     let order = Vec.filled<u64>(rows.len(), 0)
-    for i in 0..rows.len() {
-        let subject = rows[i].subject
-        order[starts[subject]] = i
-        starts[subject] += 1
+    // Of a subject first those that are prepared, or one of the others between them would begin a frame each time.
+    for prepared in [true, false] {
+        for i in 0..rows.len() {
+            if rows[i].prepared != prepared { continue }
+            let subject = rows[i].subject
+            order[starts[subject]] = i
+            starts[subject] += 1
+        }
     }
     let i = 0u64
-    let buffer = Vec.with_capacity<u8>(payload.len())
+    let buffer = Vec.with_capacity<u8>(PART)
     while i < order.len() {
+        if buffer.len() >= PART {
+            std.sys.Fs.write_all(fd, buffer) catch { e => fail io(e) }
+            offset += buffer.len()
+            buffer.clear()
+        }
         let first = rows[order[i]]
         let (start, begin) = (buffer.len(), i)
         while i < order.len() {
@@ -411,7 +422,6 @@ priv fn sort_file(tree: Tree, split: sic.text.Splitter, file: File, i: u64, scra
     let rows: Vec<Paper> = []
     let payload = std.bytes.Bytes.with_capacity(PART)
     let zstd = std.compress.zstd.Encoder.new()
-    let used = 0u64
     let offset = 0u64
     let frames: Vec<Frame> = []
     for n in 0..file.papers {
@@ -423,7 +433,6 @@ priv fn sort_file(tree: Tree, split: sic.text.Splitter, file: File, i: u64, scra
             tree.known(reader.found, (n + 1).to_u32(), mut seen, mut known)
             subject = tree.subject(known).to_u64() + 1
         }
-        used += raw.len()
         let from = payload.len()
         checked.clear()
         let prepared = !seed.is_empty() && raw.len() < PART && slice_line(raw.view_of()[..raw.len() - 1], mut checked) &&
@@ -434,9 +443,8 @@ priv fn sort_file(tree: Tree, split: sic.text.Splitter, file: File, i: u64, scra
         }
         if !prepared { payload.push_bytes(raw) }
         rows.push(Paper { subject, from, to: payload.len(), prepared })
-        if used >= TOGETHER || n + 1 == file.papers {
+        if payload.len() > TOGETHER - PART || n + 1 == file.papers {
             scatter(i, fd, mut offset, payload, rows, mut frames, mut zstd)?
-            used = 0
             payload.clear()
             rows.clear()
         }
@@ -451,19 +459,48 @@ priv fn finish(dir: str, number: u64, project: [sic.index.SliceProjector], prepa
         if project.is_empty() { fail SortError { what: "sample changed during sort" } }
         let out = std.bytes.Bytes.with_capacity(rows.len() + 32)
         project[0].run(rows, mut out)
-        std.sys.Fs.write_atomic(name(dir, number, "sicrun"), out) catch { e => fail io(e) }
+        write_synced(name(dir, number, "sicrun"), out)?
     } else {
-        std.sys.Fs.write_atomic(name(dir, number, "ndjson.zst"), rows) catch { e => fail io(e) }
+        write_synced(name(dir, number, "ndjson.zst"), rows)?
     }
 }
 
-priv fn sort(tree_path: str, list: str, dir: str, scratch: str, to: str, first: u64)
+priv fn write_synced(path: str, bytes: [u8]) needs { std.sys.Fs } fails { SortError } {
+    let fd = std.sys.Fs.open(path, .Truncate) catch { e => fail io(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes) catch { e => fail io(e) }
+    std.sys.Fs.sync(fd, .Stable) catch { e => fail io(e) }
+}
+
+priv fn sync_dir(path: str) needs { std.sys.Fs } fails { SortError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path)) catch { e => fail io(e) }
+}
+
+/// An empty folder that only this program writes in. What a run that was interrupted left there goes.
+priv fn own_folder(path: str) needs { std.sys.Fs } fails { SortError } {
+    if std.sys.Fs.exists(path) catch { e => fail io(e) } { std.sys.Fs.remove_tree(path) catch { e => fail io(e) } }
+    std.sys.Fs.make_dir_all(path) catch { e => fail io(e) }
+}
+
+/// Where the files of `output` are until the last is there, so that nobody takes some of them for all.
+priv fn unfinished(output: str) -> str needs { std.sys.Fs } fails { SortError } {
+    if output.ends_with("/") { fail SortError { what: "leave out the slash at the end of $output" } }
+    if std.sys.Fs.exists(output) catch { e => fail io(e) } { fail SortError { what: "$output is there already" } }
+    own_folder("$output.unfinished")?
+    "$output.unfinished"
+}
+
+priv fn publish(output: str) needs { std.sys.Fs } fails { SortError } {
+    sync_dir("$output.unfinished")?
+    std.sys.Fs.rename("$output.unfinished", output) catch { e => fail io(e) }
+    sync_dir(std.path.parent(output) ?? ".")?
+}
+
+priv fn sort(tree_path: str, list: str, dir: str, scratch_in: str, output: str, first: u64)
     needs { std.sys.Fs, std.tasks.Tasks } fails { SortError } {
-    for folder in [to.clone(), scratch.clone()] {
-        std.sys.Fs.make_dir_all(folder) catch { e => fail io(e) }
-        if !(std.sys.Fs.list(folder) catch { e => fail io(e) }).is_empty() { fail SortError { what: "$folder must be empty" } }
-    }
-    if scratch == to { fail SortError { what: "use separate output and scratch folders" } }
+    let to = unfinished(output)?
+    let scratch = "$scratch_in/${std.path.file_name(output) ?? "papers"}.unsorted"
+    own_folder(scratch)?
     let tree = Tree.read(tree_path)?
     let split = sic.text.Splitter.new(sic.text.Settings {})
     let files = sources(list)?
@@ -480,8 +517,10 @@ priv fn sort(tree_path: str, list: str, dir: str, scratch: str, to: str, first: 
     }
     let rows = std.bytes.Bytes.with_capacity(PART)
     let (number, prepared) = (0u64, false)
-    for group in subjects {
+    // All prepared papers come before the others, so the two kinds take turns once and not in each subject.
+    for kind in [true, false] { for group in subjects {
         for frame in group {
+            if frame.prepared != kind { continue }
             if !rows.is_empty() && (frame.prepared != prepared || rows.len() + frame.bytes > PART) {
                 finish(to, number, project, prepared, rows)?
                 number += 1
@@ -498,8 +537,10 @@ priv fn sort(tree_path: str, list: str, dir: str, scratch: str, to: str, first: 
             }
             if std.hash.wyhash(rows.view_range(from, rows.len()), 0) != frame.sum { fail SortError { what: "damaged spill file" } }
         }
-    }
+    } }
     if !rows.is_empty() { finish(to, number, project, prepared, rows)? }
+    publish(output)?
+    std.sys.Fs.remove_tree(scratch) catch { e => fail io(e) }
 }
 
 test "OpenAlex sorting keeps each place once across spaces, tied words and empty lists" {
@@ -513,7 +554,7 @@ test "OpenAlex sorting keeps each place once across spaces, tied words and empty
     assert std.bytes.eq(out, std.bytes.of_str("{\"id\":\"W4\",\"abstract\":\"\"}\n"))
 }
 
-test "OpenAlex sorting keeps ties in order across files and sends an unsupported record through JSON" {
+test "OpenAlex sorting keeps ties in order across files, sends unsupported records through JSON at the end and shows only whole folders" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let dir = "/sample"
         {
@@ -533,15 +574,25 @@ test "OpenAlex sorting keeps ties in order across files and sends an unsupported
         for i in 0..2 {
             let data = std.bytes.Bytes.new()
             for n in i * 3..i * 3 + 3 {
-                let more = if n == 2 { ",\"extra\":true" } else { "" }
+                // Between others, in both files.
+                let more = if n == 1 || n == 4 { ",\"extra\":true" } else { "" }
                 data.push_str("{\"id\":\"https://openalex.org/W$n\",\"title\":\"red $n\"$more}\n")
             }
             std.sys.Fs.write("/$i.gz", std.compress.gzip.compress(data))?
         }
         std.sys.Fs.write_atomic("/files", std.bytes.of_str("3 /0.gz\n3 /1.gz\n"))?
-        words("/sample", "/files", 2)?
-        assert std.sys.Fs.read("/sample.papers")?.len() == 12
+        words("/papers", "/files", 2)?
+        assert std.sys.Fs.read("/papers.papers")?.len() == 12 && std.sys.Fs.list("/papers")?.len() == 2
+        assert (try words("/papers", "/files", 2)) is .Err(e) && e.what.contains("there already")
+        // What an interrupted run left isn't taken for papers of this one.
+        for path in ["/out.unfinished", "/scratch/out.unsorted"] {
+            std.sys.Fs.make_dir_all(path)?
+            std.sys.Fs.write("$path/000000000009.ndjson.zst", [1])?
+        }
+        std.sys.Fs.write("/files-short", std.bytes.of_str("3 /0.gz\n4 /1.gz\n"))?
+        assert (try sort("/tree", "/files-short", dir, "/scratch", "/out", 3)) is .Err(_) && !std.sys.Fs.exists("/out")?
         sort("/tree", "/files", dir, "/scratch", "/out", 3)?
+        assert !std.sys.Fs.exists("/out.unfinished")? && std.sys.Fs.list("/scratch")?.is_empty()
         let files = SliceFiles.new(Options { slice_documents: .Some("/out") })?
         let stamp = sic.index.start_slice(dir, 17)?
         let store = sic.index.Store.open(dir)?
@@ -562,10 +613,10 @@ test "OpenAlex sorting keeps ties in order across files and sends an unsupported
             let change = store.write(b, 64 << 20)?
             assert change.outcomes.all({ result => result.error.is_none() })
         }
-        assert packed == 2 && ordinary == 1
+        assert packed == 1 && ordinary == 1
         let s = store.snapshot()?
         defer sic.index.Snapshot.close(move s)
-        let expected = ["W0", "W3", "W1", "W2", "W4", "W5"]
+        let expected = ["W0", "W3", "W2", "W5", "W1", "W4"]
         for i in 0..expected.len() { assert s.number(expected[i]) == .Some((17 + i).to_u32()) }
     }
 }
