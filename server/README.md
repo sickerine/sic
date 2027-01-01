@@ -174,6 +174,9 @@ that an index is going to have. sic learns from the first documents how to pack 
 those it has a second time. If it knows how many come, it learns once, from at most 100,000, or 200,000 if 20 million or more come, as soon as it has four times as many, or 400,000.
 That's worth it from about 400,000 documents on. A wrong number only costs time or room: with one that's far too large, up to 400,000 documents stay as the first small sample taught to pack them.
 While small uploads keep coming, or with little memory, it can only learn from fewer. Then it may learn a few times, each time from at least four times as many as before.
+Uploads don't wait while it learns, though those that follow take a little longer. What was there before is packed anew once they pause at the earliest, so on few processors
+the load takes some 5 to 10% longer until nothing is left to do than if they had waited. If half the memory for indexing isn't enough to learn, they do wait: with four processors some
+ten seconds for a million documents, more for more.
 
 What does nothing is named at the start if it was given, except `--no-analytics`, and so is every variable that begins with
 `MEILI_` and isn't known. [options.blood](options.blood) has them all,
@@ -275,7 +278,7 @@ for each processor and at least 10 (`QUICK`), however many clients ask, and up t
 
 | What | At most | For each | Set by |
 | --- | --- | --- | --- |
-| Indexing and joins | 1 GiB, or a quarter of the memory there is if that's less: the machine's or the least limit of its groups (cgroup v1 or v2). Each time the system ends sic because memory ran out, it's started again with half of that, but at least 16 MiB, and the next start after a week without such an end gets twice as much again; a running server keeps what it has. Joins beside batches and small ones always take 16 MiB and aren't made smaller. If its group has `memory.oom.group`, the system ends the keeper too, and the next start has all of it again. A budget and no hard limit: the peak can be higher, see below | server | `--max-indexing-memory`, `usual_memory` in [tasks.blood](../tasks/tasks.blood), `working_memory` in [write.blood](../index/write.blood), `join_limit` in [merge.blood](../index/merge.blood) |
+| Indexing and joins | 1 GiB, or a quarter of the memory there is if that's less: the machine's or the least limit of its groups (cgroup v1 or v2). Each time the system ends sic because memory ran out, it's started again with half of that, but at least 16 MiB, and the next start after a week without such an end gets twice as much again; a running server keeps what it has. Joins beside batches and small ones always take 16 MiB and aren't made smaller. If its group has `memory.oom.group`, the system ends the keeper too, and the next start has all of it again. So does systemd unless the unit has `OOMPolicy=continue`. A budget and no hard limit: the peak can be higher, see below | server | `--max-indexing-memory`, `usual_memory` in [tasks.blood](../tasks/tasks.blood), `working_memory` in [write.blood](../index/write.blood), `join_limit` in [merge.blood](../index/merge.blood) |
 | An upload of documents | its longest document and some MB, the rest is a file | upload | `PIECE`, `STEP` and `WINDOW` in [upload.blood](upload.blood) and [source.blood](source.blood) |
 | A Brotli body | the unpacked body plus a mapped file for large inputs, at most 4 at a time | server | `UNPACKED` in [serve.blood](serve.blood) |
 | Any other JSON body | 100 MB, **with no limit for all together** | connection | `--http-payload-size-limit` |
