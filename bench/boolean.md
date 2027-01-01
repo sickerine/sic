@@ -117,6 +117,21 @@ The last row isn't among these 13. sic stores which records have some pairs of v
 
 With nothing in memory sic leads in 13 of the 14 kinds, by 1.7 to 4.3 times. Elasticsearch leads in NEAR, where sic reads three times as much from the disk. Those times come from 50 searches a kind and 12 *phrases of common words*. The ones that other programs disturbed are left out for both engines, which leaves 34 to 50 a kind and 8 of the 12. Elasticsearch still got faster after 30 s of warming up in *a beginning of a word and a word*. Of 2,613 searches both counted 2,591 alike and Elasticsearch refused 17. The other five differ because of [how it takes NEAR and gaps in phrases](#boolean-searches-in-sic-and-elasticsearch-on-10-million-documents).
 
+## What nightly.32 to nightly.35 changed, counted in sic alone
+
+The times on this page are still those of c9d9038f, and nobody has raced Elasticsearch again since. What later nightlies did to the same kinds among the same 10.3 million papers was counted in processor instructions, each nightly against the one before it, with the same answers. Instructions aren't milliseconds, and these rows say nothing about Elasticsearch.
+
+| 10.3 million papers, millions of instructions | before | after |
+|---|---:|---:|
+| `(the OR of) NEAR/2 (and OR in)` | 9,302 <sub>nightly.31</sub> | **127** <sub>nightly.32</sub> |
+| the same with a filter | 9,308 <sub>nightly.31</sub> | **195** <sub>nightly.32</sub> |
+| `the AND in` | 269 <sub>nightly.32</sub> | **192** <sub>nightly.33</sub> |
+
+- **Long searches with pairs of common words inside `OR`** need half as many: 298 of them 51% fewer together in nightly.32, the two longest 87%.
+- **Phrases in `OR`** need 14% fewer in nightly.33 (368 searches).
+- **`NEAR` beside a wide `OR`** reads each alternative once in nightly.35: 18 of 26 such searches need 38 to 86% fewer.
+- **`NEAR` with `distinct`** stays dear.
+
 ## Times
 
 Milliseconds over HTTP: the middle, the 95th of 100 and the worst. 200 questions of each kind, but 12 phrases of common words, 197 searches for reviews with 5 to 19 terms and 198 with more. Both return 10 whole records, best first, and the exact number of all. *Counting to 10,000* is how Elasticsearch comes: it stops counting there, here in one segment.
