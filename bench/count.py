@@ -206,6 +206,8 @@ def main():
     p.add_argument("before"), p.add_argument("after"), p.add_argument("data")
     a = p.parse_args()
     os.environ["MEILI_EXPERIMENTAL_ASK"] = "true"
+    # The tests' check of locks costs steps for every lock taken, which nobody who runs sic pays.
+    os.environ.pop("BLOOD_RT_LOCKDEP", None)
     servers, processors = [os.path.abspath(a.before), os.path.abspath(a.after)], sorted(os.sched_getaffinity(0))
     places = [processors[:2], processors[2:4]] if len(processors) > 3 else [processors] * 2
     with concurrent.futures.ProcessPoolExecutor(len(set(map(tuple, places)))) as both:
