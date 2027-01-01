@@ -26,19 +26,10 @@ sic.documents.write_lengths(lengths, mut table)
 - `Model.open(bytes: [u8]) -> Model` checks the model and borrows it. For a
   mapping use `Prepared.read(bytes: [u8]) -> Prepared` once, then
   `prepared.model(bytes: [u8]) -> Model` with the same immutable bytes on each read.
-- `checked_sum(bytes: [u8]) -> u64` checks the whole model and gives a checksum
-  of its head and front, which has the sums of the blocks behind it. Keep that
-  result in the index's checked manifest. With this sum only,
-  `Prepared.reopen(bytes: [u8], sum: u64, whole: bool = false) -> Prepared`
-  compares the front without walking its tables again, and with `whole` also
-  every block behind it, which a writer needs.
-- To read a few records without reading all of a model, use its front:
-  `prepared.reader(front, bytes, sound)` borrows the first `front_size(bytes)`
-  bytes, which may be a copy, and the file. Each block behind the front is
-  compared with its sum the first time a record needs it, and then has its bit
-  in `sound` (`sound_words(bytes)` atomic words that all readers share).
-  `model.texts(record, mut places)` tells which parts of the file the record
-  needs besides, and reads none of them.
+- `checked_sum(bytes: [u8]) -> u64` checks the model and gives a checksum of
+  the entire file. Keep that result in the index's checked manifest. With
+  this sum only, `Prepared.reopen(bytes: [u8], sum: u64) -> Prepared`
+  compares the whole file without walking the same decoding tables again.
 - `model.encode(json: [u8], mut out: std.bytes.Bytes)` appends one record.
   Concatenate workers' bytes and lengths in the same order. Records can move
   between segments unchanged as long as they use the same model.
@@ -152,16 +143,6 @@ pay.
 
 A word that no alphabet has is spelled out. Each letter's odds depend on up to
 two before it (`letters.blood`).
-
-A model begins with its front: everything that decides what comes next in a
-record, and the texts that are used most. Behind it are the other texts of
-values, and then the tables that only a writer needs (`front.blood`). A text
-behind the front has a short form in it, after which a record goes on just as
-after the text itself, so a record can be read far enough to know all texts it
-needs. No text is in two blocks of 4 KiB. The front ends with a CRC-32 of each
-block behind it, the same sum as a segment's blocks have, and a reader compares
-a block the first time it needs one. The checksum in the model's head covers the
-front.
 
 The length table uses one eight-byte directory entry per 32 rows when the
 data offsets fit 34 bits and the table fits 128 MiB. Larger tables use
