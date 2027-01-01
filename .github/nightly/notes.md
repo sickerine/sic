@@ -3,6 +3,21 @@ only the points that weren't there for the one before, of the others all. A poin
 
 ## What's new
 
+- Ordinary searches need 19% fewer processor instructions and 11% fewer cycles since 0.1.0-nightly.35 among 10.3 million papers, with the same answers (560 searches). Browsing without words gains most, 56% of the cycles, pages far down 27%, `distinct` 25% and half-typed searches 20%. Loading costs the same.
+- Filters with long lists of scattered IDs are far cheaper since 0.1.0-nightly.35: 10,000 IDs such as `W` and ten digits, among a million made-up papers, need 22 million processor instructions instead of 199, and 68 instead of 662 if the index is in 39 files.
+- Grouped searches (`distinct`) are far cheaper since 0.1.0-nightly.35 in an index of many files: with two million products in 39 files the first one over real Amazon product groups needs 111 million processor instructions instead of 4,067, and with 200,000 of them deleted a page of 20 needs 13 million instead of 2,024.
+- Proximity searches over many alternatives (`NEAR` beside a wide `OR`) read each alternative only once since 0.1.0-nightly.35: among 10.3 million papers 18 of 26 such searches need 38 to 86% fewer processor instructions, with the same answers.
+- Searches in chosen fields (`attributesToSearchOn`) need 18% fewer processor cycles since 0.1.0-nightly.35, and browsing without words 7% fewer, among 20,000 papers.
+- Exact searches by meaning behind a filter that keeps few documents visit only those since 0.1.0-nightly.35: with 512 of 200,000 records left they need 3 to 5 times fewer processor cycles.
+- Reading one paper by its ID needs 8% fewer processor cycles since 0.1.0-nightly.35, among a million papers of about 7 kB each.
+- `/ask` gives better answers since 0.1.0-nightly.35: records in which words follow each other as in the question come first, and `boostBy` counts there too. On eight public sets of judged questions that's 0.52 points of nDCG@10 more on average. It costs a little, see below.
+- A server with many indexes does less for each since 0.1.0-nightly.35: with 10,000 shops of 100 products, a display setting for all of them takes 4.0 seconds instead of 14.9, and a restart 24.0 ms instead of 49.5.
+- Snapshots no longer hold up uploads since 0.1.0-nightly.35, and they're checked when they're restored. One of 10.3 million papers takes about 20 seconds to write, 18 to restore and 5.54 GB.
+- Loading takes a quarter of the memory there is by default since 0.1.0-nightly.35, of the machine or of the container, and at most 1 GiB as before. If the system ends the server for lack of memory, `sic` starts it again with half as much for loading. A million whole papers load in 256 MB this way. The index is 10% larger then, and searches there are much slower.
+- `--expected-documents` tells the server since 0.1.0-nightly.35 how many documents a load brings, so that it learns how to pack them once for all.
+- The files keep their form in 0.1.0-nightly.35: a folder that 0.1.0-nightly.34 has written opens as it is.
+- Mended in 0.1.0-nightly.35: a count prepared in the background could hold back the counts of a filter for good.
+- Mended in 0.1.0-nightly.35: a snapshot made after an interrupted join could take a leftover temporary file along or fail.
 - Loading whole papers needs 11% fewer processor instructions since 0.1.0-nightly.34 than with 0.1.0-nightly.33: 15.1 billion instead of 17.0 for 20,000 of them. Made-up short records gain 1%, and many small uploads need 2 to 4% fewer. With 10.3 million papers loading costs about as much as before (0.7% more).
 - Filters with long lists of IDs are far cheaper since 0.1.0-nightly.34 if the IDs are consecutive numbers: 10,000 of them among a million made-up papers need 5.0 million processor instructions instead of 166, and 5.5 instead of 255 if the index is in 39 files. Scattered IDs gain less: such as `W` and ten digits 199 million instead of 273, and 662 instead of 1,307 in 39 files; UUIDs 310 instead of 630, and 1,244 instead of 3,201. The answers are the same.
 - Facets sorted by count need 40 to 87% fewer processor instructions since 0.1.0-nightly.34 in an index of many files: with two million made-up products in 39 files a first page with six facets takes 208 million instead of 1,647. In one that is joined they need up to 8.5% fewer.
@@ -211,6 +226,8 @@ only the points that weren't there for the one before, of the others all. A poin
 
 ## What got slower
 
+- `/ask` needs 5.6% more processor cycles since 0.1.0-nightly.35 among a million papers, 7% more among 20,000 and up to 16% more in a small index of short made-up records. That's the price of its better answers.
+- With `--expected-documents`, uploads during a load of a million papers can only be found 11 to 14 seconds after they arrive in 0.1.0-nightly.35.
 - Counting a facet with very many values after a search for a word is dearer since 0.1.0-nightly.34 in an index of many files: `red` with its brands needs 174 million processor instructions instead of 161 among two million made-up products in 39 files, 8% more, and `chair` 7% more. In a joined index it isn't.
 - A change of 100 prices among two million products needs 0.5% more processor instructions in the middle since 0.1.0-nightly.34, and 1.5% more on average, because the first one after a start pays more. If a tenth of the documents were deleted, a start has 631 million to do in the background instead of 44, so that the first pages are cheap.
 - With 200 single uploads a second the server needs 1.1 to 1.7% more processor instructions since 0.1.0-nightly.34, because changes can be found before the disk has confirmed them and so fewer share a batch (one changed product each, among 10,000).
