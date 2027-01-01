@@ -9,16 +9,16 @@ A search engine written from scratch in [Blood](https://github.com/anomalyco/blo
 <!-- short -->
 | sic against | Meilisearch | Elasticsearch |
 |---|---:|---:|
-| *short titles, typos allowed* <sub>nightly.36</sub> | *1 million* | *1 million* |
-| a typical search | **5.4× faster** | **9.3× faster** |
-| answers a second, 4,000 clients | **4.7× more** | **6.0× more** |
-| start to first answer | **3.4× faster** | **1,788× faster** |
-| memory at rest | **2.3× less** | **537× less** |
-| size of the program | **11× smaller** | **46× smaller** |
-| *shop products* <sub>nightly.36</sub> | *10,000* | – |
-| a new price, until searches show it | **35× faster** | – |
-| a whole shop page | **5.4× faster** | – |
-| *papers with abstracts* | *100,000* <sub>nightly.27</sub> | *10.3 million* <sub>129870fd</sub> |
+| *short titles, typos allowed* <sub>nightly.37</sub> | *1 million* | *1 million* |
+| a typical search | **5.4× faster** | **8.9× faster** |
+| answers a second, 4,000 clients | **4.6× more** | **8.6× more** |
+| start to first answer | **3.8× faster** | **1,998× faster** |
+| memory at rest | **2.2× less** | **528× less** |
+| size of the program | **11× smaller** | **45× smaller** |
+| *shop products* <sub>nightly.38</sub> | *10,000* | – |
+| a new price, until searches show it | **37× faster** | – |
+| a whole shop page | **5.2× faster** | – |
+| *papers with abstracts* | *100,000* <sub>nightly.38</sub> | *10.3 million* <sub>129870fd</sub> |
 | loading, until all can be searched | **8.4× faster** | **1.4× faster** |
 | most memory while loading | **14× less** | **2.1× less** |
 | on disk | **27× smaller** | **2.7× smaller** |
@@ -32,7 +32,7 @@ A search engine written from scratch in [Blood](https://github.com/anomalyco/blo
 | 20 papers by ID | – | **19× more** |
 | the same with nothing in memory | – | **2.9× more** |
 
-<sub>The sic of each part stands in its first row. [Titles](bench/load.md): Meilisearch 1.60.2 and Elasticsearch 9.5.5. [Shops](bench/meilisearch.md#small-shops): Meilisearch 1.60.2, typical times. Papers: Meilisearch 1.60.2 ([numbers](bench/meilisearch.md#100000-papers-again-with-nightly27)), Elasticsearch 9.5.5 ([numbers](bench/elasticsearch.md#five-runs-in-turns)). Paper pages: Meilisearch 1.60.2 and Elasticsearch 9.5.5, the others tuned to find 95% of the similar papers, where sic finds 99.8% ([numbers](bench/pages.md)). Papers by ID: Elasticsearch 9.5.5 with its default store on another collection, 2,060,949 whole records of 9 KB ([numbers](bench/pages.md#2060949-papers)). Meilisearch only on the million short records of 519 bytes, as its store of whole ones needs more disk than we had ([numbers](bench/pages.md#a-paper-by-its-id-again)).</sub>
+<sub>The sic of each part stands in its first row. [Titles](bench/load.md): Meilisearch 1.60.2 and Elasticsearch 9.5.5. [Shops](bench/meilisearch.md#small-shops): Meilisearch 1.60.2, typical times. Papers: Meilisearch 1.60.2 ([numbers](bench/meilisearch.md#three-sets-of-records)), Elasticsearch 9.5.5 ([numbers](bench/elasticsearch.md#five-runs-in-turns)). Paper pages: Meilisearch 1.60.2 and Elasticsearch 9.5.5, the others tuned to find 95% of the similar papers, where sic finds 99.8% ([numbers](bench/pages.md)). Papers by ID: Elasticsearch 9.5.5 with its default store on another collection, 2,060,949 whole records of 9 KB ([numbers](bench/pages.md#2060949-papers)). Meilisearch only on the million short records of 519 bytes, as its store of whole ones needs more disk than we had ([numbers](bench/pages.md#a-paper-by-its-id-again)).</sub>
 <!-- end -->
 
 - **Better answers by default.** On twelve public sets of judged questions sic scores 46.4 points of nDCG@10 on average, Elasticsearch 44.0 and Meilisearch's order 21.1. sic is best on eleven of them. [Every set](bench/retrieval.md#the-default-search)
@@ -41,7 +41,7 @@ A search engine written from scratch in [Blood](https://github.com/anomalyco/blo
 - **Other languages too.** With Chinese, Japanese, Korean, Thai and German texts sic gives Meilisearch's answers, and loading takes 7 to 27 times fewer instructions. German compounds are the exception. [Six languages](bench/languages.md)
 - **Moving is quick.** A Meilisearch dump of 1 million papers takes 25 seconds and 0.4 GB of memory to import. Meilisearch needs 187 seconds and 5.3 GB. [How to move](server/README.md#moving-from-meilisearch)
 - **A million papers load in 256 MB.** sic takes a quarter of the memory there is for loading, and in our run it was never ended for want of it. Searching there is slow, as the files don't fit. [What it costs](bench/load.md#a-million-papers-in-256-mb)
-- **10,000 shops in one server.** A first search in a shop takes 0.53 ms, 2.1 times faster than in Meilisearch, and a new setting in every shop 4.4 s, 5.1 times faster. [Ten thousand shops](bench/meilisearch.md#ten-thousand-shops-in-one-server)
+- **10,000 shops in one server.** A first search in a shop takes 0.66 ms, 1.6 times faster than in Meilisearch, and a new setting in every shop 14 s, 1.8 times faster. A clean stop takes 8 ms and the next start 15 ms until it answers, Meilisearch 16 and 26. After a kill sic answers after 19 to 27 ms, Meilisearch after 25 to 26. [Ten thousand shops](bench/meilisearch.md#ten-thousand-shops-in-one-server)
 
 <!-- large -->
 | 10.3 million papers | Elasticsearch | sic | sic is |
@@ -165,12 +165,11 @@ The total is always complete, however many match. It reads searches from other d
 - **Three kinds of search among 10 million papers.** Elasticsearch's default search is 1.2 times faster: it takes papers with any of the words, sic looks for all of them first. All words with a filter are 1.1 times faster there, and without one the two are level. One default search in twenty took sic more than 12.7 ms, and Elasticsearch more than 5.6. With 16 clients Elasticsearch gives 1.2 to 1.6 times as many answers in these three kinds.
 - **Many searches by meaning at once.** With 16 clients Elasticsearch gives 1.9 times as many answers, though it finds 17% of the nearest papers there and sic 99%.
 - **Many features in one search.** Among a million records one in twenty of such searches takes sic 0.10 seconds or more, and Meilisearch 0.02.
-- **Short beginnings in larger shops.** With 100,000 products one two-letter search in twenty takes sic 2.0 ms or more, and Meilisearch 0.94. Of 1,160 searches timed there sic is slower in 170.
+- **Short beginnings in larger shops.** With 100,000 products one two-letter search in twenty takes sic 2.0 ms or more, and Meilisearch 0.92. Of 1,160 searches timed there sic is slower in 180.
 - **Some very common words, in any language.** Among 80,000 articles 73 of 360 such searches take sic more instructions than Meilisearch, a Japanese pair such as *年に* 5.6 times as many. All 360 together take sic 2.9 billion and Meilisearch 4.4.
-- **Starting with 10,000 shops.** Right after loading them sic took 1.1 s until it answered, and 156 ms after a new setting in each, Meilisearch 23 ms. sic reads and checks its whole log at a start, and the log still held what the shops had committed.
 - **Short searches that few records answer in full.** sic now looks for the next best there too, which can cost several times as much as in nightly.36.
 
-<sub>[10 million papers](bench/elasticsearch.md#five-runs-in-turns): nightly.36. [Many features](bench/meilisearch.md#three-sets-of-records): nightly.36. [Shops](bench/meilisearch.md#small-shops): nightly.36. [Common words](bench/languages.md#very-common-words-in-nightly33): nightly.33. [10,000 shops](bench/meilisearch.md#ten-thousand-shops-in-one-server): nightly.36. [Short searches](bench/retrieval.md#the-default-search): nightly.37.</sub>
+<sub>[10 million papers](bench/elasticsearch.md#five-runs-in-turns): nightly.36. [Many features](bench/meilisearch.md#three-sets-of-records): nightly.36. [Shops](bench/meilisearch.md#small-shops): nightly.38. [Common words](bench/languages.md#very-common-words-in-nightly33): nightly.33. [Short searches](bench/retrieval.md#the-default-search): nightly.37.</sub>
 
 ## More
 

@@ -5,7 +5,9 @@
     readme.py write                                                    puts the tables from the .json files here into README.md and the .md files beside them
 
 DATA is the folder that bench.py takes. A round loads and searches each set in a new database. A kind of search that an engine didn't
-finish in every round, because it took too long or refused one, has no times for any of them. With DIR every run is kept there, and one
+finish in every round, because it took too long or refused one, has no times for any of them. sic runs twice, in its own order and
+with `--search-mode=meilisearch`, and the three take turns: the times are of its own order, the other one is told where it's over 5%
+apart, and the answers are compared between Meilisearch and sic in Meilisearch's order. With DIR every run is kept there, and one
 that's there already isn't done again. Each file has the `versions` that were measured, and they stand beside each table. Nothing
 is written if one is missing, or if sic was a trial build. sic here is the program that people download, which is built with
 `--lto thin` and a profile as its `--version` says, while tests and daily work use the usual build, and no comparison has both.
@@ -13,7 +15,6 @@ A sic from before they had names goes by its commit. The numbers in
 engines.json are copied from engines.md, each a typical and a slow time. Those in elasticsearch.json come from the race that
 elasticsearch.md describes.
 facet_search.json is written by hand from a race of its own, large_load.json from one large load and the jobs after it.
-meilisearch_papers.json is a later `measure` of the papers alone, for the top of the README.
 boolean.json is written by boolean/race.py, retrieval.json by retrieval.py, load.json by load.py, fetch.json by fetch.py and
 languages.json by languages.py.
 """
@@ -52,16 +53,18 @@ def versions(all, *engines):
 def measure(a):
     said = subprocess.run([a.meilisearch, "--version"], capture_output=True, text=True, check=True).stdout
     asked = {"sic": named(a.sic), "meilisearch": re.search(r"\d+\.\d+\.\d+", said)[0]}
+    asked["ordered"] = asked["sic"]
+    arms = [("meilisearch", a.meilisearch, {}), ("sic", a.sic, {}), ("ordered", a.sic, {"MEILI_SEARCH_MODE": "meilisearch"})]
     runs, temporary = {}, tempfile.TemporaryDirectory()
     folder = a.runs or temporary.name
     os.makedirs(folder, exist_ok=True)
     for i in range(a.rounds):
         for name, (more, _) in SETS.items():
-            for engine, server in (("meilisearch", a.meilisearch), ("sic", a.sic)):
+            for engine, server, mode in arms[i % 3:] + arms[:i % 3]:
                 out = f"{folder}/{name}-{engine}-{i}.json"
                 if not os.path.exists(out):
                     subprocess.run([sys.executable, os.path.join(HERE, "bench.py"), server, name, a.data, *more, "--out", out],
-                                   check=True, stdout=subprocess.DEVNULL)
+                                   check=True, stdout=subprocess.DEVNULL, env={**os.environ, **mode})
                     run = {**json.load(open(out)), "version": asked[engine]}
                     json.dump(run, open(out, "w"), indent=1)
                 run = json.load(open(out))
@@ -73,21 +76,23 @@ def measure(a):
         return round(statistics.median(of), 3)
 
     def finished(name, kind):
-        """Whether all engines were asked all searches of a kind in all rounds. Says so if not, or if they found something else."""
+        """Whether all engines were asked all searches of a kind in all rounds. Says so if not, or if Meilisearch and sic in its order found something else."""
         all = {engine: [r["searches"].get(kind, {"asked": 0, "of": None, "found": None}) for r in rs] for engine, rs in runs[name].items()}
         whole = len({(s["asked"], s["of"]) for rs in all.values() for s in rs}) == 1 and all["sic"][0]["asked"] == all["sic"][0]["of"]
         if not whole:
             print(f"{name}, {kind}: no times, asked", {engine: [s["asked"] for s in rs] for engine, rs in all.items()})
-        elif len({s["found"] for rs in all.values() for s in rs}) > 1:
+        elif len({s["found"] for e in ("meilisearch", "ordered") for s in all[e]}) > 1:
             print(f"{name}, {kind}: found other documents", {engine: sorted({s["found"] for s in rs}) for engine, rs in all.items()})
+            unlike.setdefault(name, []).append(kind)
         return whole
+    unlike = {}
     found = {"versions": asked, "date": datetime.date.today().isoformat(), "rounds": a.rounds, "sets": {}}
     for name, engines in runs.items():
         whole = {kind for kind in KINDS if finished(name, kind)}
         found["sets"][name] = {"documents": engines["sic"][0]["documents"], "input_bytes": engines["sic"][0]["input_bytes"], **{
             engine: {**{k: middle([r[k] for r in rs]) for k in (*LOADS, "settled_seconds")},
                      **{kind: [middle([r["searches"][kind][p] for r in rs]) if kind in whole else None for p in ("p50", "p95")] for kind in KINDS}}
-            for engine, rs in engines.items()}}
+            for engine, rs in engines.items()}, "unlike": unlike.get(name, [])}
     json.dump(found, open(kept("meilisearch"), "w"), indent=1)
 
 
@@ -151,13 +156,29 @@ def meilisearch():
            table(["sic loads", *sets], [[text, *(than(s["sic"][k], s["meilisearch"][k], WORDS[text]) for s in sets.values())] for k, (text, _, _) in LOADS.items()]),
            f"Processor time, memory and disk are taken when a server has nothing left to do. sic then still merged for {after('sic')}, which "
            f"isn't counted in its time to be ready. Meilisearch was busy for {after('meilisearch')}.",
-           f"Typical is the middle one of 200 searches. sic is faster there in {won[0]} of {len(timed)} cases, and in {won[1]} for the slow ones (95 of 100 searches take less)."]
+           f"Typical is the middle one of 200 searches. sic is faster there in {won[0]} of {len(timed)} cases, and in {won[1]} for the slow ones (95 of 100 searches take less).",
+           ordered(all, sets)]
     for name, s in sets.items():
         o, m = s["meilisearch"], s["sic"]
         out.append(folded(f"All numbers for {name}: {s['documents']:,} records, {number(s['input_bytes'] / 1e6)} MB of JSON",
                           pairs("milliseconds", "Meilisearch", [(text, o[k], m[k]) for k, text in KINDS.items()]),
                           table(["loading", "Meilisearch", "sic"], [[text, f"{number(o[k] / by)} {unit}", ours(m[k] / by, [o[k] / by], unit=f" {unit}")] for k, (text, unit, by) in LOADS.items()])))
     return "\n\n".join(out)
+
+
+def ordered(all, sets):
+    """What sic's own order costs or saves against Meilisearch's, and whether sic found what Meilisearch found in that order."""
+    # Searches with all words needed, sorted or without words are the same in both orders.
+    kinds = {k: text for k, text in KINDS.items() if k not in ("words_all", "sort", "browse")}
+    cases = [(name, s, k, text) for name, s in sets.items() for k, text in kinds.items() if s["sic"][k][0] is not None]
+    apart = [(s["sic"][k][0], s["ordered"][k][0], text, name) for name, s, k, text in cases if abs(s["ordered"][k][0] / s["sic"][k][0] - 1) > .05]
+    told = "; ".join(f"{text} among {name}, {number(o)} ms in Meilisearch's order and {number(m)} in sic's" for m, o, text, name in apart)
+    unlike = [f"{KINDS[k]} with {name}" for name, s in sets.items() for k in all["sets"][next(n for n in SETS if SETS[n][1] == name)]["unlike"]]
+    return (f"These times are of sic's own order, which it has by default. It also ran each round with `--search-mode=meilisearch`, which keeps Meilisearch's order" +
+            (f". Of the {len(cases)} kinds of search and sets where the order can matter, a typical search took more than 5% more or less there in {len(apart)}: {told}." if apart else
+             ", and no typical search there differed by more than 5%.") +
+            (" In that order it found the same documents in the same order as Meilisearch in every search." if not unlike else
+             f" In that order it found other documents than Meilisearch in: {', '.join(unlike)}."))
 
 
 def facet_search():
@@ -189,10 +210,10 @@ SHOP = 10_000
 
 
 def short():
-    """The few numbers at the top of the README: many clients and rest from load.json, shops from meilisearch_shops.json, papers from meilisearch_papers.json
+    """The few numbers at the top of the README: many clients and rest from load.json, shops from meilisearch_shops.json, papers from meilisearch.json
     and elasticsearch.json.
     Each part names the sic it measured in its first row, as the parts come from different versions."""
-    many, shops, papers, large = (json.load(open(kept(name))) for name in ("load", "meilisearch_shops", "meilisearch_papers", "elasticsearch"))
+    many, shops, papers, large = (json.load(open(kept(name))) for name in ("load", "meilisearch_shops", "meilisearch", "elasticsearch"))
     small, engines = papers["sets"]["openalex"], ("meilisearch", "elasticsearch")
     asked, rest = many["typos"], many["rest"]
     crawled = json.load(open(kept("pages")))
@@ -244,7 +265,7 @@ def short():
     return "\n\n".join([
         table(["sic against", *(ENGINES[e] for e in engines)], out),
         f"<sub>The sic of each part stands in its first row. [Titles](bench/load.md): {others(many, *engines)}. [Shops](bench/meilisearch.md#small-shops): {others(shops, 'meilisearch')}, "
-        f"typical times. Papers: {others(papers, 'meilisearch')} ([numbers](bench/meilisearch.md#100000-papers-again-with-nightly27)), "
+        f"typical times. Papers: {others(papers, 'meilisearch')} ([numbers](bench/meilisearch.md#three-sets-of-records)), "
         f"{others({'versions': large['versions']['loads']}, 'elasticsearch')} ([numbers](bench/elasticsearch.md#five-runs-in-turns)). "
         f"Paper pages: {others(crawled_papers, *engines)}, the others tuned to find 95% of the similar papers, where sic finds 99.8% ([numbers](bench/pages.md)). "
         f"Papers by ID: {others(whole, 'elasticsearch')} with its default store on another collection, {whole['plan']['count']:,} whole records of {size(whole['rows']) / 1e3:.0f} KB "

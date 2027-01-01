@@ -2,62 +2,62 @@
 
 What sic, Meilisearch and Elasticsearch take while nobody asks, how long they take to start, and how many clients at once they serve. [load.py](load.py) measures it, and [readme.py](readme.py) writes the tables. How sic loads 93 million papers is [further down](#93-million-papers), and a million in 256 MB [after that](#a-million-papers-in-256-mb).
 
-1,000,000 Hacker News records on [one of GitHub's machines](https://github.com/sickerine/sic/actions/runs/53091231877) with 4 cores, each server on 3 of them with 8 GB of memory and the clients on the fourth, medians of 5 rounds in turns. These are short titles, so the answers a second can't be compared with those of the 10.3 million papers in [elasticsearch.md](elasticsearch.md), searched on 8 cores. *At rest* is a server that has loaded them, answered one search and waits. Its memory is what only it has, without files that the system keeps in memory. Most of Elasticsearch's is the 2 GB heap that it was given, which it takes whole when it starts.
+1,000,000 Hacker News records on [one of GitHub's machines](https://github.com/sickerine/sic/actions/runs/53164930335) with 4 cores, each server on 3 of them with 8 GB of memory and the clients on the fourth, medians of 5 rounds in turns. These are short titles, so the answers a second can't be compared with those of the 10.3 million papers in [elasticsearch.md](elasticsearch.md), searched on 8 cores. *At rest* is a server that has loaded them, answered one search and waits. Its memory is what only it has, without files that the system keeps in memory. Most of Elasticsearch's is the 2 GB heap that it was given, which it takes whole when it starts.
 
 <!-- load -->
-sic nightly.36, Meilisearch 1.60.2 and Elasticsearch 9.5.5, 2027-01-01.
+sic nightly.37, Meilisearch 1.60.2 and Elasticsearch 9.5.5, 2027-01-01.
 
 | sic takes | than Meilisearch | than Elasticsearch |
 |---|---:|---:|
-| memory at rest | **2.3× less** | **537× less** |
-| memory at rest right after loading 1M records | **2.7× less** | **22× less** |
+| memory at rest | **2.2× less** | **528× less** |
+| memory at rest right after loading 1M records | **2.8× less** | **23× less** |
 | processor time at rest, a minute | **nothing** | **nothing** |
-| size of the program | **11× smaller** | **46× smaller** |
-| start to first answer | **3.4× faster** | **1,788× faster** |
-| the same, nothing in memory | **2.5× faster** | **491× faster** |
-| 4,000 silent connections | **5.3× less** | **2.2× less** |
+| size of the program | **11× smaller** | **45× smaller** |
+| start to first answer | **3.8× faster** | **1,998× faster** |
+| the same, nothing in memory | **2.3× faster** | **423× faster** |
+| 4,000 silent connections | **5.3× less** | **2.3× less** |
 
 | sic answers a second | than Meilisearch | than Elasticsearch |
 |---|---:|---:|
-| 1 client | **3.8× more** | **6.2× more** |
-| 4 clients | **4.5× more** | **6.8× more** |
-| 16 clients | **4.5× more** | **6.3× more** |
-| 64 clients | **4.6× more** | **6.4× more** |
-| 256 clients | **4.8× more** | **6.4× more** |
-| 4,000 clients | **4.7× more** | **6.0× more** |
-| 256 clients, words as spelled | **5.8× more** | **5.3× more** |
+| 1 client | **3.9× more** | **6.1× more** |
+| 4 clients | **4.4× more** | **6.5× more** |
+| 16 clients | **4.3× more** | **6.2× more** |
+| 64 clients | **4.5× more** | **6.3× more** |
+| 256 clients | **4.6× more** | **6.0× more** |
+| 4,000 clients | **4.6× more** | **8.6× more** |
+| 256 clients, words as spelled | **5.4× more** | **5.3× more** |
 
 <details>
 <summary>All numbers</summary>
 
 |  | Meilisearch | Elasticsearch | sic |
 |---|---:|---:|---:|
-| memory at rest | 10.6 MB | 2,524 MB | **4.70 MB** |
-| memory at rest right after loading 1M records | 323 MB | 2,586 MB | **119 MB** |
-| processor time at rest, a minute | 18.7 ms | 481 ms | **0.0 ms** |
-| size of the program | 356 MB | 1,503 MB | **32.8 MB** |
-| start to first answer | 27.0 ms | 14,308 ms | **8.0 ms** |
-| the same, nothing in memory | 113 ms | 22,095 ms | **45.0 ms** |
-| 4,000 silent connections | 86.9 MB | 35.5 MB | **16.4 MB** |
+| memory at rest | 10.6 MB | 2,526 MB | **4.78 MB** |
+| memory at rest right after loading 1M records | 325 MB | 2,584 MB | **114 MB** |
+| processor time at rest, a minute | 20.8 ms | 765 ms | **0.0 ms** |
+| size of the program | 356 MB | 1,503 MB | **33.1 MB** |
+| start to first answer | 34.0 ms | 17,984 ms | **9.0 ms** |
+| the same, nothing in memory | 111 ms | 20,327 ms | **48.0 ms** |
+| 4,000 silent connections | 86.9 MB | 37.4 MB | **16.5 MB** |
 
 | answers a second | Meilisearch | Elasticsearch | sic |
 |---|---:|---:|---:|
-| 1 client | 985 | 605 | **3,754** |
-| 4 clients | 2,083 | 1,385 | **9,356** |
-| 16 clients | 2,197 | 1,553 | **9,785** |
-| 64 clients | 2,130 | 1,541 | **9,835** |
-| 256 clients | 2,058 | 1,535 | **9,892** |
-| 4,000 clients | 2,026 | 1,614 | **9,604** |
-| 256 clients, words as spelled | 2,782 | 3,000 | **16,016** |
+| 1 client | 774 | 492 | **2,998** |
+| 4 clients | 1,608 | 1,088 | **7,106** |
+| 16 clients | 1,714 | 1,202 | **7,434** |
+| 64 clients | 1,682 | 1,195 | **7,513** |
+| 256 clients | 1,622 | 1,242 | **7,434** |
+| 4,000 clients | 1,612 | 851 | **7,355** |
+| 256 clients, words as spelled | 2,224 | 2,290 | **12,085** |
 
 | a slow answer, ms | Meilisearch | Elasticsearch | sic |
 |---|---:|---:|---:|
-| 1 client | 1.50 | 3.27 | **0.72** |
-| 4 clients | 3.28 | 5.94 | **1.17** |
-| 16 clients | 10.4 | 17.5 | **6.94** |
-| 64 clients | 34.3 | 52.0 | **12.8** |
-| 256 clients | 144 | 180 | **32.4** |
-| 4,000 clients | 1,994 | 3,458 | **446** |
+| 1 client | 1.93 | 4.01 | **0.87** |
+| 4 clients | 4.20 | 7.58 | **1.51** |
+| 16 clients | 13.2 | 22.0 | **8.09** |
+| 64 clients | 44.5 | 66.9 | **15.4** |
+| 256 clients | 181 | 230 | **42.0** |
+| 4,000 clients | 2,508 | 4,585 | **568** |
 
 </details>
 <!-- end -->
@@ -168,4 +168,4 @@ Each client has a connection of its own and asks the next question when it has t
 
 sic and Meilisearch have to give the same records and totals for the first 300 questions, or the run stops. They found something for 297 of these, Elasticsearch for all 300. A refused client waits a second and asks again; refusals aren't answers. In the rounds of 1 January 2027 nobody was refused.
 
-**The clients aren't the limit.** Asked for something that's no work, sic gives them 77,100 answers a second, about eight times as many as in any row above.
+**The clients aren't the limit.** Asked for something that's no work, sic gives them 53,100 answers a second, about four times as many as in any row above.
