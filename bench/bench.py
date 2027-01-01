@@ -115,11 +115,34 @@ def start(server, folder, *options):
             time.sleep(0.002)
 
 
+def peak(process):
+    """The most resident bytes of any one server process, up to the end of the work."""
+    # On Linux wait4 also counts the memory the child had before exec, including replies held by the client.
+    most = 0
+    for pid in processes(process):
+        try:
+            with open(f"/proc/{pid}/status") as f:
+                for line in f:
+                    if line.startswith("VmHWM:"):
+                        most = max(most, int(line.split()[1]) * 1024)
+                        break
+        except FileNotFoundError:
+            pass
+    if not most:
+        raise RuntimeError("No peak resident size for the server")
+    return most
+
+
 def stop(process):
     """Ends the server and returns the processor time it used and the most memory it held."""
-    process.terminate()
-    _, _, used = os.wait4(process.pid, 0)
-    return used.ru_utime + used.ru_stime, used.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+    try:
+        memory = peak(process) if sys.platform == "linux" else None
+    finally:
+        process.terminate()
+        _, _, used = os.wait4(process.pid, 0)
+    if memory is None:
+        memory = used.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+    return used.ru_utime + used.ru_stime, memory
 
 
 def processes(process):
@@ -127,8 +150,11 @@ def processes(process):
     # Linux keeps a list for each thread of the children that this thread started.
     pids = [str(process.pid)]
     for file in glob.glob(f"/proc/{process.pid}/task/*/children"):
-        with open(file) as f:
-            pids += f.read().split()
+        try:
+            with open(file) as f:
+                pids += f.read().split()
+        except FileNotFoundError:
+            pass  # The thread has ended.
     return pids
 
 
