@@ -27,6 +27,17 @@ def download(name):
             file = f'{language}-{kind}/all-00000-of-00001.parquet'
             return pandas.read_parquet(hf_hub_download('mteb/CUREv1', file, repo_type='dataset')).to_dict('records')
         return part('corpus', 'en'), part('queries', name[5:]), part('qrels', name[5:])
+    if name == 'antique':
+        import urllib.request
+
+        def lines(file):
+            ask = urllib.request.Request('https://ciir.cs.umass.edu/downloads/Antique/' + file, headers={'User-Agent': 'sic-bench'})
+            with urllib.request.urlopen(ask, timeout=300) as answer:
+                return [line for line in answer.read().decode('utf-8').splitlines() if line.strip()]
+        corpus = [dict(_id=i, title='', text=t) for i, t in (line.split('\t', 1) for line in lines('antique-collection.txt'))]
+        queries = [dict(_id=i, text=t) for i, t in (line.split('\t', 1) for line in lines('antique-test-queries.txt'))]
+        grades = [{'query-id': q, 'corpus-id': d, 'score': int(g) - 1} for q, _, d, g in (line.split() for line in lines('antique-test.qrel'))]
+        return corpus, queries, grades
     if name.startswith('neuclir-'):
         return neuclir({'zh': 'zho', 'en': 'eng'}[name[8:]])
     if name.startswith('miracl-'):
