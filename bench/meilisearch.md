@@ -167,6 +167,8 @@ A dump of 1 million papers took sic 25 s, 0.4 GB of memory of its own and at mos
 
 sic nightly.27 and Meilisearch 1.60.2 searched the title, brand, colour and bullet points of [shop products](shop/README.md#data). They took turns for [five rounds on GitHub](https://github.com/sickerine/sic/actions/runs/52708547250) on 30 December 2026. Each server had three processors and the client had one. Both were slower on that day's machines than in the round with nightly.26 the day before, so compare within a row.
 
+GitHub's machines have a helper that reads how much memory the largest processes use, once a second, also while we time. Here that's mostly Meilisearch. [One more such reader](https://github.com/sickerine/sic/actions/runs/53071171464) made its median at most 1.1% slower and its answers a second at most 1.2% fewer, its p99 3.7% slower in one of four cases. For sic it was 0.5%, 0.3% and 2.5%. So the times on this page that come from GitHub are left as they are.
+
 These times are in milliseconds for 100 questions sampled from what shoppers asked, with a typo added to some. Each question counts with its middle time over the five rounds.
 
 | products | Meilisearch, typical | sic, typical | Meilisearch, slow | sic, slow |
