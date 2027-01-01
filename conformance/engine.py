@@ -1,5 +1,6 @@
 """Starting and stopping a search server."""
 
+import functools
 import http.client
 import os
 import random
@@ -44,8 +45,15 @@ def free_port():
         raise SystemExit("all ports of our block are taken")
 
 
+@functools.lru_cache(None)
+def matching(binary):
+    """Run comparisons in Meilisearch mode when the binary offers it."""
+    help_text = subprocess.run([str(binary), "--help"], capture_output=True, timeout=10).stdout
+    return ["--search-mode=meilisearch"] if b"--search-mode" in help_text else []
+
+
 def spawn(command, **options):
-    return subprocess.Popen(["/bin/sh", "-c", WATCHED, "sh", *command], stdin=subprocess.PIPE, **options)
+    return subprocess.Popen(["/bin/sh", "-c", WATCHED, "sh", command[0], *matching(command[0]), *command[1:]], stdin=subprocess.PIPE, **options)
 
 
 def breakdown(log):
