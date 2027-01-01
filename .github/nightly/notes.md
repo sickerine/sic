@@ -3,6 +3,15 @@ only the points that weren't there for the one before, of the others all. A poin
 
 ## What's new
 
+- Searches of several words find better answers since 0.1.0-nightly.37. Those with every word still come first, and when they don't fill the page, or the question is long, the others come by relevance: how rare the words are and how often a document has them. On twelve public sets of judged questions that's 46.4 points of nDCG@10 on average, against 44.0 for Elasticsearch's default search and 21.1 for Meilisearch's order. `--search-mode=meilisearch` brings back Meilisearch's exact order: 1,174 of its own 1,180 tests pass that way.
+- Searches need 2% fewer processor instructions together since 0.1.0-nightly.37 among 10.3 million papers, although they also look for better answers (560 searches): titles 28%, common words 10% and misspelled ones 9% fewer. With nothing in memory a search reads 25.7 MB on average instead of 27.3.
+- Long titles that are nearly the same are told apart without reading each one since 0.1.0-nightly.37: a small table of the short fields does most of that work.
+- Dear Boolean searches are cheaper since 0.1.0-nightly.37, with the same answers among 10.3 million papers: `con$*` needs 91% fewer processor instructions, `OR` between four optional parts 83%, and `NEAR` groups that mix words, beginnings and exclusions 69%. Searches with `distinct` that are sorted by relevance use several cores: the dearest takes 113 ms instead of 270 on four, among a million papers.
+- A server with many indexes starts far sooner since 0.1.0-nightly.37: with 10,000 shops of 1,000 products it answers 11 ms after the start instead of 762 right after loading them, and 13 ms instead of 349 after a new setting in each. Meilisearch takes 23 ms for both. That's after a clean stop, or a kill with nothing new since; after a kill with a new change it's still 350 ms.
+- Slices that several servers prepared are put together with 22% fewer processor instructions since 0.1.0-nightly.37, among a million papers.
+- The files have a new form again since 0.1.0-nightly.37, and a folder that an earlier nightly has written is refused with one clear error. Load your documents again, or make a dump with the version you have and start the new one with `--import-dump`.
+- Mended in 0.1.0-nightly.37: a search with `distinct` or `rankingScoreThreshold` could end the server if its settings didn't match the fields of the index. Only a test did that.
+- Mended in 0.1.0-nightly.37: with nothing in memory, one key in five of certain sizes of an index took a wait for the disk more than it needed.
 - Among 10.3 million papers a search that finds nothing in memory waits for the disk 36 times on average instead of 46 since 0.1.0-nightly.36, for 1.5% more bytes read. In memory the usual kinds of search cost the same as before, with the same answers, and so does the load.
 - Uploads no longer wait while sic learns how to pack your documents since 0.1.0-nightly.36, if the server was started with `--expected-documents`: on four cores all of a million papers can be found after 46.5 s instead of 59.2, on two after 81.4 s instead of 94.1, and on one after 147 s instead of 174.5.
 - `NEAR` between long lists of very common words needs 74% fewer processor cycles since 0.1.0-nightly.36: 119 million instead of 460 for the dearest such search among 300,000 papers, and 3.7 MB of memory instead of 30 on four cores, with the same answers.
@@ -236,6 +245,11 @@ only the points that weren't there for the one before, of the others all. A poin
 
 ## What got slower
 
+- Short searches that few documents answer in full can cost more since 0.1.0-nightly.37, as sic looks for the next best: among 10.3 million papers those with a narrow filter need about 11% more processor instructions, those with `distinct` 6%, and single ones up to five times as many, such as rare words before a last word like `de` or `L`.
+- In small collections where few records hold every word, that shows most since 0.1.0-nightly.37: among made-up records three words need 18.7 million processor instructions instead of 4.5, and a misspelled one among them 19.4 instead of 3.5. Among 10.3 million papers all 560 searches together need fewer, see above.
+- Cold searches for a few words read 27.1 MB on average since 0.1.0-nightly.37 instead of 21.4 among 10.3 million papers, and those with counts wait for the disk 39 times instead of 31.
+- Loading needs 0.9% more processor instructions since 0.1.0-nightly.37 among 10.3 million papers, and up to 5% more with short records, for the table of short fields. The files grow by 0.7%, and by 4% with short records.
+- Stopping a server takes longer since 0.1.0-nightly.37, as it leaves a summary for the next start: 815 ms with 10,000 shops of 1,000 products right after loading them, and 364 ms after a new setting in each.
 - Among 10.3 million papers a search with a filter of many values that finds nothing in memory waits for the disk 64 times instead of 57 since 0.1.0-nightly.36.
 - With `--expected-documents` a load leaves more to tidy up since 0.1.0-nightly.36: on four cores sic comes to rest after 67.4 s instead of 64.0 for a million papers. At its peak it takes 1,502 MiB of memory instead of 1,309, and in the middle of the load searches need up to 17% more processor instructions, as there are more files then.
 - Words that were looked up for `/ask` stay in memory since 0.1.0-nightly.36, up to about 2 MB for each file of an index.
