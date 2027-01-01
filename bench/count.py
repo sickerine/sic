@@ -31,12 +31,12 @@ WHOLE = {"openalex": 4000, "changes": 10_000}
 EVENTS = (1, 0)  # instructions, cycles
 
 
-def opened(event, children):
+def opened(event, children, thread=0):
     """A counter of what this thread does outside of the kernel, and with `children` also of all it starts from now on."""
     attributes = struct.pack("IIQQQQQ", 0, 112, event, 0, 0, 0, children << 1 | 1 << 5 | 1 << 6) + bytes(64)
     call = {"x86_64": 298, "aarch64": 241}[os.uname().machine]
     libc = ctypes.CDLL(None, use_errno=True)
-    counter = libc.syscall(call, ctypes.create_string_buffer(attributes), 0, -1, -1, 0)
+    counter = libc.syscall(call, ctypes.create_string_buffer(attributes), thread, -1, -1, 0)
     if counter < 0:
         raise SystemExit(f"no counters here: {os.strerror(ctypes.get_errno())}")
     return counter
