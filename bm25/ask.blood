@@ -2,6 +2,8 @@ namespace sic.bm25
 
 /// Normalized words, distinct by stem when English word forms were requested.
 pub struct Question {
+    /// The search's original deadline, shared by all workers and all groups.
+    pub until: u64 = std.u64.MAX
     words: Map<str, ()> = Map.new()
     /// How often the question has each of them.
     times: Vec<u32> = []
@@ -10,6 +12,8 @@ pub struct Question {
     forms: bool = false
     typed: Set<str> = Set.new<str>()
 }
+
+fn expired(until: u64) -> bool { until != std.u64.MAX && std.perf.now_ns() >= until }
 
 /// A cold search asks for the rows of no more words than this together.
 priv const READS: u64 = 64
@@ -71,14 +75,14 @@ priv const PART: u64 = 12
 /// Finds the best k live documents, even when segments overlap after updates. Of a question that's long, they can be asked to have
 /// at least `least` words.
 pub fn Cache.ask(c: Cache, s: sic.index.Snapshot, q: Question, finder: Option<sic.filter.Finder>, k: u64, maximum: u64, mode: Mode = .Any, searches: std.sync.Atomic<u64> = std.sync.Atomic.new(1u64), least: u64 = 1) -> Answer needs { std.tasks.Tasks } {
-    if q.words.is_empty() || maximum == 0 { return Answer {} }
+    if expired(q.until) || q.words.is_empty() || maximum == 0 { return Answer {} }
     let held = c.pin(s)
     defer Slots.close(move held)
     let groups = held.groups(s, q)
-    held.answer(s, q.words.keys_view(), q.times, groups, finder, std.num.min(k, maximum), maximum, mode, searches, least)
+    held.answer(s, q.words.keys_view(), q.times, groups, finder, std.num.min(k, maximum), maximum, mode, searches, least, q.until)
 }
 
-fn Slots.answer(held: Slots, s: sic.index.Snapshot, roots: [str], times: [u32], groups: Groups, finder: Option<sic.filter.Finder>, k: u64, maximum: u64, strategy: Mode, searches: std.sync.Atomic<u64>, least: u64) -> Answer needs { std.tasks.Tasks } {
+fn Slots.answer(held: Slots, s: sic.index.Snapshot, roots: [str], times: [u32], groups: Groups, finder: Option<sic.filter.Finder>, k: u64, maximum: u64, strategy: Mode, searches: std.sync.Atomic<u64>, least: u64, until: u64 = std.u64.MAX) -> Answer needs { std.tasks.Tasks } {
     let mode = if groups.len() == 1 { Mode.Any } else { strategy }
     let asked = 0u64
     let (tokens, filled) = (0u64, 0u64)
@@ -115,11 +119,13 @@ fn Slots.answer(held: Slots, s: sic.index.Snapshot, roots: [str], times: [u32], 
     let (rows, ahead): (Vec<u64>, Vec<sic.index.LengthsAhead>) = ([], [])
     for i in 0..s.segments() {
         let part = s.segment(i)
+        if expired(until) { return Answer {} }
         rows.push(0)
         ahead.push(sic.index.LengthsAhead.new())
         if long {
             let own: Vec<(u64, sic.index.Rows)> = []
             for j in 0..groups.len() {
+                if j % 64 == 0 && expired(until) { return Answer {} }
                 one.open(part, groups.of(j))
                 df[j] += held.frequency(i, part, roots[j], one)
                 for r in one.members { rows[i] += r.len() }
@@ -176,7 +182,7 @@ fn Slots.answer(held: Slots, s: sic.index.Snapshot, roots: [str], times: [u32], 
     }
     if a.ceiling == 0.0f32 { return a }
     a.weights = weights.clone()
-    if long { return answer_long(s, groups, found, weights, scale, finder, k, maximum, a, rows, ahead, searches, least) }
+    if long { return answer_long(s, groups, found, weights, scale, finder, k, maximum, a, rows, ahead, searches, least, until) }
     let local = Searcher.new()
     let best = Best { k }
     // Estimating a filter reads up to eight windows. Small intersections
@@ -215,6 +221,7 @@ fn Slots.answer(held: Slots, s: sic.index.Snapshot, roots: [str], times: [u32], 
         local.best.floor = best.floor / SLACK
         let from = 0u32
         while from < part.docs {
+            if expired(until) { return Answer {} }
             // What was merged already is all of the segment.
             let n = std.num.min(if windows { WINDOW } else if ready { part.docs } else { s.lengths }, part.docs - from)
             if k > 0 { ahead[i].reach(s, i, from, rows[i]) }
@@ -265,12 +272,12 @@ fn Slots.answer(held: Slots, s: sic.index.Snapshot, roots: [str], times: [u32], 
 }
 
 /// `answer` that goes through all rows. It starts from what is known of the answer, its ceiling and maybe the total.
-priv fn answer_long(s: sic.index.Snapshot, groups: Groups, found: [Vec<(u64, sic.index.Rows)>], weights: [f32], scale: Scale, finder: Option<sic.filter.Finder>, k: u64, maximum: u64, known: Answer, rows: [u64], ahead: [sic.index.LengthsAhead], searches: std.sync.Atomic<u64>, least: u64) -> Answer needs { std.tasks.Tasks } {
+priv fn answer_long(s: sic.index.Snapshot, groups: Groups, found: [Vec<(u64, sic.index.Rows)>], weights: [f32], scale: Scale, finder: Option<sic.filter.Finder>, k: u64, maximum: u64, known: Answer, rows: [u64], ahead: [sic.index.LengthsAhead], searches: std.sync.Atomic<u64>, least: u64, until: u64) -> Answer needs { std.tasks.Tasks } {
     // So many lists take their turns with the unpacked blocks, for which wide areas are better.
     let many = groups.words.len() > HELD
     let span = if many { WIDE } else { AREA }
     let stretches: Vec<u64> = [(s.segment(i).docs.to_u64() + span - 1) / span for i in 0..s.segments()]
-    let p = Walk { snapshot: s, groups, found, rows, ahead, points: Points.new(scale, weights), scale, finder, k, maximum, least, span: span.to_u32(), total: std.sync.Atomic.new(known.total) }
+    let p = Walk { snapshot: s, until, groups, found, rows, ahead, points: Points.new(scale, weights), scale, finder, k, maximum, least, span: span.to_u32(), total: std.sync.Atomic.new(known.total) }
     let (best, cost) = (Best { k }, 0u64)
     for i in 0..stretches.len() { if p.led(i, mut best) { stretches[i] = 0 } else { cost += rows[i] } }
     p.floor.store(best.floor.to_bits(), .Relaxed)
@@ -283,6 +290,7 @@ priv fn answer_long(s: sic.index.Snapshot, groups: Groups, found: [Vec<(u64, sic
 
 /// All threads that share a long question read the same lists and weights. Each has its own readers and best hits.
 priv struct Walk {
+    until: u64 = std.u64.MAX
     snapshot: view sic.index.Snapshot
     groups: view Groups
     found: [Vec<(u64, sic.index.Rows)>]
@@ -352,7 +360,7 @@ priv fn Walk.help(p: Walk, turns: sic.index.Turns, main: bool) -> Best {
     let (within, bits, few, tally): (Vec<u8>, Vec<u64>, Vec<u32>, Tally) = ([], [], [], Tally {})
     let (sparing, trial) = (true, Trial {})
     let lengths = sic.index.LengthsAhead.new()
-    while turns.next(mut at, main) {
+    while !expired(p.until) && turns.next(mut at, main) {
         let i = at.segment
         let part = p.snapshot.segment(i)
         let table = Table.of(part)
