@@ -219,9 +219,17 @@ def short():
         """The median of the rounds with 64 clients, tuned to find 95% where an engine has such a setting."""
         rows = [r for r in papers_asked if (r["kind"], r["engine"], r["cold"], r["clients"]) == (kind, engine, cold, 64)]
         return statistics.median(r["rate"] for r in ([r for r in rows if r["tuned"]] or rows))
+    again = crawled["again"]
+
+    def again_for(engine):
+        """The median of the rounds with 64 clients in the race of whole records again, which had no Elasticsearch."""
+        return statistics.median(r["rate"] for r in again["rows"] if (r["engine"], r["clients"]) == (engine, 64))
     out.append([f"*paper pages a second, 64 clients* {named(crawled)}", *["*1 million*"] * 2])
     for name, kind, cold in (("20 papers by ID", "references", False), ("a paper, 20 others by ID and 20 similar", "page", False), ("the same with nothing in memory", "page", True),
                              ("20 similar papers", "similar", False), ("a paper by its ID", "paper", False), ("a paper by its ID, nothing in memory", "paper", True)):
+        if (kind, cold) == ("paper", False):
+            out.append([f"{name} {named(again)}", than(again_for("sic"), again_for("meilisearch"), ("more", "fewer"), True), "–"])
+            continue
         out.append([name, *(than(asked_for(kind, "sic", cold), asked_for(kind, e, cold), ("more", "fewer"), True) for e in engines)])
     others = lambda all, *e: re.sub(r"^sic \S+(, | and )", "", versions(all, "sic", *e))
     return "\n\n".join([
@@ -229,7 +237,8 @@ def short():
         f"<sub>The sic of each part stands in its first row. [Titles](bench/load.md): {others(many, *engines)}. [Shops](bench/meilisearch.md#small-shops): {others(shops, 'meilisearch')}, "
         f"typical times. Papers: {others(papers, 'meilisearch')} ([numbers](bench/meilisearch.md#100000-papers-again-with-nightly27)), "
         f"{others({'versions': large['versions']['loads']}, 'elasticsearch')} ([numbers](bench/elasticsearch.md#five-runs-in-turns)). "
-        f"Paper pages: {others(crawled, *engines)}, the others tuned to find 95% of the similar papers, where sic finds 99.8% ([numbers](bench/pages.md)).</sub>"])
+        f"Paper pages: {others(crawled, *engines)}, the others tuned to find 95% of the similar papers, where sic finds 99.8% ([numbers](bench/pages.md)). "
+        f"A paper by its ID: {others(again, 'meilisearch')} only, as Elasticsearch hasn't been asked with {re.sub('^.*-(?=nightly)', '', again['versions']['sic'])} yet ([numbers](bench/pages.md#a-paper-by-its-id-again)).</sub>"])
 
 
 def chosen(searches, rows):
@@ -553,6 +562,22 @@ def pages():
         return "No timed rounds yet."
     engines = ["sic", "elasticsearch", "elasticsearch-compressed", "meilisearch"]
     called = {**ENGINES, "elasticsearch-compressed": "Elasticsearch, best_compression"}
+
+    def tables(label, names, groups, meaning=False, folded_as="Time, memory and reply size"):
+        """Pages a second, and folded the rest, from `groups`: the number of clients and for each engine its rounds."""
+        main, detail = [], []
+        for clients, samples in groups:
+            def values(key, fmt=number):
+                return [fmt(statistics.median(x[key] for x in runs)) for runs in samples]
+            main.append([str(clients), "pages/s"] + values("rate"))
+            if meaning:
+                found = [sum(r["found"] * r["completed"] for r in runs) / sum(r["completed"] for r in runs) for runs in samples]
+                main.append([str(clients), "found"] + [f"{100 * f:.2f}%" for f in found])
+            for key, unit in (("median_ms", "typical ms"), ("p95_ms", "p95 ms"), ("cpu_ms", "CPU ms"), ("memory", "MiB"), ("bytes", "bytes")):
+                if key in samples[0][0]:
+                    detail.append([str(clients), unit] + values(key, lambda v: number(v / 2**20) if key == "memory" else f"{v:.3f}" if v < 1 else number(v)))
+        headings = ["Clients", label] + [called[n] for n in names]
+        return [table(headings, main), folded(folded_as, table(["Clients", "Measure", *headings[2:]], detail))]
     text = [versions(data, "sic", "elasticsearch", "meilisearch") + ".", f"{data['start']} to {data['end']} UTC. Five rounds in turns."]
     for collection in data["collections"]:
         plan, rows = collection["plan"], collection["rows"]
@@ -577,7 +602,7 @@ def pages():
                 state = "Cold" if cold else "Warm"
                 for tuned in ([False, True] if meaning else [False]):
                     label = state + (", tuned to 95% found" if tuned else ", defaults" if meaning else "")
-                    main, detail = [], []
+                    groups = []
                     for clients in (1, 16, 64, 256):
                         group = [r for r in rows if r["kind"] == kind and r["clients"] == clients and r["cold"] == cold]
                         samples = []
@@ -588,18 +613,42 @@ def pages():
                             if sorted(x["round"] for x in runs) != [1, 2, 3, 4, 5]:
                                 raise ValueError(f"incomplete {kind} {clients} {label} {name}")
                             samples.append(runs)
-                        def values(key, fmt=number):
-                            return [fmt(statistics.median(x[key] for x in runs)) for runs in samples]
-                        found = [sum(r["found"] * r["completed"] for r in runs) / sum(r["completed"] for r in runs) for runs in samples] if meaning else []
-                        main.append([str(clients), "pages/s"] + values("rate"))
-                        if meaning:
-                            main.append([str(clients), "found"] + [f"{100 * f:.2f}%" for f in found])
-                        for key, unit in (("median_ms", "typical ms"), ("p95_ms", "p95 ms"), ("cpu_ms", "CPU ms"), ("memory", "MiB"), ("bytes", "bytes")):
-                            numbers = values(key, lambda v: number(v / 2**20) if key == "memory" else f"{v:.3f}" if v < 1 else number(v))
-                            detail.append([str(clients), unit] + numbers)
-                    headings = ["Clients", label] + [called[n] for n in names]
-                    text.extend([table(headings, main), folded("Time, memory and reply size", table(["Clients", "Measure", *headings[2:]], detail))])
+                        groups.append((clients, samples))
+                    text.extend(tables(label, names, groups, meaning))
+    if again := data.get("again"):
+        text.extend(again_text(again, data, tables))
     return "\n\n".join(text)
+
+
+def again_text(again, data, tables):
+    """Whole records asked again of a later sic and Meilisearch, with the pages and limits of the first race's first rounds; checked here so that the text stays true."""
+    first = next(c["rows"] for c in data["collections"] if c["plan"]["count"] == 1_000_000)
+    draws = {(r["clients"], r["round"]): r["draw"] for r in first if (r["kind"], r["cold"]) == ("paper", False)}
+    limits = {(r["budget"], r["server_threads"], r["client_threads"]) for r in first}
+    names, rounds = ["sic", "meilisearch"], sorted({r["round"] for r in again["rows"]})
+    for r in again["rows"] + again["drawn"]:
+        if r["busiest"] >= .8 or r["faults"] > .001 * r["completed"]:
+            raise ValueError(f"check the clients and faults of {r['engine']} {r['clients']} {r['round']}")
+    for r in again["rows"]:
+        if (r["kind"], r["cold"], r["tuned"], r["count"], r["distinct"]) != ("paper", False, False, 1_000_000, 2000) or draws[r["clients"], r["round"]] != r["draw"] \
+                or {(r["budget"], r["server_threads"], r["client_threads"])} != limits or r["cached"] < .99:
+            raise ValueError(f"not the first race's pages or limits: {r['engine']} {r['clients']} {r['round']}")
+    def groups(rows):
+        out = []
+        for clients in (1, 16, 64, 256):
+            samples = [[r for r in rows if (r["engine"], r["clients"]) == (n, clients)] for n in names]
+            if any(sorted(r["round"] for r in runs) != rounds for runs in samples):
+                raise ValueError(f"incomplete rounds with {clients} clients")
+            out.append((clients, samples))
+        return out
+    drawn = again["drawn"][0]
+    return [f"## A paper by its ID again",
+            f"{versions(again, *names)}, {again['start']} to {again['end']} UTC. {["One round", "Two rounds", "Three rounds", "Four rounds", "Five rounds"][len(rounds) - 1]} in turns, whole records only. The same million papers, "
+            f"the same 2,000 pages as in rounds 1 to {rounds[-1]} above, the same client program, and the same CPUs and memory. {re.sub('^.*-(?=nightly)', '', again['versions']['sic'])} loaded its own store; "
+            "Meilisearch's is the one above. Elasticsearch wasn't asked.",
+            *tables("Warm", names, groups(again["rows"])),
+            f"Then {drawn['drawn']:,} papers drawn at random from all of them, {drawn['different']:,} different ones, with the first reply to each of the first 2,000 compared as above.",
+            *tables("Warm, a million drawn", names, groups(again["drawn"]), folded_as="Time and memory")]
 
 
 def write():

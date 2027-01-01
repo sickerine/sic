@@ -470,6 +470,78 @@ Each engine had 12 logical CPUs and 12 GiB including files. Clients used 4 other
 | 256 | bytes | 4,842 | 8,140 | 7,531 |
 
 </details>
+
+## A paper by its ID again
+
+sic nightly.36 and Meilisearch 1.60.2, 2027-01-01 05:34 to 2027-01-01 05:38 UTC. Three rounds in turns, whole records only. The same million papers, the same 2,000 pages as in rounds 1 to 3 above, the same client program, and the same CPUs and memory. nightly.36 loaded its own store; Meilisearch's is the one above. Elasticsearch wasn't asked.
+
+| Clients | Warm | sic | Meilisearch |
+|---|---:|---:|---:|
+| 1 | pages/s | 18,061 | 6,618 |
+| 16 | pages/s | 621,852 | 111,990 |
+| 64 | pages/s | 850,482 | 518,293 |
+| 256 | pages/s | 852,522 | 419,736 |
+
+<details>
+<summary>Time, memory and reply size</summary>
+
+| Clients | Measure | sic | Meilisearch |
+|---|---:|---:|---:|
+| 1 | typical ms | 0.053 | 0.143 |
+| 1 | p95 ms | 0.081 | 0.199 |
+| 1 | CPU ms | 0.030 | 0.124 |
+| 1 | MiB | 1,869 | 8,570 |
+| 1 | bytes | 519 | 519 |
+| 16 | typical ms | 0.018 | 0.130 |
+| 16 | p95 ms | 0.066 | 0.250 |
+| 16 | CPU ms | 0.018 | 0.079 |
+| 16 | MiB | 1,870 | 8,572 |
+| 16 | bytes | 519 | 519 |
+| 64 | typical ms | 0.070 | 0.101 |
+| 64 | p95 ms | 0.110 | 0.239 |
+| 64 | CPU ms | 0.014 | 0.022 |
+| 64 | MiB | 1,870 | 8,588 |
+| 64 | bytes | 519 | 519 |
+| 256 | typical ms | 0.291 | 0.507 |
+| 256 | p95 ms | 0.385 | 1.24 |
+| 256 | CPU ms | 0.014 | 0.027 |
+| 256 | MiB | 1,872 | 8,604 |
+| 256 | bytes | 519 | 519 |
+
+</details>
+
+Then 1,000,000 papers drawn at random from all of them, 632,221 different ones, with the first reply to each of the first 2,000 compared as above.
+
+| Clients | Warm, a million drawn | sic | Meilisearch |
+|---|---:|---:|---:|
+| 1 | pages/s | 17,252 | 6,697 |
+| 16 | pages/s | 589,907 | 121,712 |
+| 64 | pages/s | 847,566 | 568,480 |
+| 256 | pages/s | 837,584 | 526,670 |
+
+<details>
+<summary>Time and memory</summary>
+
+| Clients | Measure | sic | Meilisearch |
+|---|---:|---:|---:|
+| 1 | typical ms | 0.055 | 0.143 |
+| 1 | p95 ms | 0.085 | 0.194 |
+| 1 | CPU ms | 0.032 | 0.123 |
+| 1 | MiB | 1,870 | 8,590 |
+| 16 | typical ms | 0.019 | 0.122 |
+| 16 | p95 ms | 0.070 | 0.236 |
+| 16 | CPU ms | 0.019 | 0.076 |
+| 16 | MiB | 1,871 | 8,591 |
+| 64 | typical ms | 0.070 | 0.097 |
+| 64 | p95 ms | 0.110 | 0.200 |
+| 64 | CPU ms | 0.014 | 0.021 |
+| 64 | MiB | 1,871 | 8,595 |
+| 256 | typical ms | 0.296 | 0.429 |
+| 256 | p95 ms | 0.392 | 0.846 |
+| 256 | CPU ms | 0.014 | 0.022 |
+| 256 | MiB | 1,872 | 8,609 |
+
+</details>
 <!-- end -->
 
 ## What counts
