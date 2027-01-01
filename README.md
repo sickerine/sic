@@ -75,7 +75,15 @@ Then search them. The typo is on purpose:
 curl 'localhost:7700/indexes/products/search?q=raincot'
 ```
 
-There's a page to try searches in at <http://localhost:7700>. The downloads are `macos-arm64` for Apple silicon with macOS 15 or later, `linux-x86_64` for Intel or AMD with AVX2 and `linux-arm64` for Armv8.2 with dot products, both with glibc 2.34 or later. If macOS blocks the first start, the release notes say what to do. There's also [a Docker image](server/README.md#docker), a guide to [your own files](server/README.md#your-own-file) and one to [building sic](CONTRIBUTING.md#build-and-run).
+There's a page to try searches in at <http://localhost:7700>.
+
+| File | For |
+|---|---|
+| `macos-arm64` | Apple silicon, macOS 15 or later |
+| `linux-x86_64` | Intel or AMD with AVX2, glibc 2.34 or later |
+| `linux-arm64` | Armv8.2 with dot products, glibc 2.34 or later |
+
+If macOS blocks the first start, the release notes say what to do. There's also [a Docker image](server/README.md#docker), a guide to [your own files](server/README.md#your-own-file) and one to [building sic](CONTRIBUTING.md#build-and-run).
 
 ## Search by meaning
 
