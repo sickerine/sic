@@ -535,3 +535,213 @@ test "a join beside the writer isn't taken before there's a safe state that its 
         assert store.swap_in(mut c)? && is_like(store, model)?
     }
 }
+
+priv const EXPECTED: u64 = 30_000
+priv const LEARNS: u64 = 256 << 20
+
+/// An index that was told how many documents are to come and has as many as it learns from for these. The first write is just large enough
+/// for a small model.
+priv fn awaiting(dir: str, seed: u64, mut model: std.OrderedMap<str, str>, mut o: Outlived) -> Store needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let r = std.rand.seeded(seed)
+    let store = Store.open_logged(dir, [])?
+    errdefer Store.close(move store)
+    store.expected = EXPECTED
+    for (from, to) in [(0u64, 1150u64), (1150, 20_100)] {
+        let b = Batch.new()
+        for i in from..to {
+            let json = "{\"id\":$i,\"text\":\"red x${r.below(90)}${if from == 0 { std.text.repeat(" word", 100) } else { "" }}\",\"price\":${r.below(1000)}}"
+            b.put(json)
+            model.insert("$i", json)
+        }
+        let _ = store.write(b, LEARNS)?
+        o.log.append_move(store.records())
+        store.accept()
+    }
+    move store
+}
+
+/// What it's packed by, for how many documents that was learned and from how many, and the segments that something else packed.
+priv fn packed_by(s: Store) -> (u64, u64, u64, Vec<u64>) {
+    Shared.with_mutex(s.pool) { mut p => (p.info.latest_model(), p.info.trained_for, p.info.training_rows, [x.id for x in p.info.pieces if x.model != p.info.latest_model()]) }
+}
+
+/// The batch with this number, of documents that nothing else changes.
+priv fn Store.put_new(s: Store, i: u64, mut model: std.OrderedMap<str, str>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let b = Batch.new()
+    for k in 0..60 {
+        let json = "{\"id\":\"new$i-$k\",\"text\":\"blue x$k\",\"price\":$i}"
+        b.put(json)
+        model.insert("new$i-$k", json)
+    }
+    let _ = s.write(b, ROOM)?
+    s.accept()
+}
+
+/// Whether it would be learned beside the writer now, with so much memory and if there's `room` on the disk.
+priv fn Store.would_learn(s: Store, memory: u64, room: bool) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let found = s.beside(.Learning, memory, false) { _ => room }?
+    match move found { .Some(c) => { Copying.close(move c); true }, .None => false }
+}
+
+test "what's learned beside the writer for all that are expected is for what comes, and what's there gets it in a pause" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let model: std.OrderedMap<str, str> = std.OrderedMap.new()
+        let store = awaiting("/db", seed, mut model, mut Outlived {})?
+        defer Store.close(move store)
+        let bell = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move bell)
+        let first = packed_by(store)
+        assert first.0 != 0 && first.1 < EXPECTED
+        // With too little memory for as many as it's worth, or if nobody said how many come, it's left to the writer.
+        assert !store.would_learn(17 << 20, true)?
+        assert !store.would_learn(LEARNS, false)?
+        store.expected = 0
+        assert !store.would_learn(LEARNS, true)?
+        store.expected = EXPECTED
+        let r = std.rand.seeded(seed + 1)
+        {
+            let .Some(c) = store.beside(.Learning, LEARNS, false) { _ => true }? else { fail damaged("nothing to learn") }
+            defer Copying.close(move c)
+            let done = seed % 2 == 0
+            if done { assert c.join()? }
+            for _ in 0..3 {
+                let _ = store.write(some_changes(mut r, 60, mut model), ROOM)?
+                store.accept()
+                // The writer learns nothing meanwhile, and nobody else begins to.
+                while store.merge_with_room(LEARNS, bell, { _ => true }, false, false, true, .Needed, false)? { }
+                assert packed_by(store).0 == first.0
+                assert !store.would_learn(LEARNS, true)?
+            }
+            // Four of a size, so that a fifth would have them joined.
+            for i in 0..4 { store.put_new(i, mut model)? }
+            if !done { assert c.join()? }
+            assert store.swap_in(mut c)?
+        }
+        let after = packed_by(store)
+        assert after.0 != first.0 && after.1 == EXPECTED && after.2 == sic.documents.rows_to_learn(EXPECTED) && !after.3.is_empty()
+        assert is_like(store, model)?
+        // What comes gets it. The others stay as they are while more is to come.
+        for i in 4..12 {
+            store.put_new(i, mut model)?
+            while store.merge_with_room(LEARNS, bell, { _ => true }, false, false, true, .Needed, false)? { }
+            let now = packed_by(store)
+            assert now.0 == after.0 && now.3 == after.3
+        }
+        assert is_like(store, model)?
+        while store.merge(LEARNS)? { }
+        let last = packed_by(store)
+        assert last.0 == after.0 && last.3.is_empty()
+        store.settle()?
+        assert is_like(store, model)? && has_no_more(store, "/db")?
+    }
+}
+
+test "deletions don't keep small segments of the model before apart if nobody said how many documents come" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let model: std.OrderedMap<str, str> = std.OrderedMap.new()
+        let store = awaiting("/db", seed, mut model, mut Outlived {})?
+        defer Store.close(move store)
+        store.expected = 0
+        let bell = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move bell)
+        for i in 0..12 { store.put_new(i, mut model)? }
+        let first = packed_by(store)
+        // It learns from all that are there. That's one step, and nothing is joined in it.
+        assert store.merge_with_room(LEARNS, bell, { _ => true }, false, false, true, .Needed, false)?
+        let learned = packed_by(store)
+        assert learned.0 != first.0 && learned.1 == 20_820 && learned.3.len() == 14
+        let b = Batch.new()
+        for i in 2000..2300 {
+            b.delete("$i")
+            let _ = model.remove("$i")
+        }
+        let _ = store.write(b, ROOM)?
+        store.accept()
+        while store.merge_with_room(LEARNS, bell, { _ => true }, false, false, true, .Needed, false)? { }
+        let after = packed_by(store)
+        assert after.0 == learned.0 && after.3.len() < 6
+        store.settle()?
+        assert is_like(store, model)? && has_no_more(store, "/db")?
+    }
+}
+
+test "what's learned beside the writer isn't taken if that was stopped, the index was emptied or packed anew, or the last batch doesn't count yet" (seed: u64) {
+    for what in 0..4u64 {
+        provide { std.sys.MemFs, std.tasks.PoolTasks } {
+            let model: std.OrderedMap<str, str> = std.OrderedMap.new()
+            let store = awaiting("/db", seed, mut model, mut Outlived {})?
+            defer Store.close(move store)
+            let first = packed_by(store)
+            {
+                let .Some(c) = store.beside(.Learning, LEARNS, false) { _ => true }? else { fail damaged("nothing to learn") }
+                defer Copying.close(move c)
+                if what == 0 { c.stops.with { x => x.store(true, .Release) } }
+                assert c.join()? == (what != 0)
+                let b = Batch.new()
+                match what {
+                    1 => { b.clear(); model = std.OrderedMap.new() },
+                    2 => b.settings = .Some(Settings { searchable: ["text"] }),
+                    _ => { b.put("{\"id\":\"more\",\"text\":\"blue\"}"); model.insert("more", "{\"id\":\"more\",\"text\":\"blue\"}") },
+                }
+                let _ = store.write(b, ROOM)?
+                if what != 3 { store.accept() }
+                assert !store.swap_in(mut c)?
+                assert what == 1 || packed_by(store).0 == first.0
+                store.accept()
+                assert store.swap_in(mut c)? == (what == 3) && is_like(store, model)?
+            }
+            // It's no reason not to learn later.
+            while store.merge(LEARNS)? { }
+            assert what == 1 || packed_by(store).1 == EXPECTED
+            store.settle()?
+            assert is_like(store, model)? && has_no_more(store, "/db")?
+        }
+    }
+}
+
+test "a kill or a power cut while what was learned beside the writer is taken leaves all documents and a model for them" {
+    let (at, edges, took) = (0u64, 0u64, false)
+    // The first pass only counts what's written, renamed and synced for it.
+    while at <= edges {
+        provide { std.sim.SimDisk, std.tasks.PoolTasks } {
+            let (model, o): (std.OrderedMap<str, str>, Outlived) = (std.OrderedMap.new(), Outlived {})
+            provide { std.sys.SimFs } {
+                std.sys.Fs.make_dir_all("/data")?
+                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+                let store = awaiting("/data/db", at, mut model, mut o)?
+                defer Store.close(move store)
+                store.settle()?
+                let .Some(c) = store.beside(.Learning, LEARNS, false) { _ => true }? else { fail damaged("nothing to learn") }
+                defer Copying.close(move c)
+                let _ = store.write(some_changes(mut std.rand.seeded(at), 30, mut model), ROOM)?
+                o.log.append_move(store.records())
+                store.accept()
+                assert c.join()?
+                let _ = std.sim.Disk.run(.Cut { at, before: at % 2 == 0 })?
+                let used = try store.swap_in(mut c)
+                if at == 0 {
+                    took = used?
+                    if std.sim.Disk.run(.CutState)? is .Cut { edges: n, .. } { edges = n }
+                }
+            }
+            if at % 3 == 0 { let _ = std.sim.Disk.run(.Cut { at: 0, before: false })? } else { let _ = std.sim.Disk.run(.CutCrash { seed: at })? }
+            provide { std.sys.SimFs } {
+                let store = Store.open_logged("/data/db", left_of(o.log))?
+                defer Store.close(move store)
+                store.expected = EXPECTED
+                assert is_like(store, model)?
+                while store.merge(LEARNS)? { }
+                store.settle()?
+                assert packed_by(store).1 == EXPECTED && packed_by(store).3.is_empty()
+                assert is_like(store, model)?
+                // Only the note that it was tried once may be left besides, as after any other process that ended while it learned.
+                let names: Vec<str> = [f.name.clone() for f in std.sys.Fs.list("/data/db")?]
+                let (segments, assets) = Shared.with_mutex(store.pool) { mut p => (p.info.pieces.len(), p.info.assets.len()) }
+                assert names.filter({ n => n.ends_with(".seg") }).len() == segments && names.filter({ n => n.ends_with(".part") }).len() == assets && !names.any({ n => staged(n) })
+                if names.contains("joining") { assert at > 0 && (std.sys.Fs.read("/data/db/joining")?.to_str() ?? "").contains("\"tries\":1") }
+            }
+        }
+        at += 1
+    }
+    assert took && edges > 3
+}

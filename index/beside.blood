@@ -14,7 +14,12 @@ pub enum Pile {
     Small
     /// Those that joins of small ones leave. It takes a few seconds.
     Large
+    /// All of them, to learn a model for the documents that are expected. No segment is written, only the next ones use it.
+    Learning
 }
+
+/// How much room on the disk a model takes at most, about.
+priv const MODEL: u64 = 64 << 20
 
 /// What a join may take.
 @derive(Copy)
@@ -47,6 +52,8 @@ pub linear struct Copying {
     priv stops: Shared<std.sync.Atomic<bool>>
     /// The new segment, once its file and the names of all folders above it are safe.
     priv made: Option<Piece> = .None
+    /// What was learned instead, or nothing if the model there is wasn't worse.
+    priv model: Option<std.bytes.Bytes> = .None
 }
 
 /// Picks the segments to be joined next. None if there are no such or if there's no `room`. Until this is closed the writer mustn't join
@@ -57,6 +64,13 @@ pub fn Store.beside(s: Store, pile: Pile, memory: u64, broke_down: bool, room: (
     let joining = s.noted(broke_down, segments)?
     left_out.append_copy(joining.broken)
     let st = s.acquire()?
+    if pile == .Learning {
+        let ready = left_out.is_empty() && joining.now.is_empty() && !st.outgrown() && st.info.awaited(memory, s.expected)
+        if !ready || !room(MODEL) { keep(s.pool, move st); return .None }
+        let end = st.info.pieces.len()
+        let inputs = s.begin(joining, move segments, true)
+        return .Some(Copying { store: s.share(), state: move st, start: 0, end, memory, id: LEARNING, inputs, stops: Shared.new_atomic<bool>(false) })
+    }
     let group = match try st.beside(s, pile, memory, left_out, { bytes => room(bytes) }) {
         .Ok(found) => found,
         .Err(e) => { keep(s.pool, move st); fail e.clone() },
@@ -164,7 +178,7 @@ pub fn Copying.join(mut c: Copying) -> bool needs { std.sys.Fs, std.tasks.Tasks 
     if made is .Err(e) {
         // A segment that's damaged isn't joined again. A disk that's full or a folder that's gone says nothing about them.
         if e.is_ours() {
-            let (ids, damage) = c.state.at_fault([c.state.info.pieces[i].id for i in c.start..c.end])
+            let (ids, damage) = c.state.at_fault(c.inputs)
             Shared.with_mutex(c.store.pool) { mut p => p.unjoined.append_copy(ids) }
             if damage is .Some(d) { fail d.clone() }
         }
@@ -178,6 +192,10 @@ priv fn Copying.write(mut c: Copying) -> bool needs { std.sys.Fs, std.tasks.Task
     let stops = c.stops.share()
     defer Shared.release(move stops)
     c.state.check_models()?
+    if c.id == LEARNING {
+        c.model = c.state.study(memory, false, c.store.expected, { _ => true }, { => stops.with({ x => x.load(.Acquire) }) })?
+        return c.model is .Some(_)
+    }
     let path = segment_path(c.store.dir, c.id)
     let out = Output.new(std.sys.AtomicFile.create(path, 420) catch { e => fail io(e) })
     let (files, extra): (Abandoned, Vec<Upload>) = (Abandoned.new(), [])
@@ -214,8 +232,9 @@ pub fn Store.swap_in(s: Store, mut c: Copying) -> bool needs { std.sys.Fs } fail
 }
 
 priv fn Store.swap_now(s: Store, mut c: Copying) -> bool needs { std.sys.Fs } fails { Error } {
-    let .Some(piece) = c.made.clone() else { return false }
     if s.is_uncounted() || !s.logged { return false }
+    if c.id == LEARNING { return s.take_model(c)? }
+    let .Some(piece) = c.made.clone() else { return false }
     // Without a safe state to build on, as after a failed sync, the record may need a file whose name isn't safe.
     if (Shared.with_mutex(s.pool) { mut p => p.told is .None }) { return false }
     let st = s.acquire()?
@@ -238,6 +257,24 @@ priv fn Store.swap_now(s: Store, mut c: Copying) -> bool needs { std.sys.Fs } fa
     Shared.with_mutex(s.meanwhile) { mut m => m.replaced = true }
     // From now on the file is one of the index.
     c.made = .None
+    true
+}
+
+// Batches may have changed any document since. If another model came first or none of the segments is left, what was learned isn't about
+// this index any more.
+priv fn Store.take_model(s: Store, c: Copying) -> bool needs { std.sys.Fs } fails { Error } {
+    let .Some(model) = c.model else { return false }
+    let st = s.acquire()?
+    let old: view Manifest = c.state.info
+    if st.info.latest_model() != old.latest_model() || !st.info.pieces.any({ p => c.inputs.contains(p.id) }) { keep(s.pool, move st); return false }
+    if !model.is_empty() && (try st.attach(s.dir, .None, model)) is .Err(e) { s.discard(move st); fail e.clone() }
+    st.info.trained_for = old.trained_for
+    st.info.training_rows = old.training_rows
+    st.info.mean_bytes = old.mean_bytes
+    st.info.generation += 1
+    st.late = 0
+    let failed = s.save(move st, false) { => .Ok(()) }?
+    if failed is .Some(e) { fail e }
     true
 }
 
