@@ -147,7 +147,8 @@ to `log.rows`. No task waits for it and the server can stop in the middle. The l
 are in `attempt`, each with the mark of the log, the hash of the last frame and the hash of the rows so far.
 A start checks the log first, then the rows. If the newest piece was torn, it tries the one before. Otherwise,
 without matching rows, it reads the whole log. A rewrite clears these places before it replaces the log.
-Work that depends on earlier rows, such as swapping indexes, can leave more of the log for replay.
+After a swap, a deletion, a change of counts alone or a correction to a batch, no more pieces are saved until
+the next rewrite. A start replays that part of the log as usual.
 
 Records shared by indexes are checked at startup. Each index checks its own records before opening, and a request
 for task or batch details checks the frame it reads. A damaged frame gives the same file and byte as at a start
