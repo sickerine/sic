@@ -117,7 +117,7 @@ Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases
 
 Runs that something else on the machine disturbed were done again, by themselves and not in turns.
 
-These are ordinary questions. Unusual ones can still be much slower than in Meilisearch: of 1,128 random searches with many features at once on a million records, 95 of 100 took at most 0.29 s, against 0.03 s in Meilisearch, and 1 ran into sic's limit of 1.5 s, with the right answer all the same. sic c2b819ed and Meilisearch 1.60.1, 2026-12-29, medians of five runs in turns on one core, files in memory.
+These are ordinary questions. Unusual ones can still be much slower than in Meilisearch: of 1,128 random searches with many features at once on a million records, 95 of 100 took at most 0.10 s, against 0.02 s in Meilisearch, and none came near sic's limit of 1.5 s. sic nightly.36 and Meilisearch 1.60.1, 2027-01-01, medians of five runs in turns on one core, files in memory. The three dearest, 0.25 to 0.30 s each, are multi-searches of three or four queries, with up to 13 short, common words or beginnings such as *t*, *ma* and *tan*, some with the `frequency` or `last` strategy: sic spends 42 to 62% of their time reading the lists of those words' places block by block, and a quarter to a third comparing the places for proximity.
 
 ### 100,000 papers again, with nightly.27
 

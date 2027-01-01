@@ -30,11 +30,11 @@ They need Python 3.9, git, and `cargo` (for `run.sh`), Node and `pnpm` (for `js.
 | Same answers as Meilisearch 1.60.1 | sic | matches | compared |
 |---|---|---:|---:|
 | [ordinary searches](#ordinary-searches) | nightly.13 | **54,000** | 54,000 |
-| random hard searches, right and in time² | c2b819ed | 1,125 | 1,128 |
+| random hard searches, right and in time² | nightly.36 | 1,125 | 1,128 |
 
 - ¹ Of the 22 [tests left out](not-tested.md#1-skipped-when-running), 12 need Meilisearch's own files or its search queue, one tests nothing and Meilisearch's authors switched off nine. The goal is to pass all but the [differences on purpose](not-tested.md#4-where-sic-differs-on-purpose). The [JavaScript tests left out](js-left-out.txt) need the Enterprise Edition or a paid service.
-- ² Many features at once, on a million books, with sic c2b819ed. None is wrong: in the other 3 Meilisearch is the slow one, so that there's no whole answer to compare with.
-- Meilisearch's own tests and the JavaScript SDK ran on nightly.26, ordinary searches on nightly.13, hard searches on c2b819ed.
+- ² Many features at once, on a million books, with sic nightly.36. None is wrong: in the other 3 Meilisearch is the slow one, so that there's no whole answer to compare with.
+- Meilisearch's own tests and the JavaScript SDK ran on nightly.26, ordinary searches on nightly.13, hard searches on nightly.36.
 
 ### Client test results
 

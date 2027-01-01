@@ -163,13 +163,13 @@ The total is always complete, however many match. It reads searches from other d
 
 - **Three kinds of search among 10 million papers.** Elasticsearch's default search is 1.2 times faster: it takes papers with any of the words, sic looks for all of them first. All words with a filter are 1.1 times faster there, and without one the two are level. One default search in twenty took sic more than 12.7 ms, and Elasticsearch more than 5.6. With 16 clients Elasticsearch gives 1.2 to 1.6 times as many answers in these three kinds.
 - **Many searches by meaning at once.** With 16 clients Elasticsearch gives 1.9 times as many answers, though it finds 17% of the nearest papers there and sic 99%.
-- **Many features in one search.** Among a million records one in twenty of such searches takes sic 0.29 seconds or more, and Meilisearch 0.03.
+- **Many features in one search.** Among a million records one in twenty of such searches takes sic 0.10 seconds or more, and Meilisearch 0.02.
 - **Short beginnings in larger shops.** With 100,000 products one two-letter search in twenty takes sic 2.0 ms or more, and Meilisearch 0.94. Of 1,160 searches timed there sic is slower in 170.
 - **Some very common words, in any language.** Among 80,000 articles 73 of 360 such searches take sic more instructions than Meilisearch, a Japanese pair such as *年に* 5.6 times as many. All 360 together take sic 2.9 billion and Meilisearch 4.4.
 - **Starting with 10,000 shops.** Right after loading them sic took 1.1 s until it answered, and 156 ms after a new setting in each, Meilisearch 23 ms. sic reads and checks its whole log at a start, and the log still held what the shops had committed.
 - **Whole questions in the ordinary search.** It's made for a few words, as in Meilisearch, and Elasticsearch finds better answers. sic has [`/ask`](bm25/README.md) for questions, which is still experimental.
 
-<sub>[10 million papers](bench/elasticsearch.md#five-runs-in-turns): nightly.36. [Many features](bench/meilisearch.md#three-sets-of-records): c2b819ed. [Shops](bench/meilisearch.md#small-shops): nightly.36. [Common words](bench/languages.md#very-common-words-in-nightly33): nightly.33. [10,000 shops](bench/meilisearch.md#ten-thousand-shops-in-one-server): nightly.36. [Whole questions](bench/retrieval.md#three-engines): 3d6367af.</sub>
+<sub>[10 million papers](bench/elasticsearch.md#five-runs-in-turns): nightly.36. [Many features](bench/meilisearch.md#three-sets-of-records): nightly.36. [Shops](bench/meilisearch.md#small-shops): nightly.36. [Common words](bench/languages.md#very-common-words-in-nightly33): nightly.33. [10,000 shops](bench/meilisearch.md#ten-thousand-shops-in-one-server): nightly.36. [Whole questions](bench/retrieval.md#three-engines): 3d6367af.</sub>
 
 ## More
 
