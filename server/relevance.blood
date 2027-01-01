@@ -1,0 +1,286 @@
+namespace sic.server
+
+@derive(Copy, Eq)
+enum SearchPlan { Words, Fill, Complete, Question }
+
+/// Ordinary searches and the extra counts in a multi-search must choose the same set of hits.
+fn Subject.search_plan(s: Subject, w: Wish) -> SearchPlan {
+    if w.explicit_strategy || !s.tuned.usual_order || w.threshold.is_some() || w.asks || w.boolean.is_some()
+        || w.sort.is_some() || w.user.is_some()
+        || w.embedder.is_some() || w.vector.is_some() || w.media.is_some() { return .Words }
+    let .Some(text) = w.q else { return .Words }
+    // The words it scores are those of the search with spaces between.
+    if !s.tuned.splitter.spaces_separate() { return .Words }
+    let fields: Option<Vec<u16>> = if w.among is .Some(names) { s.among(names) catch { _ => return .Words } } else { .None }
+    let (count, first) = (0u64, "")
+    if plain_words(s.tuned.splitter, text) is .Some((n, word)) { count = n; first = word } else {
+        let languages = s.tuned.rank.languages(sic.rank.Query { locales: w.locales.clone(), fields: fields.clone() })
+        let (tokens, bytes) = (sic.text.Tokens.new(), std.bytes.Bytes.new())
+        while tokens.next(s.tuned.splitter, text, languages, mut bytes) && count < 5 {
+            if tokens.kind != .Word && tokens.kind != .Stop { continue }
+            if count == 0 { first = std.text.from_utf8_lossy(bytes) }
+            count += 1
+        }
+    }
+    if count >= 5 { return .Question }
+    if count < 2 || text.contains("\"") || text.contains("-") &&
+        sic.rank.has_exclusion(s.tuned.splitter, sic.rank.Query { q: text.clone(), locales: w.locales.clone(), fields: fields.clone() }, s.tuned.rank) { return .Words }
+    // In some fields only, the question scorer looks at the fields of each row it scores, which often costs more than the search.
+    if fields is .Some(own) && !own.is_empty() && own != s.tuned.rank.fields { return .Words }
+    if !text.ends_with(text.trim()) { return .Complete }
+    if count == 4 && (text.contains("?") || first is "what" | "who" | "which" | "when" | "where" | "why" | "how" | "is" | "are" | "do" | "does" | "did" |
+        "can" | "could" | "has" | "have" | "was" | "were" | "would" | "should" | "find" | "give" | "list" | "show" | "name" | "describe") { return .Complete }
+    .Fill
+}
+
+/// How many words a text of ASCII letters, digits and spaces has, and its first one, in small letters. With the usual separators
+/// each run of letters and digits is a word. Most searches are like that, and counting so costs much less than cutting a text.
+fn plain_words(splitter: sic.text.Splitter, text: str) -> Option<(u64, str)> {
+    if !splitter.is_usual() { return .None }
+    let bytes = std.bytes.of_str(text)
+    let (count, start, end) = (0u64, 0u64, 0u64)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let letter = (b >= '0' && b <= '9') || ((b | 32) >= 'a' && (b | 32) <= 'z')
+        if !letter && b != ' ' { return .None }
+        if !letter || (i > 0 && bytes[i - 1] != ' ') { continue }
+        count += 1
+        if count == 1 { start = i }
+    }
+    if count > 0 {
+        end = start
+        while end < bytes.len() && bytes[end] != ' ' { end += 1 }
+    }
+    .Some((count, std.text.ascii_lower_str(std.text.from_utf8_lossy(bytes[start..end]))))
+}
+
+fn Subject.deadline(s: Subject, q: sic.rank.Query) -> u64 {
+    if q.started is .Some(start) { s.tuned.rank.ends(start) } else { std.u64.MAX }
+}
+
+fn Subject.expired(s: Subject, q: sic.rank.Query) -> bool {
+    q.started is .Some(start) && s.tuned.rank.over(start)
+}
+
+/// A trailing separator commits a word. A quote or exclusion elsewhere does not commit the last positive word. Nothing if it
+/// would cost too much to tell whether the last word is finished.
+priv fn Subject.committed(s: Subject, q: sic.rank.Query) -> Option<str> {
+    let tokens = s.tuned.splitter.tokens(q.q, s.tuned.rank.languages(q))
+    let at = tokens.len()
+    while at > 0 {
+        at -= 1
+        let last = tokens[at]
+        if last.kind != .Word && last.kind != .Stop { continue }
+        if at + 1 != tokens.len() || last.start == 0 { break }
+        let .Some(finished) = s.reader.snapshot.finish(last.word, s.deadline(q)) else { return .None }
+        if finished { break }
+        return .Some(std.text.from_utf8_lossy(std.bytes.of_str(q.q)[..last.start]))
+    }
+    .Some(q.q.clone())
+}
+
+/// Give the first group the upper half of the score range. A question's score is unbounded. Details name the question as what scored.
+fn scale_question(mut a: sic.rank.Answer, first: bool, groups: bool, told: bool) {
+    for i in 0..a.hits.len() {
+        if told { a.hits[i].details = [sic.rank.Detail { rule: sic.rank.QUESTION, rank: 0, maximum: 0 }] }
+        let score = a.hits[i].score
+        let unit = score / (1.0 + score)
+        a.hits[i].score = if !groups { unit } else if first { (1.0 + unit) / 2.0 } else { unit / 2.0 }
+    }
+}
+
+/// A phrase has fixed gaps where the index omitted stop words.
+priv fn condition(words: [str], fields: Option<Vec<u16>>) -> sic.bm25.Clause {
+    if words.len == 1 { return .Word { spellings: [words[0].clone()], fields: fields.clone() ?? [] } }
+    let parts: Vec<sic.bm25.Part> = []
+    for i in 0..words.len {
+        if words[i].is_empty() { continue }
+        if i > std.u16.MAX.to_u64() { return .Any { parts: [] } }
+        parts.push(sic.bm25.Part { at: i.to_u16(), spellings: [words[i].clone()], beginning: false })
+    }
+    .Phrase { parts, fields: fields.clone() ?? [] }
+}
+
+/// Each group elects its representatives in rank order, including those beyond the page for facets.
+priv fn Subject.group(s: Subject, app: App, w: Wish, q: sic.rank.Query, finder: Option<sic.filter.Finder>, skip: u64, take: u64,
+    mut chosen: Chosen) -> sic.rank.Answer needs { std.sys.Fs, std.tasks.Tasks }
+{
+    if s.expired(q) { return sic.rank.Answer { degraded: true } }
+    if q.distinct.is_none() {
+        if take != 0 { return s.ask(app, w, q, finder, skip, take) }
+        let found = sic.bm25.matches(s.reader.snapshot, s.wanted(app, w, q), finder, app.searches, s.deadline(q))
+        let count = sic.filter.count_found(s.reader.snapshot, found)
+        chosen.filter = .Some(move found)
+        return sic.rank.Answer { total: std.num.min(s.tuned.rank.maximum, count) }
+    }
+    let clause = s.wanted(app, w, q)
+    let matches = sic.bm25.matches(s.reader.snapshot, clause, finder, app.searches, s.deadline(q))
+    let (hits, kept, total) = s.best(app, clause, finder, matches, q.distinct, skip, skip + take, true, .Some(QuestionOrder { wish: w, query: q }))
+    chosen.filter = kept
+    sic.rank.Answer { hits, total: std.num.min(total, s.tuned.rank.maximum) }
+}
+
+/// No row or value from the first group can reappear in the second.
+priv fn Subject.remainder(s: Subject, app: App, q: sic.rank.Query, finder: Option<sic.filter.Finder>, strict: sic.filter.Finder) -> sic.filter.Finder {
+    let snapshot: view sic.index.Snapshot = s.reader.snapshot
+    let rest = (finder.clone() ?? sic.filter.Finder.all(snapshot)).without(strict)
+    let .Some(field) = q.distinct else { return rest }
+    let seen = sic.filter.Seen.new(snapshot, field)
+    strict.each(snapshot) { _, docs => for d in docs { let _ = seen.add(snapshot, d, .Some(app.numbered)) } }
+    seen.others(snapshot, rest)
+}
+
+/// Rank the two disjoint sets in the same order, and count the whole set for facets.
+fn Subject.by_relevance(s: Subject, app: App, w: Wish, move q: sic.rank.Query, mut finder: Option<sic.filter.Finder>, all: bool, mut some: Chosen) -> Finding
+    needs { std.sys.Fs, std.tasks.Tasks }
+{
+    if q.fields is .Some(fields) && fields.is_empty() { return Finding { answer: sic.rank.Answer {} } }
+    let snapshot: view sic.index.Snapshot = s.reader.snapshot
+    let maximum = s.tuned.rank.maximum
+    let skip = std.num.min(q.offset, maximum)
+    let take = std.num.min(q.limit, maximum - skip)
+    let phrases: Vec<sic.bm25.Clause> = []
+    let literal = false
+    let closed = !q.q.ends_with(q.q.trim())
+    if q.q.contains("\"") || q.q.contains("-") {
+        let (positive, protected) = sic.rank.question_words(s.tuned.splitter, q, s.tuned.rank, snapshot, mut finder) { words =>
+            phrases.push(condition(words, q.fields))
+            if !words.any({ word => !word.is_empty() && sic.bm25.family(word).is_some() }) { literal = true }
+        }
+        q.q = positive
+        closed = closed || protected
+    }
+    let original = q.q.clone()
+    if s.expired(q) { return Finding { answer: sic.rank.Answer { degraded: true } } }
+    // From five words on, a last word too dear to decide counts as it is.
+    if !closed { q.q = s.committed(q) ?? q.q.clone() }
+    let shortened = q.q != original
+    let among = finder.clone()
+    if all && q.distinct.is_none() { some.filter = .Some(sic.bm25.matches(snapshot, s.wanted(app, w, q), among, app.searches, s.deadline(q))) }
+    let grouped = !phrases.is_empty()
+    let answer = sic.rank.Answer {}
+    let first = Chosen {}
+    let later = Chosen {}
+    if grouped {
+        let strict = sic.bm25.matches(snapshot, .All { parts: phrases }, among, app.searches, s.deadline(q))
+        // A phrase such as "to be" need not have any word in the English scoring vocabulary.
+        // Rank this group by its literal words so that even those documents have a score.
+        let strict_wish = w.clone()
+        if literal {
+            strict_wish.forms = .Some(false)
+            if some.filter is .Some(f) { some.filter = .Some(f.or(strict)) }
+        }
+        answer = s.group(app, strict_wish, q, .Some(strict.clone()), skip, take, mut first)
+        scale_question(mut answer, true, true, w.details)
+        among = .Some(s.remainder(app, q, among, first.filter.clone() ?? strict))
+    }
+    if answer.total < maximum || all && q.distinct.is_some() {
+        let left = take - answer.hits.len()
+        let rest = s.group(app, w, q, among, if left == 0 { 0 } else { skip.saturating_sub(answer.total) }, left, mut later)
+        scale_question(mut rest, false, grouped, w.details)
+        answer.hits.append_move(move rest.hits)
+        answer.total = std.num.min(maximum, answer.total + rest.total)
+    }
+    if shortened && answer.total == 0 {
+        q.q = original
+        if all && q.distinct.is_none() { some.filter = .Some(sic.bm25.matches(snapshot, s.wanted(app, w, q), among, app.searches, s.deadline(q))) }
+        answer = s.group(app, w, q, among, skip, take, mut later)
+        scale_question(mut answer, false, false, w.details)
+    }
+    if all && q.distinct.is_some() {
+        some.filter = if first.filter is .Some(head) && later.filter is .Some(tail) { .Some(head.or(tail)) } else { later.filter.clone() }
+    }
+    Finding { answer, stems: if w.formatted() { .Some(q.q.clone()) } else { .None } }
+}
+
+/// Use the same twenty-hit decision on every page. A page of complete matches needs no question
+/// scorer, no prefix count and no second total. With fewer, those matches are also the exclusions.
+fn Subject.filled(s: Subject, app: App, w: Wish, source: sic.rank.Reader<Lens>, move q: sic.rank.Query,
+    finder: Option<sic.filter.Finder>, all: bool, mut some: Chosen, open: bool) -> Finding needs { std.sys.Fs, std.tasks.Tasks }
+{
+    if q.fields is .Some(fields) && fields.is_empty() { return Finding { answer: sic.rank.Answer {} } }
+    let snapshot: view sic.index.Snapshot = s.reader.snapshot
+    let maximum = s.tuned.rank.maximum
+    let skip = std.num.min(q.offset, maximum)
+    let take = std.num.min(q.limit, maximum - skip)
+    let end = skip + take
+    let page = std.num.min(maximum, sic.rank.FIRST_PAGE)
+    // Mark the original text with precisely the spelling choices of the requested slice.
+    // The usual first page already gets those choices from the same walk.
+    let shared: Vec<u32> = []
+    let other_page = w.formatted() && (skip != 0 || take < page || q.distinct.is_some())
+    let debt: Option<sic.rank.Debt> = .None
+    if other_page {
+        let old = sic.rank.search_helped(source, s.tuned.rank, q) { x => x.share(app.searches) }
+        shared = [h.doc for h in old.hits]
+        if !old.hits.is_empty() { debt = .Some(sic.rank.Debt.of(s.tuned.rank, q, old)) }
+    }
+    q.offset = 0
+    q.limit = std.num.max(page, end)
+    q.page = .None
+    q.per_page = .None
+    q.count_groups = q.distinct.is_some()
+    q.strategy = "last"
+    q.head_only = !w.formatted() || other_page
+    let answer = if all {
+        let (a, f) = sic.rank.matching_windows(source, s.tuned.rank, q) { x, docs, bits => some.add(x, docs, bits) }
+        some.filter = move f
+        a
+    } else { sic.rank.search_helped(source, s.tuned.rank, q) { x => x.share(app.searches) } }
+    if !q.head_only && !answer.hits.is_empty() {
+        shared = [h.doc for h in answer.hits]
+        debt = .Some(sic.rank.Debt.of(s.tuned.rank, q, answer))
+    }
+    let before = answer.total
+    let first_total = 0u64
+    for h in answer.hits {
+        if !h.complete() { break }
+        first_total += 1
+    }
+    // A last word too dear to decide keeps the usual order.
+    let question: Option<str> = if answer.degraded || first_total >= page { .None } else if open { s.committed(q) } else { .Some(q.q.clone()) }
+    let keep = question.is_none()
+    let docs: Vec<u32> = if keep { [] } else { [answer.hits[i].doc for i in 0..first_total] }
+    if !keep { answer.hits.truncate(first_total) }
+    answer.hits.truncate(end)
+    if skip != 0 { answer.hits = answer.hits.slice(std.num.min(skip, answer.hits.len()), answer.hits.len()) }
+    let word_hits = answer.hits.len()
+    if keep { return Finding { answer, debt, among: finder.clone() } }
+    for i in 0..word_hits { answer.hits[i].score = (1.0 + answer.hits[i].score) / 2.0 }
+    let whole = q.q.clone()
+    q.q = question ?? whole.clone()
+    let left = take - word_hits
+    let offset = if left == 0 { 0u64 } else { skip.saturating_sub(first_total) }
+    let later = Chosen {}
+    let rest = if first_total > 0 && left > 0 && finder.is_none() && q.distinct.is_none() {
+        s.ask(app, w, q, .None, offset, left, docs)
+    } else {
+        let remaining: Option<sic.filter.Finder> = if first_total == 0 { finder.clone() } else { .Some(s.remainder(app, q, finder, sic.filter.Finder.of(snapshot, docs))) }
+        s.group(app, w, q, remaining, offset, left, mut later)
+    }
+    if first_total == 0 && rest.total == 0 && q.q != whole {
+        q.q = whole.clone()
+        rest = s.group(app, w, q, finder, offset, left, mut later)
+    }
+    if s.expired(q) || first_total + rest.total < std.num.min(page, before) {
+        // Typo tolerance and synonyms can find rows absent from the question's spelling families.
+        // In that case the old order, including its facets, owns the whole search.
+        q.q = whole
+        q.head_only = false
+        let old = sic.rank.search_helped(source, s.tuned.rank, q) { x => x.share(app.searches) }
+        if s.expired(q) { old.degraded = true }
+        old.hits.truncate(end)
+        if skip != 0 { old.hits = old.hits.slice(std.num.min(skip, old.hits.len()), old.hits.len()) }
+        return Finding { answer: old, debt, among: finder.clone() }
+    }
+    if all {
+        let others = later.filter.clone() ?? sic.bm25.matches(snapshot, s.wanted(app, w, q), finder, app.searches, s.deadline(q))
+        some = Chosen { filter: .Some(sic.filter.Finder.of(snapshot, docs).or(others)) }
+        // A deadline that passed while they were found leaves the facets some of the matches only.
+        if s.expired(q) { answer.degraded = true }
+    }
+    scale_question(mut rest, false, true, w.details)
+    answer.hits.append_move(move rest.hits)
+    answer.total = std.num.min(maximum, first_total + rest.total)
+    Finding { answer, debt, among: finder.clone(), shared, stems: if w.formatted() { .Some(q.q.clone()) } else { .None } }
+}
