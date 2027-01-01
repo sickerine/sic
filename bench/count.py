@@ -31,12 +31,12 @@ WHOLE = {"openalex": 4000, "changes": 10_000}
 EVENTS = (1, 0)  # instructions, cycles
 
 
-def opened(event, children):
+def opened(event, children, thread=0):
     """A counter of what this thread does outside of the kernel, and with `children` also of all it starts from now on."""
     attributes = struct.pack("IIQQQQQ", 0, 112, event, 0, 0, 0, children << 1 | 1 << 5 | 1 << 6) + bytes(64)
     call = {"x86_64": 298, "aarch64": 241}[os.uname().machine]
     libc = ctypes.CDLL(None, use_errno=True)
-    counter = libc.syscall(call, ctypes.create_string_buffer(attributes), 0, -1, -1, 0)
+    counter = libc.syscall(call, ctypes.create_string_buffer(attributes), thread, -1, -1, 0)
     if counter < 0:
         raise SystemExit(f"no counters here: {os.strerror(ctypes.get_errno())}")
     return counter
@@ -206,8 +206,6 @@ def main():
     p.add_argument("before"), p.add_argument("after"), p.add_argument("data")
     a = p.parse_args()
     os.environ["MEILI_EXPERIMENTAL_ASK"] = "true"
-    # The tests' check of locks costs steps for every lock taken, which nobody who runs sic pays.
-    os.environ.pop("BLOOD_RT_LOCKDEP", None)
     servers, processors = [os.path.abspath(a.before), os.path.abspath(a.after)], sorted(os.sched_getaffinity(0))
     places = [processors[:2], processors[2:4]] if len(processors) > 3 else [processors] * 2
     with concurrent.futures.ProcessPoolExecutor(len(set(map(tuple, places)))) as both:
