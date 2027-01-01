@@ -1,17 +1,17 @@
 # Where sic stands, and what's still to go
 
-27 to 31 December 2026. Papers are works of OpenAlex with title, abstract, authors and more.
+27 December 2026 to 1 January 2027. Papers are works of OpenAlex with title, abstract, authors and more.
 
 ## Small and fast
 
 | Small and fast, 10.3 million papers | now | goal | still to go |
 |---|---:|---:|---:|
-| on disk per paper | 539 bytes | 400 bytes | 1.3× smaller |
+| on disk per paper | 536 bytes | 400 bytes | 1.3× smaller |
 | a typical search | 11 ms | 3 ms | 3.6× faster |
 | a slow search¹ | 54 ms | 15 ms | 3.6× faster |
-| a typical search, nothing in memory | 41 ms | 25 ms | 1.6× faster |
-| 16 clients at once | 2,085 a second | 5,000 a second | 2.4× more |
-| processor time to load them³ | 1,055 s | 700 s | 1.5× less |
+| a typical search, nothing in memory | 34 ms | 25 ms | 1.4× faster |
+| 16 clients at once | 3,253 a second | 5,000 a second | 1.5× more |
+| processor time to load them³ | 972 s | 700 s | 1.4× less |
 | a typical search after deleting 1.7%² | 9% slower | 10% slower at most | reached |
 | a question to `/ask` after deleting 1.7%² | 14% slower | 10% slower at most | 1.04× faster |
 
@@ -25,18 +25,18 @@ In [the race on 10.3 million papers](elasticsearch.md) sic isn't ahead everywher
 
 | Files in memory, typical / slow | Elasticsearch | sic | goal |
 |---|---:|---:|---:|
-| by default | 3.48 / 8.84 ms | 5.55 / 20.9 ms | 1 / 3 ms |
-| all words, typos allowed | 6.48 / 37.2 ms | 6.20 / 30.5 ms | 1 / 5 ms |
-| all words, as spelled | 1.73 / 4.46 ms | 1.59 / 13.1 ms | 1 / 2 ms |
-| the same with a filter | 0.89 / 5.45 ms | 1.26 / 9.42 ms | 0.3 / 2 ms |
+| by default | 1.92 / 5.58 ms | 2.38 / 12.7 ms | 1 / 3 ms |
+| all words, typos allowed | 5.37 / 42.8 ms | 2.21 / 16.5 ms | 1 / 5 ms |
+| all words, as spelled | 0.91 / 2.68 ms | 0.88 / 8.56 ms | 1 / 2 ms |
+| the same with a filter | 0.65 / 2.98 ms | 0.73 / 6.33 ms | 0.3 / 2 ms |
 
 | Answers a second, 16 at once | Elasticsearch | sic | goal |
 |---|---:|---:|---:|
-| by default | 4,023 | 2,085 | 20,000 |
-| all words, as spelled | 6,940 | 3,898 | 25,000 |
-| the same with a filter | 8,286 | 5,369 | 30,000 |
+| by default | 3,891 | 3,253 | 20,000 |
+| all words, as spelled | 8,704 | 5,384 | 25,000 |
+| the same with a filter | 10,370 | 7,592 | 30,000 |
 
-With nothing in memory the goal by default is 10 ms typically and 15 ms for a slow one, instead of 40.8 and 96.3. The numbers are those of 0.1.0-nightly.23 and Elasticsearch 9.5.5.
+With nothing in memory the goal by default is 10 ms typically and 15 ms for a slow one, instead of 34.4 and 73.4. The numbers are those of 0.1.0-nightly.36 and Elasticsearch 9.5.5 as it comes.
 
 ## All of OpenAlex
 
@@ -73,4 +73,4 @@ As in Meilisearch, a search stops after 1.5 s and answers with what it has, unle
 
 ## Which sic was measured
 
-On disk per paper and processor time to load: nightly.27. A typical and a slow search, and after deleting: c9d9038f. A typical search with nothing in memory and 16 clients at once: 0.1.0-nightly.23. All of OpenAlex: loaded with nightly.30 and a84aab925, searched with 93407ca1, a build between nightly.30 and nightly.31. 93 million papers: nightly.29. 100 million papers: nightly.16, on an AMD EPYC 7313 shared with others.
+On disk per paper, processor time to load, a typical search with nothing in memory and 16 clients at once: nightly.36. A typical and a slow search, and after deleting: c9d9038f. All of OpenAlex: loaded with nightly.30 and a84aab925, searched with 93407ca1, a build between nightly.30 and nightly.31. 93 million papers: nightly.29. 100 million papers: nightly.16, on an AMD EPYC 7313 shared with others.

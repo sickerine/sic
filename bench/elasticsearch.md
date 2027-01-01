@@ -1,37 +1,156 @@
 # sic and Elasticsearch on 10 million documents
 
-10,300,310 works of OpenAlex with title, abstract, authors, source, field, year, type, language and citations, 8.2 GB packed with zstd. Both on the same machine, one at a time, each with 8 GB of memory, cached files included.
+10,300,310 works of OpenAlex with title, abstract, authors, source, field, year, type, language and citations, 8.2 GB packed with zstd. Both on the same machine, one at a time, each with 20 GB of memory, cached files included.
 
-**With everything in memory and one client, sic is typically faster in eight of eleven kinds of search, level in one and slower in two:** *by default* and all words with a filter. With 16 clients it gives more answers in eight and fewer in three. In three kinds its slow searches take 1.7 to 2.9 times as long as Elasticsearch's. With nothing in memory sic is [typically faster in eight of ten kinds](#with-nothing-in-memory), but its slow searches take up to 2.7 times as long. **sic wins the load**: everything can be searched in 73% of the time and is settled in 53%, in 38% of the room and with 54% of the processor time.
+**With everything in memory and one client, sic is typically faster than Elasticsearch as it comes in ten of thirteen kinds of search, level in one and slower in two:** *by default* and all words with a filter. Its slow searches take 2.1 to 3.2 times as long in three kinds: those two and all words as spelled. In the same three it gives fewer answers with 16 clients. With nothing in memory sic is typically faster in ten of twelve kinds, and slower in the same two.
 
 ## Five runs in turns
 
-sic 0.1.0-nightly.23 and Elasticsearch 9.5.5, from 23:58 UTC on 29 December 2026 to 01:02, five runs of each in turns, each with a server started for it. sic has the records in two segments, as it leaves them after loading, Elasticsearch in one. 200 questions, everything in memory. For each question the middle of the five runs, then the middle of all questions as *typical* and the 95th of 100 as *slow*. For a new filter it's the middle of the runs. **Bold** is where sic is better, or at most 5% behind.
+sic 0.1.0-nightly.36 and Elasticsearch 9.5.5 on 1 January 2027 from 06:52 to 07:58 UTC, five runs of each in turns in changing order, each with a server started for it and nothing else running. 200 questions, 50 of 40 words and 30 of 200. For each question the middle of the five runs, then the middle of all questions as *typical* and the 95th of 100 as *slow*. For a new filter it's the middle of the runs. **Bold** is where sic is better, or at most 5% behind.
+
+Elasticsearch ran with two stores of the same papers, each in the same turns:
+
+| | as it comes | with sic's words |
+|---|---|---|
+| splits the text | itself, with `standard` | got every text already split by sic, so both look for the same words |
+| packs its records | with its default | with `best_compression` |
+| on disk | 30.8 GB | 14.7 GB |
+| segments | 2 | 1 |
 
 <!-- elasticsearch -->
-sic nightly.23 and Elasticsearch 9.5.5.
+sic nightly.36 and Elasticsearch 9.5.5. Beside **Elasticsearch as it comes**, which splits the text itself:
 
-| sic answers a typical search | files in memory | nothing in memory | 16 at once |
+| sic answers | files in memory | the same, slow | 16 at once | nothing in memory | the same, slow |
+|---|---:|---:|---:|---:|---:|
+| by default | 1.2× slower | 2.3× slower | 1.2× slower | 1.4× slower | 2.4× slower |
+| all words, typos allowed | **2.4× faster** | **2.6× faster** | **2.7× faster** | **1.7× faster** | **the same** |
+| all words, as spelled | **the same** | 3.2× slower | 1.6× slower | **1.1× faster** | 1.5× slower |
+| the same with a filter | 1.1× slower | 2.1× slower | 1.4× slower | 1.7× slower | **1.1× faster** |
+| BM25, all words | **1.5× faster** | **1.4× faster** | **1.8× faster** | **2.2× faster** | **2.4× faster** |
+| BM25, any word | **1.7× faster** | **1.3× faster** | **2.1× faster** | **2.7× faster** | **2.2× faster** |
+| BM25, any word, all counted | **5.2× faster** | **6.3× faster** | **12× faster** | **3.3× faster** | **4.6× faster** |
+| BM25, any word, with a filter | **1.6× faster** | **3.5× faster** | **1.4× faster** | **2.1× faster** | **2.5× faster** |
+| BM25, a question of 40 words | **19× faster** | **23× faster** | **9.7× faster** | **4.2× faster** | **5.5× faster** |
+| BM25, a question of 200 words | **35× faster** | **28× faster** | **12× faster** | **11× faster** | **11× faster** |
+| how many match a filter asked before | **8.3× faster** | **31× faster** | **1.2× faster** | – | – |
+| how many match a new filter | **1.9× faster** | **3.2× faster** | **1.3× faster** | **1.5× faster** | **1.7× faster** |
+| all records by author | **11× faster** | **11× faster** | **4.6× faster** | **8.6× faster** | **11× faster** |
+
+Beside **Elasticsearch with sic's words** and `best_compression`, so that both look for the same words:
+
+| sic answers | files in memory | the same, slow | 16 at once | nothing in memory | the same, slow |
+|---|---:|---:|---:|---:|---:|
+| by default | **1.2× faster** | 1.6× slower | 1.2× slower | 1.05× slower | 1.8× slower |
+| all words, typos allowed | **2.6× faster** | **2.2× faster** | **2.0× faster** | **1.7× faster** | **1.2× faster** |
+| all words, as spelled | **1.7× faster** | 2.3× slower | 1.4× slower | **1.4× faster** | 1.2× slower |
+| the same with a filter | **the same** | 1.3× slower | 1.2× slower | 1.7× slower | **1.8× faster** |
+| BM25, all words | **2.7× faster** | **1.8× faster** | **2.1× faster** | **3.0× faster** | **3.0× faster** |
+| BM25, any word | **2.6× faster** | **1.6× faster** | **2.2× faster** | **3.4× faster** | **3.1× faster** |
+| BM25, any word, all counted | **7.5× faster** | **7.5× faster** | **8.9× faster** | **4.2× faster** | **4.7× faster** |
+| BM25, any word, with a filter | **2.8× faster** | **5.7× faster** | **1.6× faster** | **2.9× faster** | **3.8× faster** |
+| BM25, a question of 40 words | **29× faster** | **35× faster** | **7.7× faster** | **5.2× faster** | **7.6× faster** |
+| BM25, a question of 200 words | **33× faster** | **25× faster** | **6.4× faster** | **10× faster** | **10× faster** |
+| how many match a filter asked before | **16× faster** | **56× faster** | **1.1× faster** | – | – |
+| how many match a new filter | **3.1× faster** | **5.5× faster** | **1.4× faster** | **2.5× faster** | **2.8× faster** |
+| all records by author | **6.0× faster** | **6.1× faster** | **Elasticsearch failed** | **5.4× faster** | **5.4× faster** |
+
+<details>
+<summary>All numbers</summary>
+
+| files in memory, typical, ms | Elasticsearch | with sic's words | sic |
 |---|---:|---:|---:|
-| by default | 1.6× slower | 1.2× slower | 1.9× slower |
-| all words, typos allowed | **the same** | **1.3× faster** | **1.2× faster** |
-| all words, as spelled | **1.09× faster** | **1.2× faster** | 1.8× slower |
-| the same with a filter | 1.4× slower | 1.5× slower | 1.5× slower |
-| BM25, all words | **2.1× faster** | **3.6× faster** | **2.2× faster** |
-| BM25, any word | **2.1× faster** | **4.2× faster** | **2.1× faster** |
-| BM25, any word, all counted | **5.3× faster** | **5.2× faster** | **7.3× faster** |
-| BM25, any word, with a filter | **2.9× faster** | **3.2× faster** | **1.5× faster** |
-| BM25, a question of 40 words | **22× faster** | **6.0× faster** | **3.4× faster** |
-| BM25, a question of 200 words | **24× faster** | **12× faster** | **2.6× faster** |
-| how many match a filter asked before | **16× faster** | – | **2.1× faster** |
-| how many match a new filter | **3.2× faster** | **1.8× faster** | **1.3× faster** |
-| all records by author | **11× faster** | **7.6× faster** | **Elasticsearch failed** |
+| by default | 1.92 | 2.80 | 2.38 |
+| all words, typos allowed | 5.37 | 5.65 | **2.21** |
+| all words, as spelled | 0.91 | 1.52 | **0.88** |
+| the same with a filter | 0.65 | 0.70 | 0.73 |
+| BM25, all words | 0.77 | 1.37 | **0.52** |
+| BM25, any word | 1.51 | 2.30 | **0.88** |
+| BM25, any word, all counted | 7.94 | 11.4 | **1.52** |
+| BM25, any word, with a filter | 2.73 | 4.71 | **1.70** |
+| BM25, a question of 40 words | 61.2 | 91.9 | **3.14** |
+| BM25, a question of 200 words | 307 | 289 | **8.88** |
+| how many match a filter asked before | 1.53 | 2.88 | **0.18** |
+| how many match a new filter | 1.76 | 2.80 | **0.90** |
+| all records by author | 1,732 | 940 | **156** |
 
-*By default* isn't the same work: Elasticsearch takes records with any of the words, sic wants all of them and drops some from the end until it has enough. With 16 at once the mean time decides and not the typical one, so sic's slow searches weigh more: for *all words, as spelled* its typical time is a little shorter than Elasticsearch's, but its mean twice as long.
+| files in memory, slow, ms | Elasticsearch | with sic's words | sic |
+|---|---:|---:|---:|
+| by default | 5.58 | 7.96 | 12.7 |
+| all words, typos allowed | 42.8 | 36.4 | **16.5** |
+| all words, as spelled | 2.68 | 3.71 | 8.56 |
+| the same with a filter | 2.98 | 4.96 | 6.33 |
+| BM25, all words | 2.57 | 3.49 | **1.90** |
+| BM25, any word | 5.47 | 6.63 | **4.19** |
+| BM25, any word, all counted | 34.5 | 41.2 | **5.51** |
+| BM25, any word, with a filter | 8.47 | 13.9 | **2.43** |
+| BM25, a question of 40 words | 115 | 169 | **4.91** |
+| BM25, a question of 200 words | 358 | 321 | **13.0** |
+| how many match a filter asked before | 6.49 | 11.8 | **0.21** |
+| how many match a new filter | 4.00 | 6.96 | **1.26** |
+| all records by author | 1,766 | 965 | **157** |
 
-**sic's slow searches are its weak spot.** With files in memory the slow time, which 95 of 100 searches stay under, is longer than Elasticsearch's in three kinds: *by default* 2.4 times, *all words, as spelled* 2.9 times and *the same with a filter* 1.7 times.
+| files in memory, mean, ms | Elasticsearch | with sic's words | sic |
+|---|---:|---:|---:|
+| by default | 2.38 | 3.31 | 4.03 |
+| all words, typos allowed | 8.66 | 9.93 | **5.39** |
+| all words, as spelled | 1.18 | 1.70 | 2.43 |
+| the same with a filter | 1.08 | 1.53 | 1.64 |
+| BM25, all words | 1.13 | 1.62 | **0.79** |
+| BM25, any word | 1.95 | 2.76 | **1.30** |
+| BM25, any word, all counted | 12.6 | 16.0 | **1.95** |
+| BM25, any word, with a filter | 3.48 | 5.92 | **1.67** |
+| BM25, a question of 40 words | 61.6 | 91.4 | **3.13** |
+| BM25, a question of 200 words | 301 | 278 | **8.43** |
+| how many match a filter asked before | 1.89 | 3.37 | **0.18** |
+| all records by author | 1,741 | 945 | **156** |
 
-The two long questions weren't part of this race: [how they were measured](#long-questions).
+| 16 at once, answers a second | Elasticsearch | with sic's words | sic |
+|---|---:|---:|---:|
+| by default | 3,891 | 4,032 | 3,253 |
+| all words, typos allowed | 899 | 1,235 | **2,436** |
+| all words, as spelled | 8,704 | 7,453 | 5,384 |
+| the same with a filter | 10,370 | 9,055 | 7,592 |
+| BM25, all words | 8,853 | 7,690 | **16,222** |
+| BM25, any word | 4,581 | 4,529 | **9,791** |
+| BM25, any word, all counted | 543 | 744 | **6,632** |
+| BM25, any word, with a filter | 2,535 | 2,312 | **3,633** |
+| BM25, a question of 40 words | 119 | 149 | **1,147** |
+| BM25, a question of 200 words | 24.4 | 45.4 | **291** |
+| how many match a filter asked before | 24,029 | 26,034 | **29,098** |
+| how many match a new filter | 4,655 | 4,325 | **5,928** |
+| all records by author | 6.84 | failed | **31.6** |
+
+| nothing in memory, typical, ms | Elasticsearch | with sic's words | sic |
+|---|---:|---:|---:|
+| by default | 25.4 | 32.7 | 34.4 |
+| all words, typos allowed | 52.4 | 49.7 | **29.9** |
+| all words, as spelled | 20.4 | 26.0 | **18.3** |
+| the same with a filter | 10.9 | 10.8 | 18.6 |
+| BM25, all words | 20.0 | 27.1 | **9.05** |
+| BM25, any word | 25.0 | 31.7 | **9.30** |
+| BM25, any word, all counted | 31.5 | 39.5 | **9.48** |
+| BM25, any word, with a filter | 34.0 | 47.2 | **16.1** |
+| BM25, a question of 40 words | 116 | 142 | **27.5** |
+| BM25, a question of 200 words | 495 | 449 | **43.7** |
+| how many match a new filter | 12.8 | 20.7 | **8.27** |
+| all records by author | 1,706 | 1,067 | **199** |
+
+| nothing in memory, slow, ms | Elasticsearch | with sic's words | sic |
+|---|---:|---:|---:|
+| by default | 30.6 | 41.5 | 73.4 |
+| all words, typos allowed | 97.6 | 116 | **96.7** |
+| all words, as spelled | 34.7 | 43.1 | 50.7 |
+| the same with a filter | 56.4 | 87.2 | **49.2** |
+| BM25, all words | 29.2 | 35.4 | **11.9** |
+| BM25, any word | 30.2 | 41.7 | **13.6** |
+| BM25, any word, all counted | 63.5 | 65.5 | **13.8** |
+| BM25, any word, with a filter | 47.8 | 72.6 | **19.3** |
+| BM25, a question of 40 words | 173 | 238 | **31.4** |
+| BM25, a question of 200 words | 543 | 494 | **48.5** |
+| how many match a new filter | 16.1 | 26.8 | **9.46** |
+| all records by author | 2,274 | 1,132 | **208** |
+
+</details>
 
 | sic loads |  | Elasticsearch | sic |
 |---|---:|---:|---:|
@@ -42,190 +161,89 @@ The two long questions weren't part of this race: [how they were measured](#long
 | most on disk while loading | **3.0× less** | 42.6 GB | 14.2 GB |
 | most memory | **2.1× less** | 3.0 GB | 1.4 GB |
 
-sic 129870fd and Elasticsearch 9.5.5. One load each, one after the other, from 01:56 to 02:14 UTC on 29 December 2026. Nothing else was meant to run, but another job took some of the machine for two and a half minutes of Elasticsearch's load. That cost it about 25 s by our estimate, so sic is ready 1.3 to 1.4 times as fast. It was still Elasticsearch's fastest of six. The papers weren't sent alike: sic got 100 uploads of 103,000 papers, one after another, and Elasticsearch uploads of about 1,160 papers from 8 clients at once. Elasticsearch had `translog.durability: async`, which isn't its default and favours it: it answers an upload before that is safe on the disk, and a failure can cost it the last five seconds. sic writes each upload to the disk first.
+sic 129870fd and Elasticsearch 9.5.5. One load each, one after the other, from 01:56 to 02:14 UTC on 29 December 2026, with 8 GB of memory for each and 2 GB of heap for Elasticsearch. Nothing else was meant to run, but another job took some of the machine for two and a half minutes of Elasticsearch's load. That cost it about 25 s by our estimate, so sic is ready 1.3 to 1.4 times as fast. It was still Elasticsearch's fastest of six. The papers weren't sent alike: sic got 100 uploads of 103,000 papers, one after another, and Elasticsearch uploads of about 1,160 papers from 8 clients at once. Elasticsearch packed its records with `best_compression`. As it comes, its store takes 30.8 GB at rest instead of 14.6. It also had `translog.durability: async`, which isn't its default and favours it: it answers an upload before that is safe on the disk, and a failure can cost it the last five seconds. sic writes each upload to the disk first.
 
-<details>
-<summary>All numbers</summary>
-
-| files in memory, ms | Elasticsearch, typical | sic, typical | Elasticsearch, slow | sic, slow |
-|---|---:|---:|---:|---:|
-| by default | 3.48 | 5.55 | 8.84 | 20.9 |
-| all words, typos allowed | 6.48 | **6.20** | 37.2 | **30.5** |
-| all words, as spelled | 1.73 | **1.59** | 4.46 | 13.1 |
-| the same with a filter | 0.89 | 1.26 | 5.45 | 9.42 |
-| BM25, all words | 1.59 | **0.77** | 4.02 | **2.61** |
-| BM25, any word | 2.78 | **1.30** | 7.91 | **5.54** |
-| BM25, any word, all counted | 12.3 | **2.31** | 44.0 | **8.48** |
-| BM25, any word, with a filter | 5.59 | **1.90** | 14.5 | **3.59** |
-| BM25, a question of 40 words | 110 | **5.09** | 198 | **7.34** |
-| BM25, a question of 200 words | 363 | **15.1** | 398 | **22.1** |
-| how many match a filter asked before | 3.13 | **0.20** | 11.8 | **0.22** |
-| how many match a new filter | 3.33 | **1.04** | 8.25 | **1.47** |
-| all records by author | 1,265 | **118** | 1,337 | **120** |
-
-| nothing in memory, ms | Elasticsearch, typical | sic, typical | Elasticsearch, slow | sic, slow |
-|---|---:|---:|---:|---:|
-| by default | 34.9 | 40.8 | 45.1 | 96.3 |
-| all words, typos allowed | 53.3 | **39.7** | 122 | 201 |
-| all words, as spelled | 27.1 | **22.2** | 45.3 | 121 |
-| the same with a filter | 11.1 | 16.2 | 95.3 | **97.2** |
-| BM25, all words | 28.4 | **7.83** | 38.5 | **10.9** |
-| BM25, any word | 34.0 | **8.12** | 43.7 | **10.9** |
-| BM25, any word, all counted | 42.4 | **8.16** | 68.4 | **12.1** |
-| BM25, any word, with a filter | 51.1 | **16.1** | 78.2 | **18.7** |
-| BM25, a question of 40 words | 113 | **18.9** | 253 | **23.0** |
-| BM25, a question of 200 words | 486 | **41.2** | 537 | **46.3** |
-| how many match a new filter | 21.5 | **12.2** | 26.4 | **13.3** |
-| all records by author | 1,378 | **181** | 1,466 | **231** |
-
-| 16 at once, answers a second | Elasticsearch | sic |
-|---|---:|---:|
-| by default | 4,023 | 2,085 |
-| all words, typos allowed | 1,188 | **1,382** |
-| all words, as spelled | 6,940 | 3,898 |
-| the same with a filter | 8,286 | 5,369 |
-| BM25, all words | 6,917 | **14,990** |
-| BM25, any word | 4,211 | **8,878** |
-| BM25, any word, all counted | 748 | **5,429** |
-| BM25, any word, with a filter | 2,251 | **3,393** |
-| BM25, a question of 40 words | 122 | **414** |
-| BM25, a question of 200 words | 36.3 | **93.0** |
-| how many match a filter asked before | 25,345 | **52,608** |
-| how many match a new filter | 4,044 | **5,309** |
-| all records by author | failed | **35.6** |
-
-</details>
+| read from the disk for a search, MB | Elasticsearch | with sic's words | sic |
+|---|---:|---:|---:|
+| by default | 17.3 | 15.7 | 26.2 |
+| all words, typos allowed | 26.7 | 21.7 | 25.3 |
+| all words, as spelled | 8.3 | 8.5 | 14.2 |
+| the same with a filter | 6.2 | 4.7 | 22.8 |
+| BM25, all words | 8.8 | 10.5 | 14.2 |
+| BM25, any word | 17.3 | 15.7 | 14.2 |
+| BM25, any word, all counted | 17.7 | 16.0 | 14.2 |
+| BM25, any word, with a filter | 28.8 | 25.6 | 26.3 |
+| BM25, a question of 40 words | 73.6 | 60.4 | 48.1 |
+| BM25, a question of 200 words | 202 | 154 | 96.4 |
+| how many match a new filter | 15.3 | 15.0 | 12.1 |
+| all records by author | 100 | 102 | 85.0 |
 <!-- end -->
 
-sic nightly.27 loaded the same papers on 30 December: ready to search after 225 s, merged after 267 s, with at most 0.9 GB of memory and 12.9 GB on the disk, where 5.55 GB stay. It took the same processor time, 1,055 s. The machine was quieter, so these times don't belong beside Elasticsearch's above.
+- ***By default* isn't the same work.** Elasticsearch takes records with any of the words, sic wants all of them and drops some from the end until it has enough.
+- **sic's slow searches are its weak spot.** They also decide how many answers it gives with 16 clients, since that goes with the mean time and not the typical one. For *all words, as spelled* the typical times are level, but sic's mean is 2.1 times as long.
+- **Level isn't ahead.** sic is at most 5% faster for *all words, as spelled* with files in memory, and for the slow ones of *all words, typos allowed* with nothing in memory.
+- **Where Elasticsearch failed** it ran out of its 4 GB of heap.
 
-With nothing in memory sic is typically faster in ten of twelve kinds, but its slow searches take longer in three: by default 2.1 times as long as with Elasticsearch, as spelled 2.7 times and with typos 1.7 times. Two kinds got slower since our last race, though sic reads about as much for them: a new filter (12.2 ms instead of 9.6) and all words with a filter (16.2 instead of 15.2). It reads that in more pieces now, probably because it has two segments and had one then.
+### What was wrong with our earlier table
 
-Before each question the index's files are dropped from memory. What a server keeps in memory of its own stays, on both sides: with sic that includes the document models. These times come from 50 searches a kind, and all records by author from 10. Without the long questions, 35 of 4,600 answers aren't counted, because something else used the disk meanwhile. With 1 GB instead of 8, sic takes about the same time: between 6% less and 6% more typically, with one pass of 8 GB and two of 1 GB. Elasticsearch wasn't measured with 1 GB.
+Until now this page compared sic only with the second store, and its records were packed with `best_compression`. That isn't Elasticsearch's default, and it slows every search that returns papers. So the table flattered sic.
 
-Where Elasticsearch failed it ran out of its 2 GB of heap, in all five runs. With 4 GB it gave 8 answers a second on 27 December.
-
-- **The same words.** Elasticsearch got every text already split into words by sic, so both look for the same ones.
-- **Counts.** *By default* the two don't do the same work, and count differently for every question. With typos both count the same for 138 of 200 questions, as spelled for 173 and with a filter for 192. sic also finds two neighbouring words written as one.
-- **Warming up.** Each kind is asked over and over until its typical time stays within 3% from one three seconds to the next, for at most 30 seconds. All had settled by then, in every run.
-- **All records by author.** With 16 clients Elasticsearch ran out of its 2 GB of heap in all five runs.
-- **A close row.** *All words, typos allowed* counts as level with one client: sic's typical time is 4.6% shorter.
-
-### Both were slower the day before
-
-In the same race with sic 23d108fb, from 22:23 UTC on 28 December to 00:55, both engines took longer. Elasticsearch was the same program with the same files. Each number says how many times faster the newer race was, with files in memory, for the kinds that both had:
-
-| | one client, typical | 16 clients |
-|---|---:|---:|
-| Elasticsearch, lowest to highest | 1.21 to 1.52 | 1.23 to 1.42 |
-| Elasticsearch, the middle one | 1.37 | 1.35 |
-| sic, lowest to highest, without authors | 1.17 to 1.70 | 1.32 to 1.57 |
-| sic, the middle one | 1.27 | 1.39 |
-
-- **What was different.** On the 28th five to eight other jobs ran meanwhile, on cores of their own, and this time none did. Runs of the same engine also differed more then: for Elasticsearch the slowest took 1.1 to 1.8 times as long as the fastest, now 1.0 to 1.2 times.
-- **What speaks for that as the reason.** With nothing in memory the race of the 28th had only two or three small jobs beside it, and there Elasticsearch gained at most 15%.
-- **What we don't know.** Cores of their own still share the memory, a cache and the processor's limits for power and heat with the others. We didn't measure which of them it was, or repeat the old race without the other jobs. sic's gain also contains its own changes since then.
-- **So** only how the two compare within one race counts, not milliseconds of one race beside those of another. The long questions below come from 29 December, with other jobs beside them while files were in memory.
+- **By how much.** In a small test with 103,000 papers, two stores that differed only in this were asked in turns. With `best_compression` a typical search *by default* took 1.83 ms instead of 1.06, and *BM25, any word* 1.72 instead of 0.92. That's 0.8 ms for ten papers. Searches for all words took the same time in both, but few papers have all of them among so few.
+- **What that means for the old numbers.** Without those 0.8 ms sic nightly.23 would have been about 2.0 times slower by default instead of 1.6, and 1.5 times faster instead of 2.1 for any word. That is reckoned, not measured.
+- **Among all 10.3 million** the store as it comes is typically 0.9 ms faster by default, 0.8 for any word and 0.6 for all words, as spelled or ranked by BM25. Its own words and its second segment play a part in that too, and we didn't measure them apart. Beside the second store sic would now be 1.2 times *faster* by default. Beside Elasticsearch as it comes it's 1.2 times slower.
+- **Leaving out the papers doesn't show it.** When the second store returned only IDs, it was 0.3 ms faster by default, 0.2 for all words as spelled and at most 0.1 in the other short kinds. But the IDs are packed together with the records.
 
 ### Long questions
 
-sic 23d108fb and Elasticsearch 9.5.5, five runs of each in turns from 03:38 to 05:12 UTC on 29 December 2026, measured like the kinds above. The words come from abstracts, each only once in a question, and a paper needs 10% of them. There are 50 questions of 40 words and 30 of 200.
+The words come from abstracts, each only once in a question, and a paper needs 10% of them. They ran in the same turns as the rest.
 
-| one client, ms | Elasticsearch, typical | sic, typical | Elasticsearch, slow | sic, slow |
-|---|---:|---:|---:|---:|
-| 40 words | 110 | **5.09** | 198 | **7.34** |
-| 200 words | 363 | **15.1** | 398 | **22.1** |
-
-| 16 clients, answers a second | Elasticsearch | lowest and highest run | sic | lowest and highest run |
-|---|---:|---:|---:|---:|
-| 40 words | 122 | 110 to 132 | **414** | 360 to 430 |
-| 200 words | 36.3 | 32.7 to 37.8 | **93.0** | 84.4 to 102 |
-
-With nothing in memory it's sic 1e0f8c1a, three runs of each in turns from 05:20 to 05:43 UTC on 29 December, 50 questions of each length:
-
-| nothing in memory, ms | Elasticsearch, typical | sic, typical | Elasticsearch, slow | sic, slow |
-|---|---:|---:|---:|---:|
-| 40 words | 113 | **18.9** | 253 | **23.0** |
-| 200 words | 486 | **41.2** | 537 | **46.3** |
-
-With files in memory again, sic 23d108fb:
-
-| one client, for a question | Elasticsearch, processor time | threads busy | sic, processor time | threads busy |
-|---|---:|---:|---:|---:|
-| 40 words | 121 ms | 1.1 | **55.9 ms** | 10.3 |
-| 200 words | 351 ms | 1.0 | **215 ms** | 11.6 |
-
-- **Threads.** With one client sic spreads a long question over threads that have nothing else to do, and Elasticsearch uses one. So sic's lead in time is much larger there than its lead in processor time. The 8 cores have 16 threads, and two that share a core each get less done, which counts against sic's processor time. That time is the middle of the last three runs, as the first two didn't record it.
-- **Counts.** Elasticsearch got its quickest way at each length: no count for 40 words, and all counted for 200. sic reports up to 1,000, its default, but both versions here go through all matches anyway. For 40 words 1e0f8c1a does the same work with a limit of 1,000, of 10,000 and with none.
-- **Nothing in memory.** Everything was measured as [below](#with-nothing-in-memory), right after the rest but with a newer version. It looks up fewer lengths of records when it ranks. What that does to these questions wasn't measured. Elasticsearch takes about as long for 40 words as with files in memory, so there it's the processor's work that counts and not the disk. 6 of its 300 answers were disturbed by others and are left out, none of sic's. Each question counts with the middle of its undisturbed runs.
-- **The same records.** For 10 questions of each length both gave the same records with the same scores, except where scores tie.
-- **Warming up.** Elasticsearch hadn't settled after 30 s in one of its five runs at each length. Questions of 2,000 words aren't here: it settled in none of the five, so they are being measured again.
-
-### Why 16 clients change the order
-
-The number of answers a second goes with the mean time, and a few slow questions make up much of it. The last two columns say which part of all time the slowest 20% of the questions take:
-
-| one client | Elasticsearch, mean ms | sic, mean ms | the slowest 20%, Elasticsearch | the slowest 20%, sic |
-|---|---:|---:|---:|---:|
-| by default | 4.02 | 7.19 | 35% | 48% |
-| all words, typos allowed | 10.9 | **10.4** | 58% | 56% |
-| all words, as spelled | 1.92 | 3.73 | 44% | 59% |
-| the same with a filter | 1.72 | 2.79 | 58% | 64% |
-| BM25, all words | 1.87 | **1.07** | 44% | 51% |
-| BM25, any word | 3.24 | **1.81** | 37% | 47% |
-| BM25, any word, all counted | 17.3 | **2.84** | 46% | 44% |
-| BM25, any word, with a filter | 6.74 | **2.00** | 39% | 31% |
-| how many match a filter asked before | 3.87 | **0.20** | 41% | 22% |
-
-For *all words, as spelled* and *the same with a filter* sic's mean is 1.9 and 1.6 times as long, and with 16 clients Elasticsearch gives 1.8 and 1.5 times as many answers: the slow questions explain all of it. If sic's slowest 20% took as long as they take Elasticsearch, both means would be 1.2 times as long. *By default* the mean is 1.8 times as long, and Elasticsearch gives 1.9 times as many answers.
+- **Threads.** With one client sic spreads a long question over threads that have nothing else to do. Elasticsearch uses one thread for a segment. So sic's lead is larger with one client than with 16.
+- **Processor time** wasn't measured this time. On 29 December a question of 40 words took sic 23d108fb 55.9 ms of it and Elasticsearch 121, one of 200 words 215 and 351.
+- **Counts.** Elasticsearch got its quickest way at each length: no count for 40 words, and all counted for 200. sic reports up to 1,000, its default.
 
 ### With nothing in memory
 
-sic 0.1.0-nightly.23 and Elasticsearch 9.5.5 on 30 December 2026, five passes of each in turns from 00:10 to 01:24 UTC, between the runs above. sic has the records in two segments and Elasticsearch in one, both have 8 GB of memory. 50 questions of a kind and 10 for authors, the same for both, each asked once in a pass. Each question counts with the mean of its passes. The times are in the table *nothing in memory* at the top. What each read from the disk for a question:
+Three runs of each in turns on 1 January 2027 from 08:15 to 08:58 UTC, with the same programs and stores. 50 questions of a kind and 10 for authors, the same for all, each asked once in a run. Each question counts with the mean of its runs. The last table above says what they read from the disk.
 
-| read from the disk, MB | Elasticsearch | sic |
-|---|---:|---:|
-| by default | 16 | 33 |
-| all words, typos allowed | 22 | 33 |
-| all words, as spelled | 8 | 24 |
-| the same with a filter | 5 | 22 |
-| BM25, all words | 10 | 13 |
-| BM25, any word | 16 | 13 |
-| BM25, any word, all counted | 16 | 13 |
-| BM25, any word, with a filter | 26 | 25 |
-| how many match a new filter | 15 | 13 |
-| all records by author | 102 | 90 |
+- **What stays in memory.** Before each question the index's files are dropped from memory, and Linux then says for each page whether it's still there: at most 0.01 MB stayed of either engine's. What a server keeps in memory of its own stays, on both sides: with sic that includes the document models.
+- **Left out.** An answer during which something else used the disk isn't counted. That was 1 of 5,040.
+- **sic reads more where it's behind:** 26 MB instead of 17 by default, and 23 instead of 6 for all words with a filter.
 
-- **What stays in memory.** Before each question the index's files are dropped from memory, and at most 106 KB of sic's stayed, nothing of Elasticsearch's. What a server keeps in memory of its own stays, on both sides: with sic that includes the document models. The programs stay too, 50 MB of sic's and about 200 of Elasticsearch's.
-- **Left out.** An answer during which something else used the disk isn't counted: 32 of Elasticsearch's 2,300 and 3 of sic's. No question lost all of its answers.
-- **Two kinds got slower.** sic 3c485caa took 9.6 ms for a new filter and 15.2 for all words with a filter, on 28 December. The bytes it reads are about the same, but in more pieces: 57 instead of 44, and 298 instead of 209. It had one segment then, which is probably why. We haven't tested that.
-- **Less memory.** With 1 GB instead of 8, sic takes about the same time: between 6% less and 6% more typically, with one pass of 8 GB and two of 1 GB. Elasticsearch wasn't measured with 1 GB.
+### sic's load now
+
+sic nightly.36 loaded the papers right before the race: ready to search after 203 s, merged after 237 s, with 972 s of processor time, at most 0.96 GB of memory and 12.2 GB on the disk, where 5.52 GB stay. Elasticsearch has no time of that day to put beside it, [because its clients paused](#how-it-was-measured). So the table of loads is still the one of 29 December.
 
 ## Same answers
 
-Elasticsearch was compared with a97d925. **8839ace finds as many records as a97d925**, summed over the same 1,000 questions, in each of the seven ways of `/search`, typos, filters and full counts included.
+sic nightly.36 and both stores of Elasticsearch were asked 1,000 questions in each of eleven ways.
 
-- **BM25, all counted:** for all words `/ask` finds 26,270,387 records over the 1,000 questions, Elasticsearch 24,896,700, for any word 1.87 and 1.81 billion. They differ because they split words differently, see below.
+- **With the same words** both give the same: for all and for any of the words, with a filter and without, they return the same records with the same scores, except where scores tie. Totals, sorted results and counts per value agree too, for every question.
 - **Filters, orders and groups** agree: 1,000 filters counted, 1,000 sorted, types and years, sources. Of the 100 largest groups of authors one differs, 68,509 to 68,499: ten names are "Unknown" with a space in front, which sic takes off like Meilisearch.
+
+With words of its own Elasticsearch counts differently:
+
+- **BM25, all counted:** for all words `/ask` finds 26,270,387 records over the 1,000 questions, Elasticsearch 24,896,700, for any word 1.87 and 1.81 billion.
 - **All words, both counting all:** the same number for 446 of 1,000 questions, sic more for 551, Elasticsearch more for 3. They split words differently. Elasticsearch keeps `changes.Here`, `object.jacq.org`, `glo_txt` and `Harper's` as one word each; sic also finds two neighbouring words written as one. The other way round, `N=50` and `18°C` are one word for sic, as for Meilisearch.
 - **With a filter:** 841 the same, 157 and 2.
 - **With typos:** 303 the same, 593 and 104. On top of the words, their limits differ: sic takes at most 150 spellings with one typo and 50 with two, Elasticsearch 150 in all, and only sic allows a typo in the beginning of an unfinished word. We didn't trace each difference.
-- **sic against Meilisearch 1.60.1**, 20,000 of the records and the same 1,000 questions, with typos and beginnings and without: the same records for every question.
+- **sic against Meilisearch 1.60.1**, 20,000 of the records and the same 1,000 questions, with typos and beginnings and without: the same records for every question. That was with an earlier sic.
 
 ## What sic is missing for this over HTTP
 
 - A way to say that the count isn't needed.
-- Fast filters together with BM25: 1.6 to 6 times slower than Elasticsearch, and with 16 clients 3 to 6 times fewer answers.
-- Reading less for a question when nothing is in memory: 24 MB for the middle one of all words, against 8 MB. Its slow questions suffer most from that.
+- Reading less for a question when nothing is in memory, above all with a filter.
 
 ## How it was measured
 
-AMD Ryzen 9 9950X3D2 with Linux (Ubuntu 24.04 under WSL2), 8 cores with 16 threads for engine and clients together. Elasticsearch 9.5.5 with one shard, no copies, `best_compression` and asynchronous translog; sic with its defaults but for the fields. Only for the counts, orders and groups it had `rankingRules: ["sort"]`, the 100 largest groups and no limit to its count. Elasticsearch splits the text with `standard`, title, abstract and author names in one field.
+AMD Ryzen 9 9950X3D2 with Linux (Ubuntu 24.04 under WSL2). The server had 8 cores with 16 threads to itself, and those who asked had 6 others. Elasticsearch 9.5.5 had one shard, no copies and 4 GB of heap; sic had its defaults but for the fields. Only for the counts, orders and groups it had `rankingRules: ["sort"]`, the 100 largest groups and no limit to its count. Title, abstract and author names are one field for Elasticsearch.
 
-- **Tuning.** Before the race Elasticsearch loaded five files with seven settings; heap, number of clients, size of requests and slowing of merges. The one that settled first was taken: 2 GB of heap, 8 clients, 10 MB, merges not slowed. Its searches ran with that heap in the tables of counts and of BM25, and with 4 GB in the others.
-- **Segments.** After its load Elasticsearch was merged into one, which took 533 s and 313 s of processor time that aren't in the table of loads. sic stayed as it was.
-- **Others on the disk.** The machine wasn't ours alone. [engines/disk.py](engines/disk.py) wrote down every 10 s what we moved and what others did. A load counts as disturbed if others moved over 60 MB/s on average, or over 20 while something had to wait for the disk more than 5% of the time.
-- **Clock**: the processor's own counter for all times, and what Linux counts for the group of processes for processor time. Neither was corrected by a factor. Linux's usual clock ran 10% fast on this machine the day before; during the race it agreed with the counter to within 0.4%.
+- **Warming up.** All files are read before a run. Then each kind is asked over and over until its typical time stays within 3% from one three seconds to the next, for at most 30 seconds. All had settled by then, in every run.
+- **More files than memory.** As it comes, Elasticsearch's store doesn't fit into 20 GB: 12.7 to 14.1 of its 30.8 GB were in memory at the end of a run. 27.8 GB of it are the papers themselves, and only those that are found are needed. No engine read more than 4 KB from the disk while searches of one client were timed. With 16 clients, who asked the same questions right after, we didn't record it.
+- **Loading the store as it comes.** At full speed it once passed the room we had on the disk. Elasticsearch keeps every upload unpacked in its log until it's flushed, and the files it has joined stay until the joined one is done. So its clients paused whenever it took more than 30 GB. That doesn't change what it finds, but its load has no time.
+- **Segments.** That store was joined into two, as sic's has two: for one the disk had no room. Elasticsearch searches several segments at the same time, so one client may even gain by it. That's probably why counting what a filter finds took this store 1.5 ms and the other 2.9. [In Boolean searches](boolean.md) 14 segments were quicker than one for most kinds, and here we didn't try more than two.
+- **The store with sic's words** is the one of the earlier race. It was split by an older sic, and nightly.36 splits 30,000 of 30,000 papers we compared into the same words.
+- **Tuning.** Before the loads of 29 December Elasticsearch loaded five files with seven settings; heap, number of clients, size of requests and slowing of merges. The one that settled first was taken: 2 GB of heap, 8 clients, 10 MB, merges not slowed. After that load it was merged into one segment, which took 533 s and 313 s of processor time that aren't in the table.
+- **Clock**: the processor's own counter for all times, and what Linux counts for the group of processes for processor time.
 
 ### Settings that aren't Elasticsearch's own
 
@@ -237,12 +255,12 @@ What Elasticsearch 9.5.5 has by itself comes from an empty index of its own. sic
 | `refresh_interval` | `1s` | off while loading, then once | Helps Elasticsearch load. Nobody searches meanwhile. |
 | `merge.scheduler.auto_throttle` | `true` | `false` | Helps Elasticsearch settle. It was the quickest of the seven settings tried. |
 | `translog.flush_threshold_size` | `10gb` | `2gb` | Helps Elasticsearch's size while it loads. We didn't measure what it costs in time. |
-| `codec` | `default` | `best_compression` | Helps Elasticsearch's size on disk, and may slow its loads and the reading of records. |
-| merging into one segment | never | after the load | Meant to help Elasticsearch's searches. The time it takes isn't in the loads. |
-| heap | chosen from the memory there is | 2 GB, or 4 GB where that's said | The quickest load of those tried. A small heap also leaves more memory for cached files. |
+| `codec` | `default` | `default` as it comes, `best_compression` with sic's words and in the table of loads | `best_compression` helps Elasticsearch's size on disk and [slows searches that return records](#what-was-wrong-with-our-earlier-table). |
+| merging after the load | never | into two segments as it comes, into one with sic's words | Meant to help Elasticsearch's searches. The time it takes isn't in the loads. |
+| heap | chosen from the memory there is | 4 GB, and 2 GB in the table of loads | A small heap leaves more memory for cached files, and with 2 GB *all records by author* failed with 16 clients in an earlier race. |
 | `request_cache`, with each search | on, if no records are asked for | off | **Helps sic** in groups that are asked for again, such as *all records by author*: Elasticsearch would answer them from memory, while sic works them out each time. We wanted to time the work. |
-| `track_total_hits` | up to 10,000 | differs by row | See *Counts* above. |
+| `track_total_hits` | up to 10,000 | differs by row | For the long questions see *Counts* above. |
 | `number_of_replicas` | 1 | 0 | Helps nobody. With a single server there is no place for a copy. |
 | security, machine learning, places of IP addresses, the watch on free disk space, the question to Amazon's cloud | on | off | Helps Elasticsearch start sooner and use less memory. None of it is needed here. |
 
-To repeat it: [engines/race.py](engines/race.py) and [engines/same.py](engines/same.py) say how.
+To repeat it: [engines/race.py](engines/race.py) and [engines/same.py](engines/same.py) say how to load, ask and compare. The script that ran them in these turns and emptied the memory isn't here yet.

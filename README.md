@@ -43,15 +43,15 @@ A search engine written from scratch in [Blood](https://github.com/anomalyco/blo
 <!-- large -->
 | 10.3 million papers | Elasticsearch | sic | sic is |
 |---|---:|---:|---:|
-| a question of 40 words ¹ <sub>23d108fb</sub> | 110 ms | 5.09 ms | **22× faster** |
-| count all papers by author | 1,265 ms | 118 ms | **11× faster** |
-| count what a new filter finds | 3.33 ms | 1.04 ms | **3.2× faster** |
-| any of the words, with a filter ¹ | 5.59 ms | 1.90 ms | **2.9× faster** |
-| all words, ranked by BM25 ¹ | 1.59 ms | 0.77 ms | **2.1× faster** |
-| all words, typos allowed | 6.48 ms | 6.20 ms | the same |
-| each engine's default search | 3.48 ms | 5.55 ms | 1.6× slower |
+| a question of 40 words ¹ | 61.2 ms | 3.14 ms | **19× faster** |
+| count all papers by author | 1,732 ms | 156 ms | **11× faster** |
+| count what a new filter finds | 1.76 ms | 0.90 ms | **1.9× faster** |
+| any of the words, with a filter ¹ | 2.73 ms | 1.70 ms | **1.6× faster** |
+| all words, ranked by BM25 ¹ | 0.77 ms | 0.52 ms | **1.5× faster** |
+| all words, typos allowed | 5.37 ms | 2.21 ms | **2.4× faster** |
+| each engine's default search | 1.92 ms | 2.38 ms | 1.2× slower |
 
-<sub>Typical times with files in memory, one search at a time. sic nightly.23 and Elasticsearch 9.5.5, where a row names no other sic. ¹ With `/ask`, which is experimental and off by default. sic spreads a long question over all cores: in processor time it's 2.2 times ahead. [Every kind, the slow searches too, and with nothing in memory](bench/elasticsearch.md#five-runs-in-turns)</sub>
+<sub>Typical times with files in memory, one search at a time. sic nightly.36 and Elasticsearch 9.5.5 as it comes. ¹ With `/ask`, which is experimental and off by default. sic spreads a long question over all cores. With 16 at once it's 9.7 times ahead. [Every kind, the slow searches too, and with nothing in memory](bench/elasticsearch.md#five-runs-in-turns)</sub>
 <!-- end -->
 
 ## Running it
@@ -159,7 +159,7 @@ The total is always complete, however many match. It reads searches from other d
 
 ## Where sic still loses
 
-- **The default search among 10 million papers**, by 1.6 times. Elasticsearch takes papers with any of the words, sic looks for all of them first. With all words and typos allowed the two are level. One search in twenty took sic more than 21 ms there, and Elasticsearch more than 8.8.
+- **Three kinds of search among 10 million papers.** Elasticsearch's default search is 1.2 times faster: it takes papers with any of the words, sic looks for all of them first. All words with a filter are 1.1 times faster there, and without one the two are level. One default search in twenty took sic more than 12.7 ms, and Elasticsearch more than 5.6. With 16 clients Elasticsearch gives 1.2 to 1.6 times as many answers in these three kinds.
 - **Many searches by meaning at once.** With 16 clients Elasticsearch gives 1.9 times as many answers, though it finds 17% of the nearest papers there and sic 99%.
 - **Many features in one search.** Among a million records one in twenty of such searches takes sic 0.29 seconds or more, and Meilisearch 0.03.
 - **Short beginnings in larger shops.** With 100,000 products one two-letter search in twenty takes sic 2.0 ms or more, and Meilisearch 0.94. Of 1,160 searches timed there sic is slower in 170.
@@ -167,7 +167,7 @@ The total is always complete, however many match. It reads searches from other d
 - **Starting with 10,000 shops.** Right after loading them sic took 1.1 s until it answered, and 156 ms after a new setting in each, Meilisearch 23 ms. sic reads and checks its whole log at a start, and the log still held what the shops had committed.
 - **Whole questions in the ordinary search.** It's made for a few words, as in Meilisearch, and Elasticsearch finds better answers. sic has [`/ask`](bm25/README.md) for questions, which is still experimental.
 
-<sub>[10 million papers](bench/elasticsearch.md#five-runs-in-turns): sic nightly.23. [Many features](bench/meilisearch.md#three-sets-of-records): c2b819ed. [Shops](bench/meilisearch.md#small-shops): nightly.36. [Common words](bench/languages.md#very-common-words-in-nightly33): nightly.33. [10,000 shops](bench/meilisearch.md#ten-thousand-shops-in-one-server): nightly.36. [Whole questions](bench/retrieval.md#three-engines): 3d6367af.</sub>
+<sub>[10 million papers](bench/elasticsearch.md#five-runs-in-turns): nightly.36. [Many features](bench/meilisearch.md#three-sets-of-records): c2b819ed. [Shops](bench/meilisearch.md#small-shops): nightly.36. [Common words](bench/languages.md#very-common-words-in-nightly33): nightly.33. [10,000 shops](bench/meilisearch.md#ten-thousand-shops-in-one-server): nightly.36. [Whole questions](bench/retrieval.md#three-engines): 3d6367af.</sub>
 
 ## More
 

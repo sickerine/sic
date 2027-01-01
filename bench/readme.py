@@ -10,7 +10,8 @@ that's there already isn't done again. Each file has the `versions` that were me
 is written if one is missing, or if sic was a trial build. sic here is the program that people download, which is built with
 `--lto thin` and a profile as its `--version` says, while tests and daily work use the usual build, and no comparison has both.
 A sic from before they had names goes by its commit. The numbers in
-elasticsearch.json and engines.json are copied from elasticsearch.md and engines.md, each a typical and a slow time.
+engines.json are copied from engines.md, each a typical and a slow time. Those in elasticsearch.json come from the race that
+elasticsearch.md describes.
 facet_search.json is written by hand from a race of its own, large_load.json from one large load and the jobs after it.
 meilisearch_papers.json is a later `measure` of the papers alone, for the top of the README.
 boolean.json is written by boolean/race.py, retrieval.json by retrieval.py, load.json by load.py, fetch.json by fetch.py and
@@ -240,13 +241,14 @@ def chosen(searches, rows):
 def large():
     """Searches of 10.3 million papers against Elasticsearch, for the README. elasticsearch.md has the rest."""
     all = json.load(open(kept("elasticsearch")))
-    of, long = ({"versions": all["versions"][k]} for k in ("searches", "long questions"))
+    many = all["searches"]["BM25, a question of 40 words"]
     return "\n\n".join([
-        chosen(all["searches"], {"BM25, a question of 40 words": f"a question of 40 words ¹ <sub>{re.sub('^.*-(?=nightly)', '', long['versions']['sic'])}</sub>", "all records by author": "count all papers by author",
+        chosen(all["searches"], {"BM25, a question of 40 words": "a question of 40 words ¹", "all records by author": "count all papers by author",
                                  "how many match a new filter": "count what a new filter finds", "BM25, any word, with a filter": "any of the words, with a filter ¹",
                                  "BM25, all words": "all words, ranked by BM25 ¹", "all words, typos allowed": "all words, typos allowed", "by default": "each engine's default search"}),
-        f"<sub>Typical times with files in memory, one search at a time. {versions(of, 'sic', 'elasticsearch')}, where a row names no other sic. ¹ With `/ask`, which is experimental and off by default. "
-        "sic spreads a long question over all cores: in processor time it's 2.2 times ahead. [Every kind, the slow searches too, and with nothing in memory](bench/elasticsearch.md#five-runs-in-turns)</sub>"])
+        f"<sub>Typical times with files in memory, one search at a time. {versions({'versions': all['versions']['searches']}, 'sic', 'elasticsearch')} as it comes. ¹ With `/ask`, which is experimental and off by default. "
+        f"sic spreads a long question over all cores. With 16 at once it's {times(many['sic']['clients'][0], many['elasticsearch']['clients'][0], True):.1f} times ahead. "
+        "[Every kind, the slow searches too, and with nothing in memory](bench/elasticsearch.md#five-runs-in-turns)</sub>"])
 
 
 def few_boolean():
@@ -309,38 +311,44 @@ def languages():
                       for text, l in every.items()]))])
 
 
-WAYS = {"warm": "files in memory", "cold": "nothing in memory", "clients": "16 at once"}
+# What a table has in its columns: where the files were, and which number of those.
+WAYS = {("warm", 0): "files in memory", ("cold", 0): "nothing in memory", ("clients", 0): "16 at once"}
+ALL_WAYS = {("warm", 0): "files in memory", ("warm", 1): "the same, slow", ("clients", 0): "16 at once", ("cold", 0): "nothing in memory", ("cold", 1): "the same, slow"}
 
 
-def against(searches):
-    """sic and Elasticsearch: how they compare in each kind of search, and all numbers. A way that a kind doesn't have is left out. A `mark` stands beside a number that a note explains."""
-    rows = searches.items()
-    ways = {w: text for w, text in WAYS.items() if any(w in r["sic"] for r in searches.values())}
+def against(searches, title, ways, other="elasticsearch"):
+    """How sic compares with Elasticsearch in each kind of search. A way that no kind has is left out. A `mark` stands beside a number that a note explains."""
+    ways = {w: text for w, text in ways.items() if any(w[0] in r["sic"] for r in searches.values())}
 
-    def cell(r, w):
+    def cell(r, w, i):
         if w not in r["sic"]:
             return "–"
-        return than(r["sic"][w][0], r["elasticsearch"][w][0], more=w == "clients") + mark(r, w) if r["elasticsearch"][w] else bold("Elasticsearch failed")
-
-    def mark(r, w):
-        return f" {r['mark'][w]}" if w in r.get("mark", {}) else ""
-    numbers = [pairs(f"{text}, ms", "Elasticsearch", [(n + mark(r, w), r["elasticsearch"][w], r["sic"][w]) for n, r in rows if w in r["sic"]]) for w, text in ways.items() if w != "clients"]
-    if "clients" in ways:
-        numbers.append(table(["16 at once, answers a second", "Elasticsearch", "sic"], [[n, number(o[0]) if o else "failed", ours(m[0], [o and o[0]], more=True)] for n, o, m in ((n, r["elasticsearch"]["clients"], r["sic"]["clients"]) for n, r in rows if "clients" in r["sic"])]))
-    return table(["sic answers a typical search", *ways.values()], [[name, *(cell(r, w) for w in ways)] for name, r in rows]), folded("All numbers", *numbers)
+        if not r[other][w]:
+            return bold("Elasticsearch failed")
+        return than(r["sic"][w][i], r[other][w][i], more=w == "clients") + (f" {r['mark'][w]}" if w in r.get("mark", {}) else "")
+    return table([title, *ways.values()], [[name, *(cell(r, *w) for w in ways)] for name, r in searches.items()])
 
 
 def elasticsearch():
+    """Searches against Elasticsearch as it comes and with sic's words and its records packed tighter, and the loads."""
     all = json.load(open(kept("elasticsearch")))
-    compared, numbers = against(all["searches"])
-    warm, cold, loads = ({"versions": all["versions"].get(k, {})} for k in ("searches", "nothing in memory", "loads"))
+    searches = all["searches"]
+    of = {k: {"versions": all["versions"][k]} for k in ("searches", "loads")}
+
+    def numbers(title, way, i, more=False):
+        rows = [(name, [r[e][way] and r[e][way][i] for e in ("elasticsearch", "same words", "sic")]) for name, r in searches.items() if way in r["sic"] and r["sic"][way][i] is not None]
+        return table([title, "Elasticsearch", "with sic's words", "sic"], [[name, *("failed" if x is None else number(x) for x in others), ours(mine, others, more)] for name, (*others, mine) in rows])
     return "\n\n".join([
-        f"{versions(warm, 'sic', 'elasticsearch')}." + (f" With nothing in memory: {versions(cold, 'sic', 'elasticsearch')}." if cold != warm else ""),
-        compared,
-        *([all["note"]] if "note" in all else []),
+        f"{versions(of['searches'], 'sic', 'elasticsearch')}. Beside **Elasticsearch as it comes**, which splits the text itself:",
+        against(searches, "sic answers", ALL_WAYS),
+        "Beside **Elasticsearch with sic's words** and `best_compression`, so that both look for the same words:",
+        against(searches, "sic answers", ALL_WAYS, "same words"),
+        folded("All numbers", numbers("files in memory, typical, ms", "warm", 0), numbers("files in memory, slow, ms", "warm", 1), numbers("files in memory, mean, ms", "warm", 2),
+               numbers("16 at once, answers a second", "clients", 0, True), numbers("nothing in memory, typical, ms", "cold", 0), numbers("nothing in memory, slow, ms", "cold", 1)),
         table(["sic loads", "", "Elasticsearch", "sic"],
               [[name, than(m, o, WORDS[name]), f"{number(o)} {unit}", f"{number(m)} {unit}"] for name, (unit, o, m) in all["loads"].items()]),
-        " ".join([versions(loads, "sic", "elasticsearch") + ".", *([all["loads note"]] if "loads note" in all else [])]), numbers])
+        f"{versions(of['loads'], 'sic', 'elasticsearch')}. {all['loads note']}",
+        table(["read from the disk for a search, MB", "Elasticsearch", "with sic's words", "sic"], [[name, *(number(r[e]["read"]) for e in ("elasticsearch", "same words", "sic"))] for name, r in searches.items() if "read" in r["sic"]])])
 
 
 def best_of(all):
@@ -355,7 +363,7 @@ def boolean():
     """How sic and Elasticsearch compare in each kind of Boolean search. The times of each kind stand in boolean.md below the table."""
     all = json.load(open(kept("boolean")))
     days = [d for some in all["dates"].values() for d in some]
-    compared, _ = against(best_of(all))
+    compared = against(best_of(all), "sic answers a typical search", WAYS)
     space = [("on disk", "GB", "on disk", all["disk_gb"]), *((f"most memory besides cached files, {who}, Elasticsearch with {heap} GB of heap", "MB", "most memory", all["memory_mb"][who]) for who, heap in (("one client", 2), ("16 clients", 4)) if who in all["memory_mb"])]
     cold = all.get("nothing in memory")
     return "\n\n".join([
