@@ -10,7 +10,7 @@ Nothing depends on this package, so it has no interface other than HTTP.
 
 Use `--search-mode=meilisearch` to keep Meilisearch's order throughout the server, or `"matchingStrategy":"last"` for one request. The option also works as `MEILI_SEARCH_MODE=meilisearch` or `search_mode = "meilisearch"` in the configuration file. The default is `sic`.
 
-sic counts words with the index's tokenizer, including in languages written without spaces. Empty searches and single words keep their order. With two to four words, all results matching every word come first in their usual order, including prefix and typo matches. If those matches fill the first twenty places, the whole search keeps its usual order and total. Otherwise [question order](../bm25/README.md) fills the remaining places. Short searches with quotes or exclusions keep their usual meaning and order.
+sic counts words with the index's tokenizer, including in languages written without spaces. Empty searches and single words keep their order. With two to four words, all results matching every word come first in their usual order, including prefix and typo matches. If those matches fill the first twenty places, the whole search keeps its usual order and total. Otherwise [question order](../bm25/README.md) fills the remaining places. Short searches with quotes or exclusions, or in only some of the searchable fields (`attributesToSearchOn`), keep their usual meaning and order.
 
 From five words on, sic uses question order throughout. Documents matching every quoted phrase come first. Exclusions apply to both groups. A document with any matching question word can follow.
 
