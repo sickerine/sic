@@ -44,7 +44,7 @@ def misspell(r, text):
     return " ".join(words)
 
 
-def main():
+def main(keep=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("folder"), p.add_argument("products", type=int), p.add_argument("--seed", type=int, default=1)
     a = p.parse_args()
@@ -102,6 +102,8 @@ def main():
         questions.append({"kind": kind, "text": misspell(r, text) if r.random() < 0.2 else text, "brand": r.choice(brands) if kind == "brand" else None,
                           "most": r.choice([10, 20, 50, 100, 300])})
     json.dump(questions, open(f"{a.folder}/questions-{a.products}.json", "w"), ensure_ascii=False)
+    if keep:
+        keep(asked, wanted, order, about, questions)
     print(a.products, "products,", max(left, 0), "of them again,", len(questions), "questions")
 
 
