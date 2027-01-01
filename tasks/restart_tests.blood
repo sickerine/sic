@@ -1,0 +1,199 @@
+namespace sic.tasks
+
+priv fn stop_with_rows(e: Engine) needs { std.sys.Fs } fails { Error } {
+    Shared.with_mutex(e.ledger.queue) { mut q => q.leave_rows(e.ledger.path, 0)? }
+    e.stop()
+}
+
+test "a start with saved rows checks the whole batch before opening its index or giving its task details" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/data" }
+        let commit: Logged = {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            for name in ["a", "b"] {
+                send(e, name, 1, "words $seed")?
+                while e.step()? { }
+            }
+            let dir = (e.entry("b") ?? fail index_missing("b")).dir
+            stop_with_rows(e)?
+            Shared.with_mutex(e.ledger.queue) { mut q => (q.commits.logged.lookup(dir) ?? fail lost()).records[0] }
+        }
+        let log = std.sys.Fs.read("/data/log")?
+        let hurt = commit.record + commit.at + rng.below(commit.size)
+        log[hurt] = log[hurt] ^ 1
+        std.sys.Fs.write("/data/log", log)?
+        let expected = damaged_log("/data/log", commit.record - HEAD)
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            assert contents(e, "a")?.len() == 1
+            assert (try contents(e, "b")) is .Err(x) && x == expected
+            assert (try e.task(1, Access {})) is .Err(x) && x == expected
+        }
+        // Without the table the same damage is found by the start itself.
+        std.sys.Fs.remove("/data/log.rows")?
+        match try Engine.open(options) {
+            .Err(x) => assert x == expected,
+            .Ok(e) => { Engine.close(move e); assert false },
+        }
+    }
+}
+
+test "a start with saved rows and one with a torn table agree on every shop and on later changes" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/data" }
+        let n = 2 + rng.below(6)
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        for i in 0..n {
+            send(e, "i$i", i, "words $seed")?
+            while e.step()? { }
+            let _ = e.enqueue(.Configure { index: "i$i", settings: object_of([("displayedAttributes", texts(["id"]))]), reset: false, new_index: false }, .None)?
+            while e.step()? { }
+        }
+        let tasks = e.tasks(Query {}, Access {})?
+        let batches = e.batches(Query {}, Access {})?
+        let stats = [e.index_stats("i$i", false, false)? for i in 0..n]
+        let docs = [contents(e, "i$i")? for i in 0..n]
+        stop_with_rows(e)?
+        for torn in [false, true] {
+            if torn {
+                let b = std.sys.Fs.read("/data/log.rows")?
+                b.truncate(rng.below(b.len()))
+                std.sys.Fs.write("/data/log.rows", b)?
+            }
+            let next = Engine.open(options)?
+            std.mem.swap(mut e, mut next)
+            Engine.close(move next)
+            assert e.tasks(Query {}, Access {})? == tasks
+            assert e.batches(Query {}, Access {})? == batches
+            assert [e.index_stats("i$i", false, false)? for i in 0..n] == stats
+            for i in 0..n {
+                assert contents(e, "i$i")? == docs[i]
+                assert e.settings("i$i")?.encode().contains("\"displayedAttributes\":[\"id\"]")
+            }
+        }
+        send(e, "i0", n, "last")?
+        while e.step()? { }
+        assert contents(e, "i0")?.len() == 2
+    }
+}
+
+test "wherever power goes while saving rows and starting again no answered write goes with it" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let options = Options { dir: "/data" }
+    let edges = 0u64
+    for round in 0..12u64 {
+        let at = if round == 0 { 0u64 } else { 1 + rng.below(edges + 1) }
+        let promised = false
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                send(e, "i", 1, "first")?
+                while e.step()? { }
+                let _ = std.sim.Disk.run(.Cut { at, before: rng.below(2) == 0 })?
+                let _ = try {
+                    stop_with_rows(e)?
+                    let next = Engine.open(options)?
+                    defer Engine.close(move next)
+                    send(next, "i", 2, "last")?
+                    promised = true
+                    while next.step()? { }
+                }
+            }
+            if round == 0 && std.sim.Disk.run(.CutState)? is .Cut { edges: x, .. } { edges = x }
+            let _ = std.sim.Disk.run(.CutCrash { seed: rng.next() })?
+            provide { std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                while e.step()? { }
+                let docs = contents(e, "i")?
+                assert docs.any({ x => x.0 == "1" && x.1.contains("first") })
+                if promised { assert docs.any({ x => x.0 == "2" && x.1.contains("last") }) }
+            }
+        }
+    }
+    assert edges > 3
+}
+
+test "a start with saved rows must see a later task even if attempt still says where the stop was" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/data" }
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            send(e, "a", 1, "one")?
+            send(e, "b", 2, "two")?
+            while e.step()? { }
+            let _ = e.enqueue(.Configure { index: "a", settings: object_of([("displayedAttributes", texts(["id"]))]), reset: false, new_index: false }, .None)?
+            while e.step()? { }
+            stop_with_rows(e)?
+        }
+        let attempt = std.sys.Fs.read("/data/attempt")?
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            assert Shared.with_mutex(e.ledger.queue) { mut q => q.saved > 0 }
+            let _ = e.enqueue(.Swap { swaps: [Exchange { a: "a", b: "b" }] }, .None)?
+            while e.step()? { }
+            assert e.settings("b")?.encode().contains("\"displayedAttributes\":[\"id\"]")
+            send(e, "b", 3, "three $seed")?
+            // The write was answered but its batch hasn't run.
+        }
+        std.sys.Fs.write("/data/attempt", attempt)?
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            assert Shared.with_mutex(e.ledger.queue) { mut q => q.saved == 0 }
+            while e.step()? { }
+            assert contents(e, "b")?.len() == 2
+            assert contents(e, "a")?.len() == 1
+            assert e.settings("b")?.encode().contains("\"displayedAttributes\":[\"id\"]")
+        }
+    }
+}
+
+test "a start with saved rows ignores a changed table and a rewrite preserves a changed shop" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/data" }
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            send(e, "i", 1, "one")?
+            while e.step()? { }
+            stop_with_rows(e)?
+        }
+        let log = std.sys.Fs.read("/data/log")?
+        let attempt = std.sys.Fs.read("/data/attempt")?
+        let rows = std.sys.Fs.read("/data/log.rows")?
+        let at = rng.below(rows.len())
+        rows[at] = rows[at] ^ 1
+        std.sys.Fs.write("/data/log.rows", rows)?
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            assert Shared.with_mutex(e.ledger.queue) { mut q => q.saved == 0 }
+            assert contents(e, "i")?.len() == 1
+        }
+        rows[at] = rows[at] ^ 1
+        std.sys.Fs.write("/data/log.rows", rows)?
+        std.sys.Fs.write("/data/log", log)?
+        std.sys.Fs.write("/data/attempt", attempt)?
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            assert Shared.with_mutex(e.ledger.queue) { mut q => q.saved > 0 }
+            send(e, "i", 2, "two")?
+            while e.step()? { }
+            e.rewrite_log()?
+        }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        assert contents(e, "i")?.len() == 2
+    }
+}

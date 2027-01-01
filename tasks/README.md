@@ -111,6 +111,7 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 |---|---|
 | `VERSION` | how the files are written, as `sic` and a number. A start refuses a higher one than it knows, and changes nothing |
 | `log` | the tasks, batches and everything that isn't in an index, and how often a batch was begun in vain, see [log.blood](log.blood) and [ledger.blood](ledger.blood), and small commits of the indexes, see [commits.blood](commits.blood). It's written anew once more than half of it and 16 MB are over, or 256 KB after five seconds in which nothing came. |
+| `log.rows` | an optional copy of the catalog, task and batch rows, and places in the log, see [restart.blood](restart.blood). Removing it while the server is stopped only makes the next start read the log from the beginning |
 | `indexes/N` | an index each, see `sic.index`. Without the log it may lack its last commits |
 | `files/N` | the documents of a task that isn't done, packed above 1 MiB if received compressed or if JSON lines arrived while another upload waited |
 | `models` | what `huggingFace` embedders run |
@@ -140,6 +141,13 @@ index is only ever removed because a log with all of this says that it was delet
 `attempt` tells each start up to where the log was safe about a second before the end, so a log that was cut short before that,
 or is an old copy, is refused too. What was cut behind that, or without `attempt`, can't be told from what never
 was. An index that lost its manifest or folder fails by itself: every request and task for it, until it's deleted.
+
+For many small indexes, a stop with no open tasks can read the safe part of the log and leave `log.rows`. It costs
+a read at the stop and no sync. The next start uses it only if the log ends with a record for those exact bytes,
+the mark of this log and the safe point in `attempt`. Otherwise it reads the whole log as usual. With the copy,
+records shared by indexes are checked at the start. Each index checks its own records before opening, and a
+request for task or batch details checks the frame it reads. A damaged frame gives the same file and byte as at a
+start without the copy. If more than 512 KiB would wait for any one index, the stop leaves no new copy.
 
 When a sync fails, the system may drop what it was to write and call the next sync a success. So nothing is synced twice:
 what wasn't safe yet is written again first, the log from memory, and the small commits of an index from the log. If that
