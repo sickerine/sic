@@ -22,6 +22,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from engine import matching
 from score import WORK, arguments, program, report
 
 HERE = Path(__file__).resolve().parent
@@ -124,6 +125,7 @@ def run_program(program, names, binary, jobs, folder):
     environment = {
         **os.environ,
         "SIC_BINARY": str(binary),
+        "SIC_MATCHING": "".join(matching(binary)),
         "TMPDIR": folder,
         "INSTA_UPDATE": "no",
         "INSTA_WORKSPACE_ROOT": str(CHECKOUT),

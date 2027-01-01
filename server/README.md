@@ -6,6 +6,28 @@ Nothing depends on this package, so it has no interface other than HTTP.
 
 [Download sic and try a search](../README.md#running-it). The examples use `data` for the database. Run the start command from the same folder each time.
 
+## Word searches
+
+Use `--search-mode=meilisearch` to keep Meilisearch's order throughout the server, or `"matchingStrategy":"last"` for one request. The option also works as `MEILI_SEARCH_MODE=meilisearch` or `search_mode = "meilisearch"` in the configuration file. The default is `sic`.
+
+sic counts words with the index's tokenizer, including in languages written without spaces. Empty searches and single words keep their order. With two to four words, all results matching every word come first in their usual order, including prefix and typo matches. If those matches fill the first twenty places, the whole search keeps its usual order and total. Otherwise [question order](../bm25/README.md) fills the remaining places. Short searches with quotes or exclusions, or in only some of the searchable fields (`attributesToSearchOn`), keep their usual meaning and order.
+
+From five words on, sic uses question order throughout. Documents matching every quoted phrase come first. Exclusions apply to both groups. A document with any matching question word can follow.
+
+If the usual search would show more hits in the first twenty places, sic uses that search throughout. This can happen with typos. These decisions use twenty places even when you ask for another page size, or fewer if the index caps results below twenty.
+
+While you type, the last word still works as a prefix for the all-word matches. For question ranking, sic waits until at least one in ten documents containing a word with that beginning has the exact word. It uses the word immediately if you add a space, no word begins that way, or leaving it out would give no results. Four-word questions starting with a question word or containing a question mark use the complete text for the fill.
+
+In question order a word that no document has takes the spellings that the usual search accepts as typos, weighed down by one part in the word's length for each edit. So does a word in just one document, with its spellings one edit away if it has any, otherwise those two edits away, but only those in at least ten times as many documents. This happens only when typos count in every searched field, and never for a word no longer than its edits.
+
+`estimatedTotalHits` and numbered pages’ `totalHits` count the different matching documents after filters and grouping up to `maxTotalHits`. Facets describe the same matches before that cap. The order applies to GET, POST and each separate result of multi-search. From five words on it also applies with field restrictions.
+
+A distinct value is kept just once across both groups. Word matches score in the upper half of the range from zero to one and the fill in the lower half. Question scores use s / (1 + s), scaled to the same two halves when a phrase takes priority. Numbers can change even when every hit keeps its place. With `showRankingScoreDetails` the order stays the same: the all-word matches show their usual rules, and the others show `question` with the score that placed them.
+
+Settings that make a space part of a word or a stop word, or that have a space inside a separator, non-separator or dictionary entry, keep the usual order, because question order needs spaces between words.
+
+An explicit matching strategy, a custom ranking order, sort, a score threshold, search rules, personalization, federation, Boolean queries and vector or hybrid queries keep their own order.
+
 ## Moving from Meilisearch
 
 sic can't read Meilisearch's own files, so moving takes a dump. Indexes, documents, settings, keys, tasks, webhooks, chats and search rules come along, and a dump of sic goes back into Meilisearch the same way, apart from [one case](../conformance/not-tested.md#4-where-sic-differs-on-purpose).
