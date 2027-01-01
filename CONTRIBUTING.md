@@ -14,6 +14,8 @@ sh version.sh -- blood build --release sic.server.main -o ./sic-server
 ./sic-server --db-path data --http-addr 127.0.0.1:7700
 ```
 
+On Arm, building sic needs Clang 18 or later, or Apple Clang 17 or later.
+
 On x86-64 that build needs a processor with AVX2, as nearly all of the last ten years have. With `BLOOD_CPU=native` in front it's for the one you have; if that has AVX-512, the models for search by meaning run about three times as fast.
 
 The options and the API are those of Meilisearch, so its [documentation](https://www.meilisearch.com/docs) and its SDKs apply.
