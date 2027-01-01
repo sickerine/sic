@@ -181,7 +181,7 @@ Give a search `boolean` in place of `q`, and it takes brackets, phrases, wildcar
 - **Every number:** against [Meilisearch](bench/meilisearch.md), [Elasticsearch](bench/elasticsearch.md) and [six other engines](bench/engines.md), in [Boolean search](bench/boolean.md), and [at rest and with many clients](bench/load.md)
 - **[Where it's going](bench/goals.md):** fast searches among all 465 million papers of OpenAlex, on a small machine
 - **[How it works](DESIGN.md)**
-- Use `--search-mode=meilisearch` for Meilisearch’s order, or `"matchingStrategy":"last"` for one request.
+- Use `--search-mode=meilisearch` for Meilisearch’s order, or `"matchingStrategy":"last"` for one request. Federated and hybrid searches and indexes with custom ranking rules keep their previous order.
 - **[What differs from Meilisearch](conformance/not-tested.md)**, and [what its files survive](server/README.md#what-it-needs-and-after-a-crash)
 - **[Build it, test it, report a problem](CONTRIBUTING.md)**
 
