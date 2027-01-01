@@ -29,6 +29,10 @@ priv const WHOLE_HEAD: u64 = 8
 /// The most rows that are listed for one search.
 pub const WHOLE_MOST: u64 = 4096
 
+/// The bits of a table must stay below this, as a block says where its own begin in a u32. A segment whose table could need more gets
+/// none and is searched as it would be without. That's past some 140M short fields in one segment.
+pub const WHOLE_BITS_MOST: u64 = 1 << 32
+
 /// What a word adds to the key of a field.
 pub fn whole_part(word: [u8]) -> u64 { std.hash.wyhash(word, 0x77686f6c65) }
 
@@ -68,7 +72,7 @@ priv fn short_width(x: u64) -> u64 {
 }
 
 /// Writes the entries in their order, a few bytes at a time if need be.
-priv struct WholeWriter {
+struct WholeWriter {
     bits: ShortBits = ShortBits {}
     /// The bytes that were taken already.
     taken: u64 = 0
@@ -79,11 +83,15 @@ priv struct WholeWriter {
     last: u64 = 0
 }
 
-/// For at most `most` entries of rows below `rows`. The gaps are near 2^KEY_BITS / n, and Rice codes them best with that many low bits,
-/// or one fewer.
-priv fn WholeWriter.new(most: u64, rows: u64) -> WholeWriter {
+/// For at most `most` entries of rows below `rows`, unless they might take `bits` or more. The gaps are near 2^KEY_BITS / n, and Rice
+/// codes them best with that many low bits, or one fewer.
+priv fn WholeWriter.new(most: u64, rows: u64, bits: u64) -> Option<WholeWriter> {
     let low = if most < 2 { KEY_BITS - 1 } else { short_width((1u64 << KEY_BITS) / most) - 1 }
-    WholeWriter { low, row_bits: short_width(if rows == 0 { 0 } else { rows - 1 }) }
+    let row_bits = short_width(if rows == 0 { 0 } else { rows - 1 })
+    // An entry takes at most its row, its low part and the one that ends its high part. The high parts together are at most the range
+    // of the keys over 2^low, and the last byte is filled up.
+    if most * (row_bits + low + 1) + ((1u64 << KEY_BITS) >> low) + 7 >= bits { return .None }
+    .Some(WholeWriter { low, row_bits })
 }
 
 priv fn WholeWriter.add(mut w: WholeWriter, key: u64, row: u64) {
@@ -120,13 +128,13 @@ priv fn WholeWriter.finish(mut w: WholeWriter) -> std.bytes.Bytes {
     out
 }
 
-/// The attachment for these entries, each the key above its row. They're sorted here.
-fn whole_bytes(move given: Vec<u64>) -> std.bytes.Bytes {
+/// The attachment for these entries, each the key above its row, or nothing if they might take `bits` or more. They're sorted here.
+fn whole_bytes(move given: Vec<u64>, bits: u64 = WHOLE_BITS_MOST) -> std.bytes.Bytes {
     let entries = move given
     entries.sort()
     let most = 0u64
     for e in entries { most = std.num.max(most, e & 0xffff_ffff) }
-    let w = WholeWriter.new(entries.len(), most + 1)
+    let w = WholeWriter.new(entries.len(), most + 1, bits) ?? return std.bytes.Bytes.new()
     for e in entries { w.add(e >> 32, e & 0xffff_ffff) }
     w.finish()
 }
@@ -146,15 +154,15 @@ priv fn short_zeros(b: [u8], from: u64) -> u64 {
 }
 
 /// What the end of such an attachment says.
-priv struct WholeHead { n: u64 = 0, low: u64 = 0, row_bits: u64 = 0, index: u64 = 0 }
+struct WholeHead { n: u64 = 0, low: u64 = 0, row_bits: u64 = 0, index: u64 = 0 }
 
-/// The end of the attachment, if it's sound as far as can be told quickly.
-fn whole_head(b: [u8]) -> Option<WholeHead> {
+/// The end of the attachment, if it's sound as far as can be told quickly, and its bits are fewer than `bits`.
+fn whole_head(b: [u8], bits: u64 = WHOLE_BITS_MOST) -> Option<WholeHead> {
     if b.len() < WHOLE_HEAD { return .None }
     let t = b.len() - WHOLE_HEAD
     let n = std.bytes.load_u32_le(b, t).to_u64()
     let blocks = (n + WHOLE_BLOCK - 1) / WHOLE_BLOCK
-    if blocks * 8 > t || b[t + 4].to_u64() >= 32 || b[t + 5] < 1 || b[t + 5] > 32 { return .None }
+    if blocks * 8 > t || (t - blocks * 8) * 8 >= bits || b[t + 4].to_u64() >= 32 || b[t + 5] < 1 || b[t + 5] > 32 { return .None }
     .Some(WholeHead { n, low: b[t + 4].to_u64(), row_bits: b[t + 5].to_u64(), index: t - blocks * 8 })
 }
 
@@ -237,13 +245,13 @@ pub fn Snapshot.whole_rows(s: Snapshot, words: [str]) -> Option<Vec<u32>> {
 
 /// Writes the entries of the rows that are left, under their new numbers, as they come. Nothing is written if one of the segments has
 /// none, and then the join has none either. None if interrupted, otherwise whether it wrote them.
-fn join_whole(segments: [Segment], numbers: [NewRows], pending: || -> bool, mut out: Output) -> Option<bool> needs { std.sys.Fs } fails { Error } {
+fn join_whole(segments: [Segment], numbers: [NewRows], pending: || -> bool, mut out: Output, bits: u64 = WHOLE_BITS_MOST) -> Option<bool>
+    needs { std.sys.Fs } fails { Error } {
     let (heads, cursors): (Vec<WholeHead>, Vec<WholeCursor>) = ([], [])
-    let (most, rows) = (0u64, 0u64)
+    let rows = 0u64
     for s in segments {
         let b = s.attachment(SHORT_FIELDS) ?? return .Some(false)
         let h = whole_head(b) ?? return .Some(false)
-        most += h.n
         rows += s.docs.to_u64()
         heads.push(h)
         cursors.push(whole_cursor(0))
@@ -251,7 +259,8 @@ fn join_whole(segments: [Segment], numbers: [NewRows], pending: || -> bool, mut 
     // The numbers of one segment's rows keep their order, so each one's entries stay sorted, and they only have to be merged.
     let number: Vec<u64> = []
     for i in 0..segments.len() { number.push(next_whole(segments[i], numbers[i], heads[i], mut cursors[i])) }
-    let w = WholeWriter.new(most, rows)
+    // Before anything is written: a join too large for one has none.
+    let w = join_writer(heads, rows, bits) ?? return .Some(false)
     let done = 0u64
     loop {
         let k = segments.len()
@@ -269,6 +278,13 @@ fn join_whole(segments: [Segment], numbers: [NewRows], pending: || -> bool, mut 
     }
     out.write(w.finish().view_of())?
     .Some(true)
+}
+
+/// The writer for the join of tables with these ends, for rows below `rows`, if they might take fewer than `bits`.
+fn join_writer(heads: [WholeHead], rows: u64, bits: u64) -> Option<WholeWriter> {
+    let most = 0u64
+    for h in heads { most += h.n }
+    WholeWriter.new(most, rows, bits)
 }
 
 priv const NO_ROW: u64 = std.u64.MAX
