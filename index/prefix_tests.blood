@@ -194,6 +194,13 @@ test "a long two-letter list can be interrupted and counted again across pieces 
         let data = std.sys.Fs.mmap_ro_os(side.path)?
         defer unmap(move data)
         let b: Beginnings = std.mem.take(mut w.lexicon.initial)
+        // The lists have to take more than the set.
+        for (bytes, sets) in [(BEGINNING_BYTES + plane_size(n), 0u64), (BEGINNING_BYTES + plane_size(n) + 1, 1)] {
+            let other = Beginnings { enabled: true, ranges: b.ranges.clone() }
+            other.ranges[0].bytes = bytes
+            let .Some(some) = other.pick(w.lexicon.table(w.lexicon.tree.ready()), data.view_of(), w.docs.parts, n, { => false })? else { fail damaged("interrupted") }
+            assert some.len() == sets
+        }
         let left = 5 + r.below(4)
         let stopped = b.pick(w.lexicon.table(w.lexicon.tree.ready()), data.view_of(), w.docs.parts, n) { =>
             if left == 0 { return true }
@@ -262,38 +269,77 @@ test "only distinct rows with longer spellings count towards storing a two-lette
         let r = std.rand.seeded(seed)
         let n = 2048 + r.below(256)
         let offset = r.below(n)
-        for limit in [n, n - 1] {
-            let store = Store.open("db$limit")?
-            defer Store.close(move store)
-            store.group_after = limit
-            let batch = Batch.new()
-            batch.settings = .Some(Settings { searchable: ["text"] })
-            for i in 0..n {
-                if i == n / 2 {
-                    // The inputs have n + 1 rows. Only n survive the replacement.
-                    batch.put("{\"id\":$i,\"text\":\"cdold\"}")
-                    let _ = store.write(batch, 8 << 20)?
-                    batch = Batch.new()
-                }
-                let j = (i + offset) % n
-                // The common literal has two extensions per matching row,
-                // but falls one row short. The other prefix just qualifies.
-                let text = "ab"
-                if j + 1 < n / 8 { text.push(" abx$i aby$i") }
-                if j < n / 8 { text.push(" cdx$i") }
-                batch.put("{\"id\":$i,\"text\":\"$text\"}")
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let batch = Batch.new()
+        batch.settings = .Some(Settings { searchable: ["text"] })
+        for i in 0..n {
+            if i == n / 2 {
+                // The inputs have n + 1 rows. Only n survive the replacement.
+                batch.put("{\"id\":$i,\"text\":\"cdold\"}")
+                let _ = store.write(batch, 8 << 20)?
+                batch = Batch.new()
             }
-            let _ = store.write(batch, 8 << 20)?
-            assert store.merge(8 << 20)?
-            let s = store.snapshot()?
-            defer Snapshot.close(move s)
-            assert s.segments() == 1 && s.len() == n
-            assert !s.prefix_postings("ab").summarized()
-            assert s.prefix_postings("cd").summarized() == (n > limit)
-            let w = Window { start: r.below(64).to_u32(), end: n }
-            check_expansion(s, "ab", w)
-            check_expansion(s, "cd", w)
+            let j = (i + offset) % n
+            // The common literal has two extensions per matching row,
+            // but falls one row short. The other prefix just qualifies.
+            let text = "ab"
+            if j + 1 < n / 8 { text.push(" abx$i aby$i") }
+            if j < n / 8 { text.push(" cdx$i") }
+            batch.put("{\"id\":$i,\"text\":\"$text\"}")
         }
+        let _ = store.write(batch, 8 << 20)?
+        assert store.merge(8 << 20)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.segments() == 1 && s.len() == n
+        assert !s.prefix_postings("ab").summarized()
+        assert s.prefix_postings("cd").summarized()
+        let w = Window { start: r.below(64).to_u32(), end: n }
+        check_expansion(s, "ab", w)
+        check_expansion(s, "cd", w)
+    }
+}
+
+test "sets for two letters have the rows of the longer spellings, and the ones with most rows are chosen" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        store.group_after = 0
+        let n = 1500 + r.below(1500)
+        let all = ["ab", "cd", "ef", "gh", "ij"]
+        // How many of ten rows have the word itself and how many a longer one. Often the sum says something else than the rows do.
+        let often = [(r.below(10), 3 + r.below(8), 1 + r.below(4)) for _ in all]
+        let (own, longer) = ([Set.new<u32>() for _ in all], [Set.new<u32>() for _ in all])
+        let b = Batch.new()
+        b.settings = .Some(Settings { searchable: ["text"] })
+        for i in 0..n {
+            let text = "z"
+            for j in 0..all.len() {
+                if r.below(10) < often[j].0 { text.push(" ${all[j]}"); own[j].insert(i.to_u32()) }
+                if r.below(10) < often[j].1 { for _ in 0..often[j].2 { text.push(" ${all[j]}${r.below(40)}x") }; longer[j].insert(i.to_u32()) }
+            }
+            b.put("{\"id\":$i,\"text\":\"$text\"}")
+            if i == n / 2 { let _ = store.write(b, 8 << 20)?; b = Batch.new() }
+        }
+        let _ = store.write(b, 8 << 20)?
+        assert store.merge(8 << 20)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.segments() == 1 && s.len() == n
+        let (least, most, sets) = (std.u64.MAX, 0u64, 0u64)
+        for j in 0..all.len() {
+            let rows = longer[j].len()
+            for d in own[j].items_view() { if !longer[j].contains(d) { rows += 1 } }
+            if s.segment(0).prefix_summary(0, all[j], .Stored) is .Some(x) {
+                assert x.docs == longer[j].len()
+                least = std.num.min(least, rows)
+                sets += 1
+            } else { most = std.num.max(most, rows) }
+            check_expansion(s, all[j], Window { start: r.below(64).to_u32(), end: n })
+        }
+        assert sets == beginning_budget(n) / (BEGINNING_BYTES + plane_size(n)) && least >= most
     }
 }
 
@@ -481,6 +527,54 @@ test "joined prefix sets skip deleted rows across word and segment boundaries" (
     }
 }
 
+/// The words of a segment as they'd be without sets for two letters. All that comes after these moves up.
+priv fn without_beginnings(words: [u8], rows: u64) -> Vec<u8> {
+    let d = dictionary(words)
+    let (from, stride) = (d.prefix_end(), 8 * (1 + std.bytes.load_u16_le(words, 2).to_u64()))
+    let size = (load32(words, 4) >> 24) * (BEGINNING_BYTES + plane_size(rows))
+    let out = words[0..from].to_vec()
+    out.push_bytes(words[from + size..words.len()])
+    out[7] = 0
+    // The start of each plane, twice, if there is one, and those of the four parts in the end.
+    for i in 1..from / 8 {
+        if (i - 1) * 8 % stride == 0 { continue }
+        let at = std.bytes.load_u64_le(out, i * 8)
+        if at != 0 { std.bytes.store_u64_le_slice(mut out, i * 8, at - 2 * size) }
+    }
+    for i in 0..4 {
+        let at = out.len() - WORD_FOOTER + i * 8
+        let was = std.bytes.load_u64_le(out, at)
+        std.bytes.store_u64_le_slice(mut out, at, was - size)
+    }
+    // Where the parts of the counts are, see `count_columns`.
+    assert d.has_columns()
+    for i in [1u64, 3, 4] {
+        let was = std.bytes.load_u64_le(out, d.lengths - size + i * 8)
+        std.bytes.store_u64_le_slice(mut out, d.lengths - size + i * 8, was - size)
+    }
+    out
+}
+
+/// Each set of a segment has exactly the rows with a longer word that starts with its two letters. These are the texts of the rows.
+priv fn check_sets(s: Segment, texts: [str]) {
+    let (words, found) = (s.words(), 0u64)
+    let all: Vec<str> = ["ab", "ac", "ai", "al", "as"]
+    for i in 0..10 { all.push("z$i") }
+    for two in all {
+        let .Some(x) = s.prefix_summary(0, two, .Stored) else { continue }
+        let (bits, rows) = (Vec.filled<u64>(plane_size(texts.len) / 8, 0), 0u64)
+        for i in 0..texts.len {
+            if !texts[i].split(" ").any({ w => w.len() > 2 && w.starts_with(two) }) { continue }
+            bits[i >> 6] |= 1u64 << (i & 63)
+            rows += 1
+        }
+        assert x.docs == rows
+        for i in 0..bits.len() { assert std.bytes.load_u64_le(words, x.at + i * 8) == bits[i] }
+        found += 1
+    }
+    assert found == load32(words, 4) >> 24
+}
+
 test "joined word blocks match a single write across cuts and deletions" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed)
@@ -490,7 +584,7 @@ test "joined word blocks match a single write across cuts and deletions" (seed: 
         defer Store.close(move reference)
         let kept = Batch.new()
         kept.settings = .Some(Settings { searchable: ["title", "body"] })
-        let remove = Batch.new()
+        let (remove, texts) = (Batch.new(), Vec.new<str>())
         let id = 0u64
         let least = [64u64, 350][r.below(2)]
         // In some runs most rows with the second letter go, and too few are left to store it.
@@ -507,7 +601,7 @@ test "joined word blocks match a single write across cuts and deletions" (seed: 
                 let body = if part == 1 || i % 5 == 0 { "air as" } else { "along as as" }
                 let row = "{\"id\":$id,\"title\":\"$title$more\",\"body\":\"$body\"}"
                 b.put(row)
-                if id != 0 && (r.below(9) == 0 || gone && i % 2 == 0 && r.below(4) != 0) { remove.delete("$id") } else { kept.put(row) }
+                if id != 0 && (r.below(9) == 0 || gone && i % 2 == 0 && r.below(4) != 0) { remove.delete("$id") } else { kept.put(row); texts.push("$title$more $body") }
                 id += 1
             }
             let _ = store.write(b, 8 << 20)?
@@ -520,7 +614,10 @@ test "joined word blocks match a single write across cuts and deletions" (seed: 
         let whole = reference.snapshot()?
         defer Snapshot.close(move whole)
         assert joined.segments() == 1 && whole.segments() == 1
-        assert std.bytes.eq(joined.segment(0).words(), whole.segment(0).words())
+        // Only a join stores sets for two letters.
+        check_sets(joined.segment(0), texts)
+        assert load32(whole.segment(0).words(), 4) >> 24 == 0
+        assert std.bytes.eq(without_beginnings(joined.segment(0).words(), joined.segment(0).docs.to_u64()), whole.segment(0).words())
     }
 }
 

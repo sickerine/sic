@@ -79,6 +79,12 @@ by their beginning, with typos. Both ask the windows from several threads.
   `Numberings` keeps how often each value is in those, in the same 32 MB, and after a commit reads only the rows that it removed. If more
   than 65,536 values are to be read for that, the search counts all documents instead and leaves them to the same thread. The server asks
   for them after a batch and after a start already, see `look_at_removed`.
+- What was counted for a filter is kept as well, for the filters asked for last, when nothing but the filter decides what's found (filtered.blood).
+- Facets by name are kept always, facets by count only if no row has several values of the field and it has at most a batch of values.
+- A column's counts are kept in four bits a place, with the larger ones beside, when that takes less than a whole table.
+- The next search for the filter takes off the rows removed since that the filter finds, because a filter's nodes hold removed rows too.
+- It counts only new segments and new columns, and everything as before if more than half of the rows are in those.
+- Kept counts share the 32 MB, are the first to make room, and no filter gets more than an eighth of it.
 - On fields with too many places to number, a distribution by count keeps a page of winners and one more to detect ties.
   Above 32 million places the walk uses the counts stored with the values for a whole segment, or counts matching rows again
   for each stretch of places. The tables then hold at most 32 Mi entries across the columns, plus rounding.

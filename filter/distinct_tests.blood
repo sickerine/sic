@@ -63,6 +63,57 @@ priv fn keep(things: [Thing], i: u64, mut seen: Set<u64>, mut kept: Vec<u64>) {
     kept.push(i)
 }
 
+test "a short filter groups only its rows through the last tie and counts the right members" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = sic.index.Store.open("short")?
+        defer sic.index.Store.close(move store)
+        let input: Vec<Thing> = []
+        for part in 0..3 {
+            let batch = sic.index.Batch.new()
+            if part == 0 { batch.settings = .Some(sic.index.Settings { filterable: ["v", "g"], sortable: ["v", "g"], searchable: ["none"] }) }
+            for _ in 0..400 {
+                let id = input.len()
+                let values: Vec<u64> = []
+                for _ in 0..r.below(4) { values.push(r.below(80)) }
+                let g = r.below(9) * 2
+                let list = std.text.join([written(mut r, v) for v in values], ",")
+                batch.put("{\"id\":$id,\"g\":$g,\"v\":[$list]}")
+                input.push(Thing { doc: 0, values, groups: [g] })
+            }
+            let _ = store.write(batch, 16 << 20)?
+            if part == 1 { continue }
+            let s = store.snapshot()?
+            defer sic.index.Snapshot.close(move s)
+            let things = input.clone()
+            for i in 0..things.len() { things[i].doc = s.number("$i") ?? std.u32.MAX }
+            things.sort_unstable_by { a, b => a.doc.cmp(b.doc) }
+            let fits: Vec<bool> = [r.below(2) == 0 for _ in things]
+            let ids: Vec<u32> = [things[i].doc for i in 0..things.len() if fits[i]]
+            let found = Finder.of(s, ids).settled(s)
+            assert found.few == .Some(ids)
+            for count in 0..3 {
+                let sorted: Vec<Key> = [Key { values: i == 1, down: r.below(2) == 0 } for i in 0..count]
+                let by: Vec<str> = ["${if x.values { "v" } else { "g" }}:${if x.down { "desc" } else { "asc" }}" for x in sorted]
+                for whole in [false, true] {
+                    for (offset, limit) in [(0u64, 0u64), (r.below(8), 5), (55, 25)] {
+                        let (docs, left) = plainly(things, fits, sorted, offset, limit, whole)
+                        for members in [true, false] {
+                            let got = found.list(s, Page { rules: by.clone(), distinct: .Some("v"), whole, members, offset, limit })
+                            assert got.docs == docs && got.total == left.len() && !got.cut
+                            if !members { continue }
+                            let actual: Vec<u32> = []
+                            let which = got.found ?? Finder.of(s, [])
+                            which.each(s) { _, some => for d in some { actual.push(d) } }
+                            assert actual == left
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "hits with nothing in common, and how many are left, are what going through every document gives" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed)
@@ -760,7 +811,7 @@ test "the rest of a numbered page counts each key once and keeps its first remai
                     assert actual == expected
                 }
             }
-            for every in [1u64, 3, 32] {
+            for every in [1u64, 3, 32, 101] {
                 let hits = [(d, g) for (d, g) in rows if r.below(every) == 0]
                 let found = if every == 1 { Finder.all(s) } else { Finder.of(s, [d for (d, _) in hits]) }
                 let (used, want, page) = (Set.new<u64>(), Vec.new<u32>(), Vec.new<u32>())
@@ -775,7 +826,13 @@ test "the rest of a numbered page counts each key once and keeps its first remai
                 for members in [false, true] {
                     let seen = Seen.new(s, "g")
                     for d in page { assert seen.add(s, d, .Some(numbers)) }
-                    let .Some((total, selected)) = seen.finish(s, members, std.u64.MAX, .Some(numbers)) { => found.clone() } else { assert false; return }
+                    let windows = Vec.filled<Vec<u64>>(s.windows(), [])
+                    for (d, _) in hits {
+                        let n = (d >> 16).to_u64()
+                        if windows[n].is_empty() { windows[n] = Vec.filled<u64>(1024, 0) }
+                        windows[n][((d & 65535) >> 6).to_u64()] |= 1u64 << (d & 63)
+                    }
+                    let .Some((total, selected)) = seen.finish(s, members, std.u64.MAX, .Some(numbers), windows) { => found.clone() } else { assert false; return }
                     assert total == want.len() && selected.is_some() == members
                     if selected is .Some(f) {
                         let got: Vec<u32> = []
@@ -785,5 +842,237 @@ test "the rest of a numbered page counts each key once and keeps its first remai
                 }
             }
         }
+    }
+}
+
+test "short grouped pages after deletions reuse the same column numbers as a deep page" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = sic.index.Store.open("pages")?
+        defer sic.index.Store.close(move store)
+        let groups = 8192u64
+        for part in 0..6 {
+            let b = sic.index.Batch.new()
+            if part == 0 { b.settings = .Some(sic.index.Settings { searchable: ["none"], filterable: ["g"] }) }
+            for i in 0..groups { b.put("{\"id\":${part * groups + i},\"g\":$i}") }
+            let _ = store.write(b, 16 << 20)?
+        }
+        // The removed counts with the column's figures and the shared numbers
+        // each fit on their own, but the two together exceed the budget.
+        let numbers = Numberings.with_room(512 << 10)
+        defer Numberings.close(move numbers)
+        let gone = Vec.filled<bool>(groups * 6, false)
+        for round in 0..2 {
+            let b = sic.index.Batch.new()
+            for i in 0..gone.len() {
+                if !gone[i] && r.below(10) == 0 { gone[i] = true; b.delete("$i") }
+            }
+            let _ = store.write(b, 16 << 20)?
+            let s = store.snapshot()?
+            defer sic.index.Snapshot.close(move s)
+            assert s.segments() == 6
+            let .Some(f) = s.field("g") else { assert false; return }
+            if round == 0 {
+                numbers.ask(s, "", gone_of(f), true)
+                let .Ok(task) = numbers.asked.try_recv() else { assert false; return }
+                numbers.number(s, task)
+                numbers.done(task)
+                assert Shared.with_mutex(numbers.inner, { mut l => l.all.len() == 1 && l.all[0].gone.is_some() })
+            }
+            let (windows, want, groups_seen) = (Vec.filled<Vec<u64>>(1, Vec.filled<u64>(1024, 0)), Vec.new<u32>(), Set.new<u64>())
+            for d in 0..gone.len() {
+                if gone[d] || (d % 34 != 0 && (d % groups) % 41 != 0) { continue }
+                windows[0][d >> 6] |= 1u64 << (d & 63)
+                if groups_seen.insert(d % groups) { want.push(d.to_u32()) }
+            }
+            assert want.len() >= 1000
+            let builds = 0u64
+            for (offset, limit) in [(0u64, 0u64), (0, 1), (0, 20), (0, 50), (980, 20), (0, 0)] {
+                let before = Shared.with_mutex(numbers.inner) { mut l => l.clock }
+                let seen = Seen.new(s, "g")
+                for i in 0..offset + limit { assert seen.add(s, want[i], .Some(numbers)) }
+                let conversions = 0u64
+                let .Some((total, _)) = seen.finish(s, false, std.u64.MAX, .Some(numbers), windows) { =>
+                    conversions += 1
+                    Finder.among(s, windows)
+                } else { assert false; return }
+                assert total == want.len()
+                assert conversions == 0
+                // One lookup. Only the first question has to put a numbering in the cache.
+                let after = Shared.with_mutex(numbers.inner) { mut l => l.clock }
+                assert !seen.bits.is_empty() && after >= before + 1
+                builds += after - before - 1
+                assert cut_of(numbers, s, f) == .Some(false)
+                assert builds == (if round == 0 { 1u64 } else { 0 })
+            }
+            // The next background sweep sees the old deletions again, including after a write.
+            // Only a real facet request can ask for that column again so soon.
+            numbers.ask(s, "", gone_of(f), true)
+            assert !(numbers.asked.try_recv() is .Ok(_))
+            if round == 1 {
+                let gone_counts = Vec.new<Gone>()
+                defer gone_counts.drain_with { move x => Gone.release(move x) }
+                assert !numbers.gone(s, "", [f], 0, mut gone_counts)
+                let .Ok(asked) = numbers.asked.try_recv() else { assert false; return }
+                assert !asked.ahead && asked.key == gone_of(f)
+                numbers.done(asked)
+            }
+        }
+    }
+}
+
+test "sparse parent counts include the page and skip deleted rows before and after a full count" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = sic.index.Store.open("parents")?
+        defer sic.index.Store.close(move store)
+        let numbers = Numberings.new()
+        defer Numberings.close(move numbers)
+        let size = 4103u64
+        for part in 0..3 {
+            let b = sic.index.Batch.new()
+            if part == 0 { b.settings = .Some(sic.index.Settings { searchable: ["none"], filterable: ["g"] }) }
+            for i in 0..size {
+                let key = if part == 0 { "PARENT-$i" } else { "parent-$i" }
+                b.put("{\"id\":${part * size + i},\"g\":\"$key\"}")
+            }
+            let _ = store.write(b, 16 << 20)?
+        }
+        let b = sic.index.Batch.new()
+        let gone = Vec.filled<bool>(size * 3, false)
+        for i in 2..gone.len() { if r.below(10) == 0 { gone[i] = true; b.delete("$i") } }
+        let _ = store.write(b, 16 << 20)?
+        let s = store.snapshot()?
+        defer sic.index.Snapshot.close(move s)
+        let .Some(f) = s.field("g") else { assert false; return }
+        assert s.segments() == 3
+        let full = false
+        for step in [53u64, 53, 106, 47, 1, 53] {
+            let seen = Seen.new(s, "g")
+            assert seen.add(s, 0, .Some(numbers))
+            let windows = Vec.filled<Vec<u64>>(1, Vec.filled<u64>(1024, 0))
+            let want = Set.new<u64>()
+            let _ = want.insert(0)
+            for i in 1..gone.len() {
+                if gone[i] || i % size == 0 || (i % size) % step != 0 { continue }
+                let _ = want.insert(i % size)
+                windows[0][i >> 6] |= 1u64 << (i & 63)
+            }
+            let .Some((n, _)) = seen.finish(s, false, std.u64.MAX, .Some(numbers), windows) { =>
+                Finder.among(s, windows)
+            } else { assert false; return }
+            assert n == want.len()
+            full = full || step == 1
+            let .Some(saved) = numbers.shares(s, f, { old => .Some(old.clone()) }) else { assert false; return }
+            assert saved.partial == !full
+            if full || step != 53 { continue }
+            // Rank the later segments first. Spelling differs across them, but only the first hit of a group wins.
+            let page = Seen.new(s, "g")
+            let docs: Vec<u32> = []
+            let positions: Vec<u64> = []
+            let groups = Set.new<u64>()
+            for j in 0..gone.len() {
+                let i = gone.len() - 1 - j
+                if i != 0 && (gone[i] || i % size == 0 || (i % size) % step != 0) { continue }
+                if groups.insert(i % size) { positions.push(docs.len()) }
+                docs.push(i.to_u32())
+            }
+            let .Some(got) = page.picked_page(s, numbers, docs, n) else { assert false; return }
+            assert got == positions
+            assert page.picked_page(s, numbers, [0, 0], 2) is .None
+            assert page.picked_page(s, numbers, [0, 1], 2) is .None
+            assert saved.selected(0, s.column_id(1, f), 0) is .None
+            assert page.docs.is_empty() && !page.has(s, 0)
+        }
+    }
+}
+
+test "three hits across consecutive text runs count as two groups" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("runs")?
+        defer sic.index.Store.close(move store)
+        let size = 512u64
+        for part in 0..2 {
+            let b = sic.index.Batch.new()
+            if part == 0 { b.settings = .Some(sic.index.Settings { searchable: ["none"], filterable: ["g"] }) }
+            for i in 0..size {
+                let key = "word${10000 + i}"
+                b.put("{\"id\":${part * size + i},\"g\":\"$key\"}")
+            }
+            let _ = store.write(b, 16 << 20)?
+        }
+        let s = store.snapshot()?
+        defer sic.index.Snapshot.close(move s)
+        assert s.segments() == 2
+        let .Some(f) = s.field("g") else { assert false; return }
+        for end in 1..16u64 {
+            let p = sic.index.RUN.to_u64() * end
+            let windows = Vec.filled<Vec<u64>>(1, Vec.filled<u64>(1024, 0))
+            for i in [p - 1, p, p + size] { windows[0][i >> 6] |= 1u64 << (i & 63) }
+            for members in [true, false] {
+                let seen = Seen.new(s, "g")
+                if members { let _ = seen.count_all(s, f, .None, s.len()) }
+                let .Some((n, _)) = seen.finish(s, members, std.u64.MAX, .None, windows) { =>
+                    Finder.among(s, windows)
+                } else { assert false; return }
+                assert n == 2
+            }
+        }
+    }
+}
+
+/// Whether a field's kept values are partial, if any are kept.
+priv fn partial_of(kept: Numberings, s: sic.index.Snapshot, f: u16) -> Option<bool> { if kept.shares(s, f, { x => .Some(x.clone()) }) is .Some(x) { .Some(x.partial) } else { .None } }
+
+/// Keeps a list of chosen values under its own key, as a long IN list would.
+priv fn keep_chosen(kept: Numberings, s: sic.index.Snapshot, key: u64) {
+    kept.add(Late { dir: s.directory(), key, used: 0, bytes: 64, made: s.generation(), generation: s.generation(), numbers: .None, selection: .Some(Shared.new(Selection { asked: [], columns: [], nodes: [] })) })
+}
+
+priv fn is_kept(kept: Numberings, key: u64) -> bool {
+    Shared.with_mutex(kept.inner) { mut l =>
+        for i in 0..l.all.len() { if l.all[i].key == key { return true } }
+        false
+    }
+}
+
+test "whole, cut and partial values of a field settle as before while an older list of chosen values makes way" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let (s, f, x) = two_with_shares(store)?
+        defer sic.index.Snapshot.close(move s)
+        let b = sic.index.Batch.new()
+        b.put("{\"id\":500,\"v\":\"later\"}")
+        let _ = store.write(b, 1 << 28)?
+        let later = store.snapshot()?
+        defer sic.index.Snapshot.close(move later)
+        let kept = Numberings.with_room(1 << 25)
+        defer Numberings.close(move kept)
+        // The oldest of 64 lists comes from a later state than the one that will displace it.
+        let chosen = 1u64 << 62
+        keep_chosen(kept, later, chosen)
+        for i in 1..64u64 { keep_chosen(kept, s, chosen | i) }
+        // One field whole, then cut and partial: the whole values stay.
+        kept.keep_shares(s, f, x.clone())
+        kept.keep_shares(s, f, sic.index.Shares { cut: true })
+        kept.keep_shares(s, f, sic.index.Shares { partial: true })
+        assert cut_of(kept, s, f) == .Some(false) && partial_of(kept, s, f) == .Some(false)
+        // Another field partial first: the whole values replace it, and a cut doesn't.
+        let g = f + 1
+        kept.keep_shares(s, g, sic.index.Shares { partial: true })
+        assert partial_of(kept, s, g) == .Some(true)
+        kept.keep_shares(s, g, x.clone())
+        kept.keep_shares(s, g, sic.index.Shares { cut: true })
+        assert cut_of(kept, s, g) == .Some(false) && partial_of(kept, s, g) == .Some(false)
+        // A 65th list is only noted the first time; the second time the oldest list makes way for it.
+        keep_chosen(kept, s, chosen | 64)
+        assert !is_kept(kept, chosen | 64) && is_kept(kept, chosen)
+        keep_chosen(kept, s, chosen | 64)
+        assert is_kept(kept, chosen | 64) && !is_kept(kept, chosen)
+        for i in 1..64u64 { assert is_kept(kept, chosen | i) }
+        // The values of both fields were never in the way.
+        assert cut_of(kept, s, f) == .Some(false) && partial_of(kept, s, f) == .Some(false)
+        assert cut_of(kept, s, g) == .Some(false) && partial_of(kept, s, g) == .Some(false)
     }
 }

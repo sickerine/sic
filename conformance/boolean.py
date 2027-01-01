@@ -5,7 +5,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import quote
 
-from ask import Client
+from ask import Client, check_boost
 from engine import Engine
 
 WORDS = "heart hearts lung cancer risk risks trial trials care caring health".split()
@@ -29,7 +29,7 @@ SEARCHES = [
 def make(count):
     r = random.Random(5)
     return [{"id": i, "title": " ".join(r.choices(WORDS, k=r.randint(1, 4))), "text": " ".join(r.choices(WORDS, k=r.randint(0, 9))),
-             "year": r.randint(2000, 2009), "group": r.randint(0, 40)} for i in range(count)]
+             "year": r.randint(2000, 2009), "group": r.randint(0, 40), **({"cited": r.choice([0, r.randint(1, 5000)])} if r.random() < .8 else {})} for i in range(count)]
 
 
 def combinations(c, path, records, route="/search"):
@@ -208,7 +208,7 @@ def check(binary, folder):
         c = Client(engine)
         c.write("POST", "/indexes", {"uid": "books", "primaryKey": "id"})
         # No record has notes.
-        c.write("PATCH", path + "/settings", {"searchableAttributes": ["title", "text", "notes"], "filterableAttributes": ["year", "group"], "sortableAttributes": ["year"],
+        c.write("PATCH", path + "/settings", {"searchableAttributes": ["title", "text", "notes"], "filterableAttributes": ["year", "group"], "sortableAttributes": ["year", "cited"],
                                                  "pagination": {"maxTotalHits": 100}})
         c.write("POST", path + "/documents", records)
         c.call("POST", path + "/search", dict(top, limit=0))
@@ -234,6 +234,16 @@ def check(binary, folder):
         assert c.call("POST", path + "/ask", top)["hits"] == first
         assert c.call("POST", path + "/ask", {"boolean": "heart[ti]"})["booleanRead"]["boolean"] == "title:heart"
         combinations(c, path, records, "/ask")
+        for text, forms, _ in SEARCHES:
+            q = {"boolean": text, "wordForms": forms, "limit": 100, "showRankingScore": True, "attributesToRetrieve": ["id"]}
+            plain, lifted = c.call("POST", path + "/ask", q), c.call("POST", path + "/ask", {**q, "boostBy": "cited"})
+            # Without a word to look for, every record matches equally well and a number has no weight to go by.
+            if text in ("NOT heart", ""):
+                assert plain["hits"] == lifted["hits"], text
+            else:
+                check_boost(records, plain, lifted, text)
+            pages = [c.call("POST", path + "/ask", {**q, "boostBy": "cited", "limit": 20, "offset": 20 * i, **({"facets": ["year"]} if i == 1 else {})})["hits"] for i in range(5)]
+            assert [h for p in pages for h in p] == lifted["hits"], text
         for text in "trials", "\"trials\"":
             for forms in {}, {"wordForms": True}:
                 q = {"boolean": text, "showRankingScore": True, **forms}

@@ -1,0 +1,239 @@
+namespace sic.tasks
+
+// One ordinary tar file. The first entry points to the list at the end, with a checksum for that list.
+// The list gives the checked names, sizes and sums in tar order. A segment already has sums for each
+// block and the manifest's sum for its tail. Those work even when none of its blocks was copied.
+
+const SNAPSHOT_NAME: str = "sic.snapshot"
+priv const DIRECTORY: str = "sic.contents"
+priv const BOUNDARY: u64 = 4096
+priv const OUT_AT_ONCE: u64 = 4 << 20
+
+@derive(std.Json)
+priv struct Saved {
+    name: str
+    size: u64
+    hash: u64
+    segment: Option<u64> = .None
+}
+
+priv fn bad_snapshot() -> Error { damaged_file("The snapshot is damaged or incomplete. Copy the whole file again.") }
+
+/// Start of a tar entry, leaving room for an extra entry if alignment demands one.
+priv fn starts_at(at: u64, segment: bool) -> u64 {
+    if !segment { return at }
+    at + (BOUNDARY - (at + 512) % BOUNDARY) % BOUNDARY
+}
+
+/// An archive writer can share blocks only on the real disk of a running server.
+service Ranges {
+    fn share(src: std.os.Fd, dst: std.os.Fd, to: u64, size: u64) -> u64 fails { Error }
+}
+
+layer StreamOnly: Ranges {
+    fn share(_src: std.os.Fd, _dst: std.os.Fd, _to: u64, _size: u64) -> u64 fails { Error } { 0 }
+}
+
+/// FICLONERANGE with length zero shares to EOF, including the last partial block because
+/// the destination ends here too. On another filesystem stream and check the whole file.
+layer DiskRanges: Ranges needs { std.sys.Fs, std.os.Libc } {
+    fn share(src: std.os.Fd, dst: std.os.Fd, to: u64, size: u64) -> u64 fails { Error } {
+        if !std.os.linux() || size < BOUNDARY || std.sys.Fs.native_fd(src).is_none() || std.sys.Fs.native_fd(dst).is_none() { return 0 }
+        let request = std.os.SockValue { bytes: [0; 128] }
+        std.bytes.store_u64_le_slice(mut request.bytes, 0, src.borrow().raw_fd().to_u64())
+        std.bytes.store_u64_le_slice(mut request.bytes, 24, to)
+        let result = try std.os.Libc.ioctl(dst.borrow().raw_fd(), 0x4020940d, mut request)
+        if result is .Err(x) {
+            if x.code == std.os.EIO || x.code == std.os.ENOSPC { fail from_io(std.sys.IoError { kind: .Other { code: x.code }, path: "snapshot" }) }
+            return 0
+        }
+        if (std.sys.Fs.size(dst) catch { x => fail from_io(x) }) != to + size { fail damaged_file("Incomplete snapshot segment.") }
+        size
+    }
+}
+
+priv fn read_part(fd: std.os.Fd, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read_exact_at(fd, at, size) catch { x => fail from_io(x) }
+}
+
+/// Returns the hash and the first bad byte. Even a damaged index is restored, so the others can be used.
+priv fn Saved.transfer(f: Saved, src: std.os.Fd, from: u64, dst: std.os.Fd, to: u64, exporting: bool, check: || -> () fails E) -> (u64, Option<u64>) needs { std.sys.Fs } fails { Error, E } {
+    let at = 0u64
+    let end = f.size
+    let tail: Vec<u8> = []
+    let bad: Option<u64> = .None
+    let h = std.hash.WyHash.new(0)
+    if f.segment is .Some(id) {
+        if sic.index.backup_body(f.size) is .Some(body) {
+            end = body
+            tail = read_part(src, from + end, f.size - end)?
+            if !sic.index.backup_tail(tail, end, id, f.hash) { bad = .Some(end) }
+        } else { bad = .Some(0) }
+    }
+    while at < end {
+        check()?
+        let bytes = read_part(src, from + at, std.num.min(OUT_AT_ONCE, end - at))?
+        if f.segment.is_none() { h.update(bytes) }
+        else if bad.is_none() { bad = sic.index.backup_damage(bytes, tail, at) }
+        write_all_at(dst, to + at, bytes)?
+        at += bytes.len()
+    }
+    if !tail.is_empty() { write_all_at(dst, to + end, tail)? }
+    if f.segment.is_some() { return (f.hash, bad) }
+    let hash = h.finish()
+    (hash, if exporting || hash == f.hash { .None } else { .Some(0) })
+}
+
+priv fn Saved.problem(f: Saved, at: u64) -> str {
+    if f.segment is .Some(id) { "segment $id at byte $at" } else { "file `${f.name}`" }
+}
+
+priv struct Packing {
+    at: u64 = 1024
+    files: Vec<Saved> = []
+}
+
+priv fn Packing.add(mut p: Packing, e: Engine, dst: std.os.Fd, dir: str, name: str, uid: str = "", piece: Option<(u64, u64, u64)> = .None) needs { std.sys.Fs, Ranges } fails { Error } {
+    let src = std.sys.Fs.open("$dir/$name", .Read) catch { x => {
+        if piece is .Some(t) && x.kind == .NotFound { fail damaged_file("Index `$uid`: segment ${t.0} is missing at byte 0.") }
+        fail from_io(x)
+    } }
+    defer std.sys.Fs.close_quiet(move src)
+    let size = std.sys.Fs.size(src) catch { x => fail from_io(x) }
+    let f = Saved { name: name.clone(), size, hash: 0 }
+    if piece is .Some(t) {
+        f.segment = .Some(t.0)
+        f.hash = t.2
+        if t.1 != size { fail damaged_file("Index `$uid`: ${f.problem(std.num.min(size, t.1))} has the wrong length.") }
+    }
+    let start = starts_at(p.at, f.segment.is_some())
+    if start > p.at { write_all_at(dst, p.at, header("sic.padding", start - p.at - 512, '0', 0))? }
+    write_all_at(dst, start, header(name, size, '0', 0))?
+    let shared = 0u64
+    if f.segment.is_some() && size >= BOUNDARY {
+        // While the disk is sharing, leave the whole piece out of the space we can give back.
+        Shared.with_mutex(e.busy) { mut b => b.shared_blocks += size }
+        shared = Ranges.share(src, dst, start + 512, size)?
+        Shared.with_mutex(e.busy) { mut b => b.shared_blocks -= size - shared }
+    }
+    if shared == 0 {
+        let (hash, bad) = f.transfer(src, 0, dst, start + 512, true) { => e.check_backup()? }?
+        if bad is .Some(at) { fail damaged_file("Index `$uid`: ${f.problem(at)} is damaged.") }
+        f.hash = hash
+    }
+    p.at = start + 512 + size + padding(size)
+    p.files.push(move f)
+}
+
+fn Engine.standalone(e: Engine, dir: str, path: str) needs { std.sys.Fs, Ranges } fails { Error } {
+    let (q, c) = replay("$dir/log")?
+    defer Queue.close(move q)
+    let _ = try std.sys.Fs.remove(path)
+    let dst = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o444) catch { x => fail from_io(x) }
+    defer std.sys.Fs.close_quiet(move dst)
+    std.sys.Fs.truncate(dst, 0) catch { x => fail from_io(x) }
+    Shared.with_mutex(e.busy) { mut b => b.archive = path.clone() }
+    let p = Packing {}
+    p.add(e, dst, dir, "log")?
+    for f in names_of("$dir/files")? { p.add(e, dst, dir, "files/$f")? }
+    // Removing a dropped index can stop halfway. Only the captured catalog can say which
+    // directories still need their segments.
+    for entry in c.indexes.values() {
+        e.check_backup()?
+        let uid = entry.uid.clone()
+        let base = "indexes/${entry.dir}"
+        if entry.written { make_dir("$dir/$base")? } else if !is_there("$dir/$base")? { continue }
+        let commits = q.commits_of(entry.dir)?
+        if entry.written && commits.is_empty() && !is_there("$dir/$base/manifest")? { fail damaged_file("Index `$uid` has no manifest.") }
+        let pieces = sic.index.backup_segments("$dir/$base", commits) catch { w => fail about(uid, w) }
+        for t in pieces {
+            e.check_backup()?
+            p.add(e, dst, dir, "$base/${t.0}.seg", uid, .Some(t))?
+        }
+        for f in names_of("$dir/$base")? {
+            if !f.ends_with(".seg") && sic.index.backup_file(f) { p.add(e, dst, dir, "$base/$f", uid)? }
+        }
+    }
+    let list = std.json.encode(p.files)
+    let bytes = std.bytes.of_str(list)
+    write_all_at(dst, p.at, header(DIRECTORY, bytes.len(), '0', 0))?
+    write_all_at(dst, p.at + 512, bytes)?
+    let zeros: [u8; 1024] = [0; 1024]
+    write_all_at(dst, p.at + 512 + bytes.len() + padding(bytes.len()), zeros)?
+    let first = header(SNAPSHOT_NAME, 24, '0', 0)
+    first.push_u64_le(p.at)
+    first.push_u64_le(bytes.len())
+    first.push_u64_le(std.hash.wyhash(bytes, 0))
+    write_all_at(dst, 0, first)?
+    std.sys.Fs.sync(dst, .Stable) catch { x => fail from_io(x) }
+}
+
+/// A dump or another server's snapshot still uses the gzip reader. Don't peek into pipes.
+fn take_snapshot(src: std.os.Fd, dir: str, target: Option<Options>) -> bool needs { std.sys.Fs } fails { Error } {
+    let stat = std.sys.Fs.stat_fd(src) catch { x => fail from_io(x) }
+    if stat.kind != .File || stat.len < 1024 { return false }
+    let first = read_part(src, 0, 536)?
+    if !std.bytes.eq(first[..SNAPSHOT_NAME.len()], std.bytes.of_str(SNAPSHOT_NAME)) { return false }
+    if !std.bytes.eq(first[..512], header(SNAPSHOT_NAME, 24, '0', 0)) { fail bad_snapshot() }
+    let size = std.sys.Fs.size(src) catch { x => fail from_io(x) }
+    let stop = std.bytes.load_u64_le(first, 512)
+    let length = std.bytes.load_u64_le(first, 520)
+    let hash = std.bytes.load_u64_le(first, 528)
+    if stop < 1024 || stop > size || size - stop < 1536 || length > size - stop - 1536 || length > stop ||
+        size - stop - 1536 - length != padding(length) { fail bad_snapshot() }
+    let contents = read_part(src, stop + 512, length)?
+    if std.hash.wyhash(contents, 0) != hash { fail bad_snapshot() }
+    let files = std.json.decode<Vec<Saved>>(line_of(contents)?) ?? fail bad_snapshot()
+    let seen = Set.new<str>()
+    let doubts: Vec<Doubt> = []
+    let at = 1024u64
+    make_dir(dir)?
+    for f in files {
+        let start = starts_at(at, f.segment.is_some())
+        if start > stop || stop - start < 512 || f.size > stop - start - 512 { fail bad_snapshot() }
+        let name = safe_name(f.name)?
+        if name != f.name || name.contains("\0") || !seen.insert(name.clone()) ||
+            (name != "log" && !name.starts_with("files/") && !name.starts_with("indexes/")) { fail bad_snapshot() }
+        let there = "$dir/$name"
+        make_dir(std.path.parent(there) ?? dir)?
+        let dst = std.sys.Fs.open(there, .Truncate) catch { x => fail from_io(x) }
+        defer std.sys.Fs.close_quiet(move dst)
+        let (_, damage) = f.transfer(src, start + 512, dst, 0, false) { => () }?
+        if damage is .Some(position) {
+            let parts = name.split("/")
+            if parts.len() != 3 || parts[0] != "indexes" { fail bad_snapshot() }
+            let n = std.num.parse_u32(parts[1]) ?? fail bad_snapshot()
+            if !doubts.any({ d => d.dir == n }) { doubts.push(Doubt { dir: n, damage: .Some(f.problem(position)) }) }
+            if f.segment.is_none() {
+                for d in mut doubts { if d.dir == n { d.copies.push(CheckedFile { name: parts[2].clone(), hash: f.hash }) } }
+            }
+        }
+        at = start + 512 + f.size + padding(f.size)
+    }
+    if at != stop || !seen.contains("log") { fail bad_snapshot() }
+    if !doubts.is_empty() {
+        let .Some(o) = target else { fail bad_snapshot() }
+        if o.slice.is_some() { fail damaged_file("Cannot begin a slice from a damaged snapshot. Restore it without `--slice-from` to open its healthy indexes.") }
+        if o.snapshot.is_none() { fail bad_snapshot() }
+        // The doubt must be safe before the log gives this database its name.
+        o.write_attempt(Attempt { doubts: move doubts })?
+        sync_file(o.attempt_path())?
+        sync_dir(o.attempt_path())?
+    }
+    true
+}
+
+/// A restored attachment can be put back by hand before the next start.
+fn matches_copy(path: str, hash: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, .Read) catch { x => fail from_io(x) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let end = std.sys.Fs.size(fd) catch { x => fail from_io(x) }
+    let h = std.hash.WyHash.new(0)
+    let at = 0u64
+    while at < end {
+        let bytes = read_part(fd, at, std.num.min(OUT_AT_ONCE, end - at))?
+        h.update(bytes)
+        at += bytes.len()
+    }
+    h.finish() == hash
+}

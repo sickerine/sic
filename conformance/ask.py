@@ -2,6 +2,7 @@
 import argparse
 import http.client
 import json
+import math
 import random
 import sys
 import tempfile
@@ -79,12 +80,33 @@ def pages(c):
 FORMS = {"plant": ["plant", "plants", "planted"], "drought": ["drought", "droughts"], "soil": ["soil", "soils"], "root": ["root", "roots", "rooted"]}
 
 
+def check_pages(c, path, question, hits, about):
+    """Five pages one after another are the start of one long page, with the same scores. Words that follow each other move the best 20 only, and that's within the second page."""
+    pages = [c.call("POST", path + "/ask", {**question, "showRankingScore": True, "page": n, "hitsPerPage": 13, **({"facets": ["year"]} if n == 2 else {})}) for n in range(1, 6)]
+    assert [h for p in pages for h in p["hits"]] == hits[:65], about
+    assert c.call("POST", path + "/ask", {**question, "showRankingScore": True, "offset": 15, "limit": 10})["hits"] == hits[15:25], about
+
+
+def check_boost(records, plain, got, about):
+    """The records with a number are in the order of their new scores, and those without one stay where they were."""
+    cited = {d["id"]: d["cited"] for d in records if "cited" in d}
+    before, after = ([h["id"] for h in x["hits"]] for x in (plain, got))
+    assert sorted(before) == sorted(after) and got["estimatedTotalHits"] == plain["estimatedTotalHits"], about
+    assert all(x in cited or x == y for x, y in zip(before, after)), about
+    old, new = ({h["id"]: h["_rankingScore"] for h in x["hits"]} for x in (plain, got))
+    # A number adds its logarithm, multiplied with something that depends on the question alone.
+    steps = [(new[i] - old[i]) / math.log(1 + cited[i]) for i in after if cited.get(i)]
+    assert not steps or min(steps) > 0 and max(steps) - min(steps) < 0.001 * max(steps) + 0.00001, (about, min(steps), max(steps))
+    assert all(new[i] == old[i] for i in after if cited.get(i) == 0), about
+    assert all(new[a] >= new[b] for a, b in zip(after, after[1:])), about
+
+
 def orders(c):
     """Sorts and counts what questions find, against a look at every record."""
     r, path, spellings = random.Random(7), "/indexes/orders", [w for some in FORMS.values() for w in some] + ["leaf", "water"]
-    records = [{"id": i, "text": " ".join(r.choices(spellings, k=r.randint(0, 4))), "year": r.randint(2000, 2009), "kind": r.choice("abc")} for i in range(900)]
+    records = [{"id": i, "text": " ".join(r.choices(spellings, k=r.randint(0, 4))), "year": r.randint(2000, 2009), "kind": r.choice("abc"), **({"cited": r.choice([0, r.randint(1, 9), r.randint(1, 5000)])} if r.random() < .8 else {})} for i in range(900)]
     c.write("POST", "/indexes", {"uid": "orders", "primaryKey": "id"})
-    c.write("PATCH", path + "/settings", {"searchableAttributes": ["text"], "filterableAttributes": ["year", "kind"], "sortableAttributes": ["year", "id"],
+    c.write("PATCH", path + "/settings", {"searchableAttributes": ["text"], "filterableAttributes": ["year", "kind"], "sortableAttributes": ["year", "id", "cited"],
                                          "pagination": {"maxTotalHits": 300}, "distinctAttribute": "kind", "embedders": {"v": {"source": "userProvided", "dimensions": 2}}})
     c.write("POST", path + "/documents", [dict(d, _vectors={"v": [1, d["id"] % 19]}) for d in records])
     for words in [["plants"], ["drought", "soil"], ["planted", "roots", "droughts"], ["leaf", "soils"], ["water", "leaf", "root", "zebra"], ["zebra"], []]:
@@ -99,7 +121,8 @@ def orders(c):
                     plain = c.call("POST", path + "/ask", {**question, "showRankingScore": True})
                     counted = c.call("POST", path + "/ask", {**question, "showRankingScore": True, "facets": ["year", "kind"]})
                     assert counted["hits"] == plain["hits"] and counted["estimatedTotalHits"] == plain["estimatedTotalHits"] == min(300, len(some)), about
-                    if share is not None and strategy == "last" and len(some) <= 300:
+                    # Where the words are counts for the best 20 by the words alone, and those aren't the same without the share.
+                    if share is not None and strategy == "last" and len(some) <= 300 and len(set(words)) < 2:
                         every = c.call("POST", path + "/ask", {k: v for k, v in question.items() if k != "matchingShare"} | {"showRankingScore": True})
                         scores = {h["id"]: h["_rankingScore"] for h in every["hits"]}
                         assert all(scores.get(h["id"], h["_rankingScore"]) == h["_rankingScore"] for h in plain["hits"]), about
@@ -112,17 +135,28 @@ def orders(c):
                     assert sum(a["facetDistribution"].get("year", {}).values()) == len(some), about
                     a = c.call("POST", path + "/ask", {**ordered, "page": 3, "hitsPerPage": 7})
                     assert [h["id"] for h in a["hits"]] == truth[14:21] and a["totalHits"] == min(300, len(some)), about
-                    a = c.call("POST", path + "/ask", {**question, "page": 2, "hitsPerPage": 9})
-                    assert [h["id"] for h in a["hits"]] == [h["id"] for h in plain["hits"]][9:18], about
+                    check_pages(c, path, question, plain["hits"], about)
+                    lifted = {**question, "boostBy": "cited", "showRankingScore": True}
+                    a = c.call("POST", path + "/ask", lifted)
+                    check_boost(records, plain, a, about)
+                    check_pages(c, path, lifted, a["hits"], about)
     near = {"q": "plants", "vector": [1, 0], "limit": 0, "facets": ["kind"], "filter": "year >= 2004"}
     # By meaning everything is found that passes the filter.
     truth = {k: sum(d["kind"] == k and d["year"] >= 2004 for d in records) for k in "abc"}
     for ratio in 0.5, 1:
         a = c.call("POST", path + "/ask", {**near, "limit": 5, "hybrid": {"embedder": "v", "semanticRatio": ratio}})
         assert a["facetDistribution"]["kind"] == truth, (ratio, a["facetDistribution"], truth)
+    # Fusion goes by the place in the list of words.
+    lifted = {"q": "plants", "boostBy": "cited", "attributesToRetrieve": ["id"], "limit": 20}
+    ratio = {"vector": [1, 0], "hybrid": {"embedder": "v", "semanticRatio": 0.001}}
+    assert c.call("POST", path + "/ask", {**lifted, **ratio})["hits"] == c.call("POST", path + "/ask", lifted)["hits"]
+    mixed = {"q": "drought soils", "attributesToRetrieve": ["id"], "vector": [1, 0], "hybrid": {"embedder": "v", "semanticRatio": 0.5}}
+    for more in {}, {"boostBy": "cited"}, {"filter": "year >= 2004"}:
+        check_pages(c, path, {**mixed, **more}, c.call("POST", path + "/ask", {**mixed, **more, "limit": 100, "showRankingScore": True})["hits"], more)
     for code, wrong in [("invalid_search_sort", {"sort": ["year:asc"], "vector": [1, 0], "hybrid": {"embedder": "v", "semanticRatio": 0.5}}),
                         ("invalid_search_distinct", {"distinct": "kind"}), ("invalid_search_attributes_to_search_on", {"attributesToSearchOn": ["text"]}),
-                        ("invalid_search_sort", {"sort": ["kind:asc"]}), ("invalid_search_facets", {"facets": ["text"]}), ("invalid_search_matching_share", {"matchingShare": 1.5})]:
+                        ("invalid_search_sort", {"sort": ["kind:asc"]}), ("invalid_search_facets", {"facets": ["text"]}), ("invalid_search_matching_share", {"matchingShare": 1.5}),
+                        ("invalid_search_boost_by", {"boostBy": "kind"}), ("invalid_search_boost_by", {"boostBy": 3}), ("invalid_search_boost_by", {"q": "", "boolean": "plants", "boostBy": "cited", "distinct": "kind"})]:
         assert c.call("POST", path + "/ask", {"q": "plants", **wrong}, 400)["code"] == code, wrong
 
 
