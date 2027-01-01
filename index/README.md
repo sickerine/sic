@@ -48,6 +48,8 @@ store. A snapshot and its segment views must stay together with any cursors made
   With `store.expected`, the number of documents that are going to come here or into slices that begin with this index, it learns once
   for so many, as soon as it has four times as many as `rows_for_announced` says, or 400,000, and not again before there are nine times as many as expected.
   If the memory only allows fewer, it learns again once it can from at least four times as many.
+  `store.beside(.Learning, …)` learns that on another thread while the store writes on, and `swap_in` gives the model to what comes next.
+  Segments from before are written anew by the first merge without `more`.
   Each segment keeps its model until a merge rewrites its records.
 - A merge of 1.5 million documents or more first learns from up to 56,500 of them, from all over. It takes the new model if that
   makes a thousand of them at least 20% smaller. To find out cheaply, it learns from a tenth of these first, and stops there
@@ -137,6 +139,7 @@ search itself, so these are for that case only:
 ```blood
 s.prefetch_spellings(words: [ReadWord], pairs: bool)  // What looking up edits and splits reads.
 s.prefetch_counts(docs: [u32])                        // The word counts of a few documents.
+s.prefetch_places(words: [Postings], docs: [u32])     // Where words are in a few documents, and their word counts.
 s.prefetch_all_counts()                               // Those of all documents, in fewer, longer reads.
 s.prefetch_documents(docs: [u32])                     // The stored records of a page.
 ```
@@ -154,6 +157,7 @@ s.expect_records(docs: [u32]) -> bool
 p.waits(s, docs: [u32]) -> bool                      // Only looks, at where these documents have the word.
 p.expect(s, n: u64, bits: [u64]) -> u64           // The word counts of rows with this word, and from which window on to call it again.
 ahead.reach(s, piece: u64, from: u32, rows: u64)     // A `LengthsAhead`: ranking goes on from this row of a segment.
+columns.reach(s, window: u64, piece: u64) { => fields }  // A `ColumnsAhead`: a filter, sort or count looks at these columns there.
 Store.hinting(store, sink: Sink<Upcoming>) -> Store  // Where the notes go. Without it nothing is said.
 store.follow(note, useless: mut u64)              // Requests it all. After eight in a row about nothing that was missing,
                                                   // only if one of a few other places is.
@@ -444,28 +448,30 @@ stored in. [sent.blood](sent.blood) has the format. Only indexing again reads it
 
 ### Lists of near words
 
-A segment with at least 32,768 rows and 64 times as many words of text may
-have a `\0close` attachment. It says in which rows two very common words come
-near each other, in either order and in one field, so `NEAR` between them
-finds and counts its rows without positions. A missing pair says nothing.
-Ordered `NEAR`, a word next to itself, prefixes and chosen fields still use
-positions.
+A segment with at least 32,768 rows and 64 times as many words of text
+may have a `\0close` attachment. It says in which rows two very common
+words come near each other, in either order and in one field, so `NEAR`
+between them finds and counts its rows without positions. A missing pair
+says nothing. Ordered `NEAR`, a word near itself other than with `NEAR/2`
+or `NEAR/3`, prefixes and chosen fields still use positions.
 
-Of the words that are in at least an eighth of the rows, the writer takes up to
-four with the most positions, since `NEAR` without lists would read those. It
-lists each pair of them. The eight lists have the rows
-by the least distance between the two words: 1, 2, up to 3, 4, 5, 6, 7 to
-11, and 12 to 16. The third one repeats the rows of the first two. `NEAR/2`
-allows two words between, which is a distance of 3, so it takes only that
-list. A distance between two of these limits needs positions, but only in the
-rows of one list.
+Of the words that are in at least an eighth of the rows, the writer takes
+up to four with the most positions, since `NEAR` without lists would
+read those. It lists each pair of them and each of them with itself. The
+eight lists have the rows by the least distance between the two words:
+1, 2, up to 3, 4, 5, 6, 7 to 11, and 12 to 16. The third one repeats the
+rows of the first two. A word with itself has rows only in the third and
+the fourth. `NEAR/2` allows two words between, which is a distance of 3,
+so it takes only that list. A distance between two of these limits needs
+positions, but only in the rows of one list.
 
 Rows are also in blocks of up to 64. For each pair, limit and block there is
 a code for the most that the pair's occurrences within the limit, divided by
-what makes half the BM25 score at the row's length, come to. The code is 0 for
-none, or 96 plus eight times the binary logarithm, rounded up, between 1 and
-255. The lengths count by the average in the footer. If a search has a larger
-average, it multiplies by the quotient of both.
+what makes half the BM25 score at the row's length, come to. The code is 0
+for none, or 96 plus eight times the binary logarithm, rounded up, between
+1 and 255. A word with itself has codes for its two lists only, each for
+four blocks together. The lengths count by the average in the footer. If
+a search has a larger average, it multiplies by the quotient of both.
 
 A join copies the lists of inputs whose rows stay together and that have all
 the pairs, without removed rows. Blocks move as they are and only shrink, or
@@ -474,15 +480,15 @@ split, and both parts keep the code. The footer gets the smallest average of
 those inputs. The rows of other inputs are read from the joined positions.
 Later deletions leave the lists alone. Readers apply the mask of live rows.
 
-All numbers are little-endian. Each stretch of 65,536 rows has the first rows
-of its blocks as u16s, then for each pair the eight lists and after them the
-codes, by limit and then by block. A list with fewer than 4,096 rows has them
-as u16s, others are a bitmap of 8,192 bytes. The table behind the stretches has
-for each a u64 offset, the number of blocks as a u32, and for each pair a u32
-offset from the start of the stretch and the eight row counts as u32s. Then come
-two u64 word list offsets for each pair, and the footer: the table's offset as
-a u64, the average length as an f32, and the number of pairs, the number of
-stretches and version 1 as u32s.
+All numbers are little-endian. Each stretch of 65,536 rows has the first
+rows of its blocks as u16s, then for each pair the eight lists and after them
+the codes, by limit and then by block or four blocks. A list with fewer than
+4,096 rows has them as u16s, others are a bitmap of 8,192 bytes. The table
+behind the stretches has for each a u64 offset, the number of blocks as a
+u32, and for each pair a u32 offset from the start of the stretch and the
+eight row counts as u32s. Then come two u64 word list offsets for each pair,
+and the footer: the table's offset as a u64, the average length as an f32,
+and the number of pairs, the number of stretches and version 1 as u32s.
 
 ## Columns
 

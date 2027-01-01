@@ -1,6 +1,6 @@
 # At rest and with many clients
 
-What sic, Meilisearch and Elasticsearch take while nobody asks, how long they take to start, and how many clients at once they serve. [load.py](load.py) measures it, and [readme.py](readme.py) writes the tables. How sic loads 93 million papers is [further down](#93-million-papers).
+What sic, Meilisearch and Elasticsearch take while nobody asks, how long they take to start, and how many clients at once they serve. [load.py](load.py) measures it, and [readme.py](readme.py) writes the tables. How sic loads 93 million papers is [further down](#93-million-papers), and a million in 256 MB [after that](#a-million-papers-in-256-mb).
 
 1,000,000 Hacker News records, each server on 6 cores with 8 GB of memory and the clients on 2 others, medians of 5 rounds in turns. These are short titles, so the answers a second can't be compared with those of the 10.3 million papers in [elasticsearch.md](elasticsearch.md), searched on 8 cores. *At rest* is a server that has loaded them, answered one search and waits. Its memory is what only it has, without files that the system keeps in memory. Most of Elasticsearch's is the 2 GB heap that it was given, which it takes whole when it starts.
 
@@ -107,6 +107,19 @@ sic nightly.29, 2026-12-30.
 **With nothing in memory these searches take too long, and the more segments there are, the longer.** We haven't measured fewer than 13 with this version.
 
 It's one load, and others used the computers and their disks too.
+
+## A million papers in 256 MB
+
+A million whole papers from OpenAlex, sent in uploads of 5,000, to sic in a memory group of 256 MB without swap that holds the server and the files it reads. Started without settings, sic takes a quarter of that for loading, 64 MiB. Beside it the same sic with 1 GiB for loading and no limit. sic 534331510, the memory change of nightly.35 on its base, 31 December 2026, on one of GitHub's Arm64 machines with 4 cores and 16 GB.
+
+| 1,000,000 papers | in 256 MB | 1 GiB, no limit | in 256 MB it takes |
+|---|---:|---:|---:|
+| ended for want of memory | never | never | |
+| instructions to load | 2,097 billion | 2,225 billion | **6% fewer** |
+| files | 47 | 3 | 16× as many |
+| on disk | 2,205 MB | 2,007 MB | 10% more |
+
+Both gave the same answers to 200 searches, one word from a title each. Searching is what the small machine pays for: 47 files take 1.8 times the instructions of 3, and 2.2 GB of files don't fit into 256 MB, so most of the time goes to the disk. The 200 searches took 131 s there and 2.6 s with room. With the usual `searchCutoffMs` of 1.5 s, 22 of them stopped early in 256 MB and gave other answers, so both ran with 60 s.
 
 ## Repeat it
 

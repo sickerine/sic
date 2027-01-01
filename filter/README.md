@@ -70,6 +70,8 @@ by their beginning, with typos. Both ask the windows from several threads.
   is counted in one pass over the places, and only for the groups that can matter. For that the values that any document has are
   numbered. All of the large segments are numbered once and kept in order, and after a commit only those of new segments are looked
   up among them, and removed rows taken off. Nothing is numbered if no two values that are answered are just as frequent.
+  If the documents found can be in an eighth of the large segments' places and values, their counts are added up by value in one pass,
+  and each value gets its number once.
   `Numberings` keeps the numbers of the fields asked for last, 32 MB for all indexes, some 6 bytes for a value and more for a long
   text. If several segments have more than 65,536 places to number, no search waits for it: whoever has the `Numberings` calls
   `next` and `number` in a thread of its own. Until then, and as long as a field has no room, values that are just as frequent go by

@@ -54,61 +54,6 @@ sic c9d9038f and Elasticsearch 9.5.5, 2026-12-27 to 2026-12-28. With nothing in 
 | on disk | **2.7× smaller** | 14.7 GB | 5.54 GB |
 | most memory besides cached files, one client, Elasticsearch with 2 GB of heap | **6.9× less** | 2,923 MB | 425 MB |
 | most memory besides cached files, 16 clients, Elasticsearch with 4 GB of heap | **12× less** | 5,120 MB | 430 MB |
-
-<details>
-<summary>All numbers</summary>
-
-| files in memory, ms | Elasticsearch, typical | sic, typical | Elasticsearch, slow | sic, slow |
-|---|---:|---:|---:|---:|
-| 2 to 4 words joined by AND | 2.79 | **1.3** | 5.63 | **2.92** |
-| groups of OR joined by AND | 4.21 | **1.82** | 12.6 | **3.37** |
-| NOT a common word | 3.73 | **1.28** | 7.51 | **1.98** |
-| a phrase | 2.19 | **0.67** | 12.4 | **4.17** |
-| two words with NEAR/3 | 3.61 | **1.6** | 18.2 | **5.77** |
-| a beginning of a word and a word | 3.94 | **1.63** | 11.9 | **3.22** |
-| phrases of common words | 72.1 | **11.5** | 1,118 | **50.9** |
-| search for a review, 5 to 19 terms | 3.12 | **1.46** | 9.22 | **4.44** |
-| search for a review, 20 to 183 terms | 7.13 | **2.0** | 20.7 | **5.96** |
-| the same, only counted | 3.93 | **1.12** | 14.7 | **3.34** |
-| the same with a filter | 5.32 | **1.58** | 18.7 | **5.88** |
-| the same, newest 100 | 13.5 | **4.9** | 47.7 | **12.9** |
-| searches of other databases | 7.54 | **2.19** | 91.7 | **10.4** |
-| a phrase of two words, none stored as a pair | 3.89 | **1.51** | 27.5 | **5.48** |
-
-| nothing in memory, ms | Elasticsearch, typical | sic, typical | Elasticsearch, slow | sic, slow |
-|---|---:|---:|---:|---:|
-| 2 to 4 words joined by AND | 30.7 | **10.4** | 59.6 | **22.4** |
-| groups of OR joined by AND | 47.6 | **11.7** | 65.8 | **17.3** |
-| NOT a common word | 34.4 | **10.4** | 51.9 | **14.3** |
-| a phrase | 21.8 | **6.07** | 98.2 | **40.4** |
-| two words with NEAR/3 | 18.4 | 35.0 | 65.3 | **63.4** |
-| a beginning of a word and a word | 38.1 | **8.84** | 52.0 | **17.1** |
-| phrases of common words | 146 | **80.8** | 466 | **94.4** |
-| search for a review, 5 to 19 terms | 32.3 | **9.17** | 76.9 | **26.3** |
-| search for a review, 20 to 183 terms | 56.1 | **18.1** | 154 | **43.9** |
-| the same, only counted | 39.3 | **9.35** | 122 | **36.4** |
-| the same with a filter | 44.3 | **18.4** | 110 | **45.7** |
-| the same, newest 100 | 87.3 | **23.7** | 197 | **49.2** |
-| searches of other databases | 51.8 | **19.0** | 243 | **61.1** |
-| a phrase of two words, none stored as a pair | 33.5 | **20.2** | 65.1 | **47.8** |
-
-| 16 at once, answers a second | Elasticsearch | sic |
-|---|---:|---:|
-| 2 to 4 words joined by AND | 3,650 | **6,081** |
-| groups of OR joined by AND | 1,453 | **2,625** |
-| NOT a common word | 2,658 | **5,678** |
-| a phrase | 1,613 | **3,618** |
-| two words with NEAR/3 | 436 | **831** |
-| a beginning of a word and a word | 1,770 | **3,381** |
-| phrases of common words | 27.0 | **84.0** |
-| search for a review, 5 to 19 terms | 2,108 | **3,664** |
-| search for a review, 20 to 183 terms | 606 | **1,081** |
-| the same, only counted | 630 | **1,770** |
-| the same with a filter | 645 | **1,405** |
-| the same, newest 100 | 427 | **1,148** |
-| searches of other databases | 224 | **713** |
-
-</details>
 <!-- end -->
 
 Elasticsearch was measured in one segment and in the 14 that its load leaves, and the better time of the two counts here. Its memory and disk are those of one segment. sic spreads a warm search over up to 8 cores. On a single one it still wins every median against one segment, and 12 of 13 against the better time: phrases of common words take 124 ms there, in 14 segments 72. The slow time, which 95 of 100 searches stay under, is ahead of one segment in all 13 kinds as well, but behind the 14, which Elasticsearch searches on several cores, in six: words joined by AND (6.95 ms against 5.63), groups of OR (13.2 against 12.6), NEAR/3 (27.8 against 18.2) and long searches for a review, ranked (34.6 against 20.7), only counted (15.4 against 14.7) or with a filter (29.3 against 18.7).
@@ -116,6 +61,21 @@ Elasticsearch was measured in one segment and in the 14 that its load leaves, an
 The last row isn't among these 13. sic stores which records have some pairs of very common words side by side, as in `of the`, and finds such phrases quicker. So we also drew 200 phrases of two words from titles at random, none of them stored that way, and asked them of Elasticsearch in one segment only. With files in memory and on 8 cores sic is quicker with 199 of them. On one core it's quicker with 186, and typically takes 2.06 ms against 3.89, but its slow time is no better: 28.2 ms against 27.5, or 20.6 if Elasticsearch stops counting at 10,000 records.
 
 With nothing in memory sic leads in 13 of the 14 kinds, by 1.7 to 4.3 times. Elasticsearch leads in NEAR, where sic reads three times as much from the disk. Those times come from 50 searches a kind and 12 *phrases of common words*. The ones that other programs disturbed are left out for both engines, which leaves 34 to 50 a kind and 8 of the 12. Elasticsearch still got faster after 30 s of warming up in *a beginning of a word and a word*. Of 2,613 searches both counted 2,591 alike and Elasticsearch refused 17. The other five differ because of [how it takes NEAR and gaps in phrases](#boolean-searches-in-sic-and-elasticsearch-on-10-million-documents).
+
+## What nightly.32 to nightly.35 changed, counted in sic alone
+
+The times on this page are still those of c9d9038f, and nobody has raced Elasticsearch again since. What later nightlies did to the same kinds among the same 10.3 million papers was counted in processor instructions, each nightly against the one before it, with the same answers. Instructions aren't milliseconds, and these rows say nothing about Elasticsearch.
+
+| 10.3 million papers, millions of instructions | before | after |
+|---|---:|---:|
+| `(the OR of) NEAR/2 (and OR in)` | 9,302 <sub>nightly.31</sub> | **127** <sub>nightly.32</sub> |
+| the same with a filter | 9,308 <sub>nightly.31</sub> | **195** <sub>nightly.32</sub> |
+| `the AND in` | 269 <sub>nightly.32</sub> | **192** <sub>nightly.33</sub> |
+
+- **Long searches with pairs of common words inside `OR`** need half as many: 298 of them 51% fewer together in nightly.32, the two longest 87%.
+- **Phrases in `OR`** need 14% fewer in nightly.33 (368 searches).
+- **`NEAR` beside a wide `OR`** reads each alternative once in nightly.35: 18 of 26 such searches need 38 to 86% fewer.
+- **`NEAR` with `distinct`** stays dear.
 
 ## Times
 
