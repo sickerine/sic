@@ -1,7 +1,7 @@
 namespace sic.tasks
 
 priv fn stop_with_rows(e: Engine) needs { std.sys.Fs } fails { Error } {
-    Shared.with_mutex(e.ledger.queue) { mut q => q.leave_rows(e.ledger.path, 0)? }
+    let _ = e.leave_rows(0)?
     e.stop()
 }
 
@@ -95,6 +95,10 @@ test "wherever power goes while saving rows and starting again no answered write
                 defer Engine.close(move e)
                 send(e, "i", 1, "first")?
                 while e.step()? { }
+                assert e.leave_rows(0)?
+                e.save()
+                send(e, "j", 1, "second")?
+                while e.step()? { }
                 let _ = std.sim.Disk.run(.Cut { at, before: rng.below(2) == 0 })?
                 let _ = try {
                     stop_with_rows(e)?
@@ -111,6 +115,7 @@ test "wherever power goes while saving rows and starting again no answered write
                 let e = Engine.open(options)?
                 defer Engine.close(move e)
                 while e.step()? { }
+                assert contents(e, "j")?.len() == 1
                 let docs = contents(e, "i")?
                 assert docs.any({ x => x.0 == "1" && x.1.contains("first") })
                 if promised { assert docs.any({ x => x.0 == "2" && x.1.contains("last") }) }
@@ -148,7 +153,7 @@ test "a start with saved rows must see a later task even if attempt still says w
         {
             let e = Engine.open(options)?
             defer Engine.close(move e)
-            assert Shared.with_mutex(e.ledger.queue) { mut q => q.saved == 0 }
+            assert Shared.with_mutex(e.ledger.queue) { mut q => q.saved > 0 }
             while e.step()? { }
             assert contents(e, "b")?.len() == 2
             assert contents(e, "a")?.len() == 1
@@ -195,5 +200,139 @@ test "a start with saved rows ignores a changed table and a rewrite preserves a 
         let e = Engine.open(options)?
         defer Engine.close(move e)
         assert contents(e, "i")?.len() == 2
+    }
+}
+
+test "a start with saved rows falls back one piece and reads all the rest after a cut or an older copy" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/data" }
+        let n = 3 + rng.below(5)
+        let earlier: Vec<u8> = []
+        let attempt: Vec<u8> = []
+        let (one, two, three) = {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            for i in 0..n {
+                send(e, "i$i", i, "first $seed")?
+                while e.step()? { }
+            }
+            assert e.leave_rows(0)?
+            e.save()
+            let one = options.last_attempt()?.receipts.last
+            send(e, "more", n, "second")?
+            while e.step()? { }
+            assert e.leave_rows(0)?
+            e.save()
+            let two = options.last_attempt()?.receipts.last
+            earlier = std.sys.Fs.read("/data/log.rows")?
+            attempt = std.sys.Fs.read("/data/attempt")?
+            for j in 0..n {
+                let i = n - 1 - j
+                let _ = e.enqueue(.Configure { index: "i$i", settings: object_of([("displayedAttributes", texts(["id"]))]), reset: false, new_index: false }, .None)?
+                while e.step()? { }
+            }
+            assert e.leave_rows(0)?
+            e.save()
+            let three = options.last_attempt()?.receipts.last
+            assert one.safe < two.safe && two.safe < three.safe
+            send(e, "more", n + 1, "tail")?
+            (one, two, three)
+        }
+        let all = std.sys.Fs.read("/data/log.rows")?
+        let last = std.sys.Fs.read("/data/attempt")?
+        let log = std.sys.Fs.read("/data/log")?
+        for mode in 0..8 {
+            let b = all.clone()
+            if mode == 1 { b.truncate(two.bytes + rng.below(three.bytes - two.bytes)) }
+            if mode == 2 {
+                let at = two.bytes + rng.below(three.bytes - two.bytes)
+                b[at] = b[at] ^ 1
+            }
+            if mode == 3 { b.truncate(one.bytes) }
+            std.sys.Fs.write("/data/log", log)?
+            if mode == 4 { std.sys.Fs.write("/data/log.rows", earlier)? } else { std.sys.Fs.write("/data/log.rows", b)? }
+            if mode == 5 { std.sys.Fs.write("/data/attempt", attempt)? } else { std.sys.Fs.write("/data/attempt", last)? }
+            if mode >= 6 {
+                let a = options.last_attempt()?
+                if mode == 6 { a.receipts.last.hash ^= 1 } else { a.receipts.last.sum ^= 1 }
+                options.write_attempt(a)?
+            }
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            let used = Shared.with_mutex(e.ledger.queue) { mut q => q.saved }
+            assert used == if mode == 0 { three.safe } else if mode == 3 { 0 } else { two.safe }
+            while e.step()? { }
+            assert contents(e, "more")?.len() == 2
+            for i in 0..n {
+                assert contents(e, "i$i")?.len() == 1
+                assert e.settings("i$i")?.encode().contains("\"displayedAttributes\":[\"id\"]")
+            }
+            assert results(e.tasks(Query {}, Access {})?).len() == 2 * n + 2
+        }
+    }
+}
+
+test "a start with saved rows keeps earlier settings but forgets commits made safe in a later piece" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/data" }
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            send(e, "i", 1, "first $seed")?
+            while e.step()? { }
+            let _ = e.enqueue(.Configure { index: "i", settings: object_of([("displayedAttributes", texts(["id"]))]), reset: false, new_index: false }, .None)?
+            while e.step()? { }
+            assert e.leave_rows(0)?
+            let entry = e.entry("i") ?? fail index_missing("i")
+            let generation = Shared.with_mutex(e.ledger.queue) { mut q =>
+                let h = q.commits.logged.lookup(entry.dir) ?? fail lost()
+                h.records[h.records.len() - 1].generation
+            }
+            {
+                let store = e.open_index(entry.dir, true)?
+                defer sic.index.Store.close(move store)
+                store.settle() catch { x => fail from_index(x) }
+            }
+            e.ledger.free(entry.dir, generation)?
+            let _ = e.ledger.change { _ => ([.Index { entry: entry.clone() }], "") }?
+            assert e.leave_rows(0)?
+            e.save()
+        }
+        let last = options.last_attempt()?.receipts.last
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        assert last.safe > 0
+        assert Shared.with_mutex(e.ledger.queue) { mut q => q.saved == last.safe && q.commits.size() == 0 }
+        assert e.settings("i")?.encode().contains("\"displayedAttributes\":[\"id\"]")
+        assert contents(e, "i")?.len() == 1
+    }
+}
+
+test "saved rows follow long records, many short tasks and a pause" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/data" }
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            let safe = 0u64
+            for i in 0..321 {
+                let bytes = if i < 64 { 256 << 10 } else { 0 }
+                let _ = e.enqueue(.Configure { index: "i$i", settings: object_of([("displayedAttributes", texts(["id"]))]), reset: false, new_index: true }, .Some("x".repeat(bytes)))?
+                while e.step()? { }
+                if i == 31 || i == 63 || i == 318 || i == 319 || i == 320 {
+                    let _ = e.note_length()
+                    let receipt = options.last_attempt()?.receipts.last
+                    if i == 63 || i == 319 { assert receipt.safe > safe } else { assert receipt.safe == safe }
+                    safe = receipt.safe
+                }
+            }
+            let _ = e.note_length(true)
+            assert options.last_attempt()?.receipts.last.safe > safe
+        }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        assert Shared.with_mutex(e.ledger.queue) { mut q => q.saved > 0 && q.rows.len() == 321 }
+        assert e.settings("i320")?.encode().contains("\"displayedAttributes\":[\"id\"]")
     }
 }

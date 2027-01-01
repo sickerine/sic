@@ -1,111 +1,167 @@
 namespace sic.tasks
 
-// A stop can leave the rows and the catalog for a start. They only describe the safe prefix. The log
-// ends with a receipt for those exact bytes. Any later record or a torn file means an ordinary replay.
+// The thread that notes the length in attempt also saves rows of completed batches. It reads only
+// the safe prefix, without holding the queue. A write never waits for it. After a crash the tail
+// goes through ordinary replay, including tasks and batches that were under way.
 //
-// log.rows   u64 where the receipt goes, catalog, queue, u64 where the queue starts
+// log.rows   a succession of u64 lengths and the pieces they measure
+// piece      u64 safe point, catalog, queue, u64 where the queue starts
 // catalog    other changes, entries with a number for their fields, counts and settings (NONE and
 //            the layout itself the first time)
-// queue      stretches to check per index, index names, rows, batches, commits still in the log
-// receipt    SAFE, u64 up to where the log is safe, u64 hash of log.rows with the mark of this log
+// queue      stretches to check per index, index names, rows, batches, commits
+//
+// attempt publishes the last two receipts. A rewrite already clears attempt before switching logs.
+// Nothing here needs a sync. A torn piece leaves the preceding prefix usable.
 
-priv const RECEIPT: u64 = HEAD + 17
 priv const PER_INDEX: u64 = 512 << 10
 priv const MOST_ROWS: u64 = 64 << 20
 
-/// Writes down a safe prefix with no unfinished work. The receipt itself is no promise and needs no sync.
-fn Queue.leave_rows(mut q: Queue, path: str, least: u64) needs { std.sys.Fs } fails { Error } {
-    let safe = q.log.safe_prefix()
-    if safe < least || safe <= START || safe > q.log.end || q.log.moved || q.log.left || q.log.loose || q.log.failed { return }
-    // Each directory and the records left over are limited below. One large index
-    // mustn't have to read a long history just to answer the first question.
-    if q.saved == safe || q.log.end - safe > FILL { return }
-    if safe > (q.rows.len() + 1) * PER_INDEX { return }
-    if !q.open.is_empty() || !q.failed.is_empty() || !q.swaps.is_empty() { return }
+@derive(std.Json, Copy, Eq)
+struct RowReceipt {
+    safe: u64 = 0
+    mark: u64 = 0
+    head: u64 = 0
+    hash: u64 = 0
+    bytes: u64 = 0
+    sum: u64 = 0
+}
+
+@derive(std.Json, Copy, Eq)
+struct Receipts { last: RowReceipt = RowReceipt {}, before: RowReceipt = RowReceipt {} }
+
+/// One writer, the thread that notes the length. If a new log takes the place of this one
+/// meanwhile, the next piece begins again at the start.
+fn Engine.leave_rows(e: Engine, least: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let (old, turn, safe, mark): (RowReceipt, u64, u64, u64) = Shared.with_mutex(e.ledger.queue) { mut q =>
+        let safe = q.log.least()
+        if q.log.failed || q.log.loose || q.log.left || safe < q.retry_rows || safe > (q.rows.len() + 1) * PER_INDEX { safe = 0 }
+        if !q.open.is_empty() && q.find(q.open[0]) is .Some(i) { safe = std.num.min(safe, q.rows[i].at.saturating_sub(HEAD)) }
+        // A few long records cost a start the read and the hashes. Many short ones cost it the
+        // batches to decode as well. Save a piece when either gets large, or in the first pause.
+        let last = q.receipts.last
+        if safe.saturating_sub(last.safe) < least && (q.rows.len() < 256 || q.rows[q.rows.len() - 256].at <= last.safe) { safe = 0 }
+        (last, q.log.turn, safe, q.log.mark)
+    }
+    if least > 0 && safe < 4 << 20 { return false }
+    if safe <= std.num.max(old.safe, START) { return false }
+    let receipt = next_rows(e.ledger.path, old, safe, mark) catch { _ => Option<RowReceipt>.None }
+    Shared.with_mutex(e.ledger.queue) { mut q =>
+        if q.log.turn != turn || q.receipts.last != old || q.log.least() < safe { return false }
+        let .Some(r) = receipt else {
+            q.retry_rows = safe + std.num.max(512 << 10, safe - old.safe)
+            return false
+        }
+        q.receipts = Receipts { last: r, before: old }
+        true
+    }
+}
+
+priv fn next_rows(path: str, old: RowReceipt, safe: u64, mark: u64) -> Option<RowReceipt> needs { std.sys.Fs } fails { Error } {
     let saved = Queue.new(Log.open(path)?)
     defer Queue.close(move saved)
+    let log = Log.open(path)?
+    defer Log.close(move log)
+    if log.mark != mark || log.end < safe { return .None }
     let c = Catalog.new()
     let frames: Vec<(u64, u32)> = []
-    let end = q.log.each(safe) { record, at =>
-        let _ = saved.take(mut c, record, at)?
+    let head = 0u64
+    let hash = 0u64
+    let (end, _) = log.scan(safe, old.safe, 384 << 10) { record, at =>
+        let _ = saved.take(mut c, record, at, old.safe > 0)?
+        head = at - HEAD
+        if at + record.len() == safe { hash = std.hash.wyhash(record, HEAD) ^ mark }
         if record[0] != SAFE && record[0] != TRIED && record[0] != VOID { frames.push((at, owner_of(c, record))) }
     }?
-    if end != safe || !saved.failed.is_empty() || !saved.swaps.is_empty() || saved.rows.any({ r => !r.is_over() }) { return }
-    if frames.is_empty() { return }
-    saved.stretches = saved.ranges(c, frames, safe)
+    if end != safe || !saved.failed.is_empty() || !saved.swaps.is_empty() || saved.rows.any({ r => !r.is_over() }) { return .None }
+    if c.settings.keys().any({ uid => !c.indexes.contains(uid) }) { return .None }
+    if frames.is_empty() { return .None }
+    saved.stretches = saved.ranges(c, frames, std.num.max(START, old.safe), safe)
     let prev = NONE
     let size = 0u64
     for x in saved.stretches {
         if x.dir != prev { prev = x.dir; size = 0 }
         size += x.to - x.from
-        if size > PER_INDEX { return }
+        if size > PER_INDEX { return .None }
     }
-    let b = saved.rows_of(c, q.log.end)
-    if b.len() > MOST_ROWS { return }
-    write_quickly("$path.rows", b)?
-    let receipt = std.bytes.Bytes.new()
-    receipt.push_byte(SAFE)
-    receipt.push_u64_le(safe)
-    receipt.push_u64_le(std.hash.wyhash(b, q.log.mark))
-    let _ = q.log.append(receipt)?
+    let b = saved.rows_of(c, safe, old.safe > 0)
+    let bytes = old.bytes + 8 + b.len()
+    if bytes > MOST_ROWS { return .None }
+    let fd = std.sys.Fs.open("$path.rows", .ReadWriteCreate) catch { x => fail from_io(x) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let length = std.bytes.Bytes.new()
+    length.push_u64_le(b.len())
+    write_all_at(fd, old.bytes, length)?
+    write_all_at(fd, old.bytes + 8, b)?
+    .Some(RowReceipt { safe, mark, head, hash, bytes, sum: std.hash.wyhash(b, old.sum) })
 }
 
-linear struct SavedRows { queue: Queue, catalog: Catalog, end: u64 }
+linear struct SavedRows { queue: Queue, catalog: Catalog }
 
-/// The last receipt is only a hint. Without a match, start at the beginning.
-fn saved_rows(path: str, safe: u64) -> Option<SavedRows> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    if safe < START { return .None }
-    let b = {
-        let fd = std.sys.Fs.open("$path.rows", .Read) catch { _ => return .None }
-        defer std.sys.Fs.close_quiet(move fd)
-        let n = std.sys.Fs.size(fd) catch { _ => return .None }
-        if n > MOST_ROWS { return .None }
-        let bytes = std.bytes.Bytes.with_capacity(n)
-        while bytes.len() < n {
-            if (std.sys.Fs.read_at(fd, bytes.len(), n - bytes.len(), mut bytes) catch { _ => return .None }) == 0 { return .None }
-        }
-        move bytes
+/// Refuse a stale receipt before allocating the table. The last log frame has to end exactly here.
+priv fn Log.matches(l: Log, r: RowReceipt, safe: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    if l.mark != r.mark || r.safe > safe || r.safe > l.end || r.head < START || r.safe.saturating_sub(r.head) <= HEAD || r.bytes > MOST_ROWS { return false }
+    let h = l.read(r.head, HEAD)?
+    h.len() == HEAD && std.bytes.load_u32_le(h, 0).to_u64() == r.safe - r.head - HEAD && std.bytes.load_u64_le(h, 4) == r.hash
+}
+
+fn saved_rows(path: str, last: Attempt) -> Option<SavedRows> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    for r in [last.receipts.last, last.receipts.before] {
+        if r.safe == 0 { continue }
+        let .Ok(rows) = try restore_rows(path, last, r) else { continue }
+        return .Some(move rows)
     }
-    if b.len() < 16 { return .None }
-    let at = std.bytes.load_u64_le(b, 0)
-    let l = Log.open(path)?
-    if !l.accepts(b, at, safe) {
-        Log.close(move l)
-        return .None
-    }
-    let q = Queue.new(move l)
+    .None
+}
+
+priv fn restore_rows(path: str, last: Attempt, r: RowReceipt) -> SavedRows needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let q = Queue.new(Log.open(path)?)
     errdefer Queue.close(move q)
-    let from = std.bytes.load_u64_le(b, b.len() - 8)
-    if from < 8 || from > b.len() - 8 { fail bad_record() }
+    if !q.log.matches(r, last.safe)? { fail bad_record() }
+    let fd = std.sys.Fs.open("$path.rows", .Read) catch { x => fail from_io(x) }
+    defer std.sys.Fs.close_quiet(move fd)
+    if (std.sys.Fs.size(fd) catch { x => fail from_io(x) }) < r.bytes { fail bad_record() }
+    let b = std.bytes.Bytes.with_capacity(r.bytes)
+    while b.len() < r.bytes {
+        if (std.sys.Fs.read_at(fd, b.len(), r.bytes - b.len(), mut b) catch { x => fail from_io(x) }) == 0 { fail bad_record() }
+    }
+    let parts: Vec<(u64, u64, u64)> = []
+    let at = 0u64
+    let sum = 0u64
+    while at < r.bytes {
+        if r.bytes - at < 24 { fail bad_record() }
+        let n = std.bytes.load_u64_le(b, at)
+        at += 8
+        if n < 16 || n > r.bytes - at { fail bad_record() }
+        let from = std.bytes.load_u64_le(b, at + n - 8)
+        if from < 8 || from > n - 8 { fail bad_record() }
+        sum = std.hash.wyhash(b.view_of()[at..at + n], sum)
+        parts.push((at + 8, at + from, at + n - 8))
+        at += n
+    }
+    if sum != r.sum || parts.is_empty() || std.bytes.load_u64_le(b, parts[parts.len() - 1].0 - 8) != r.safe { fail bad_record() }
     let c = scope {
-        let catalog = fork { saved_catalog(b.view_of()[8..from])? }
-        let rows = try q.use_rows(b.view_of()[from..b.len() - 8])
+        let catalog = fork {
+            let c = Catalog.new()
+            for (start, from, _) in parts { c.saved_catalog(b.view_of()[start..from])? }
+            move c
+        }
+        let rows = try { for (_, from, end) in parts { q.use_rows(b.view_of()[from..end])? } }
+        if parts.len() > 1 { sort_stretches(mut q.stretches) }
         let c = std.tasks.Task.join(move catalog)?
         rows?
         move c
     }
-    q.saved = safe
+    q.pointed = q.recount()
+    q.saved = r.safe
     q.source = path.clone()
-    .Some(SavedRows { queue: move q, catalog: move c, end: at + RECEIPT })
+    q.receipts = if r == last.receipts.last { last.receipts } else { Receipts { last: r } }
+    SavedRows { queue: move q, catalog: move c }
 }
 
-priv fn Log.accepts(l: Log, b: [u8], at: u64, safe: u64) -> bool needs { std.sys.Fs } {
-    if at < safe || at > l.end || l.end - at < RECEIPT || l.end - safe > 2 * FILL + RECEIPT { return false }
-    let .Ok(tail) = try l.read(safe, l.end - safe) else { return false }
-    let pos = 0u64
-    while pos < at - safe {
-        let .Some((from, to)) = next_record(tail, mut pos, l.mark) else { return false }
-        if to != from + 9 || tail.view_of()[from] != SAFE || std.bytes.load_u64_le(tail, from + 1) > safe { return false }
-    }
-    if pos != at - safe { return false }
-    let .Some((from, to)) = next_record(tail, mut pos, l.mark) else { return false }
-    if to != from + 17 || tail.view_of()[from] != SAFE || std.bytes.load_u64_le(tail, from + 1) != safe { return false }
-    std.hash.wyhash(b, l.mark) == std.bytes.load_u64_le(tail, from + 9) && all_zero(tail.view_of()[to..tail.len()])
-}
-
-priv fn saved_catalog(bytes: [u8]) -> Catalog fails { Error } {
+priv fn Catalog.saved_catalog(mut c: Catalog, bytes: [u8]) fails { Error } {
     let f = Fields.new(bytes)
-    let c = Catalog.new()
+    let base = c.layouts.len().to_u32()
+    let next = c.next_dir
     for _ in 0..f.count(4)? {
         let size = f.count(1)?
         let record = f.r.take(size.to_u64()) ?? fail bad_record()
@@ -117,16 +173,19 @@ priv fn saved_catalog(bytes: [u8]) -> Catalog fails { Error } {
         if place == NONE {
             place = c.layouts.len().to_u32()
             c.layouts.push(std.json.decode<Layout>(f.text()?) ?? fail bad_record())
-        }
+        } else { place += base }
         if place.to_u64() >= c.layouts.len() { fail bad_record() }
+        if c.layouts[place.to_u64()].settings is .None && c.layout.contains(entry.dir) {
+            if c.configured(entry.uid) is .Some(old) { c.settings.insert(entry.uid.clone(), move old) }
+        } else { let _ = c.settings.remove(entry.uid) }
         c.layout.insert(entry.dir, place)
         c.put_entry(move entry)
     }
     if f.r.remaining() != 0 { fail bad_record() }
-    c
+    c.next_dir = std.num.max(c.next_dir, next)
 }
 
-priv fn Queue.rows_of(q: Queue, c: Catalog, end: u64) -> std.bytes.Bytes {
+priv fn Queue.rows_of(q: Queue, c: Catalog, end: u64, piece: bool) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     b.push_u64_le(end)
     let other = c.other_changes()
@@ -194,17 +253,18 @@ priv fn Queue.rows_of(q: Queue, c: Catalog, end: u64) -> std.bytes.Bytes {
         b.push_u32_le(r.indexes.len().to_u32())
         for n in r.indexes { b.push_u32_le(n) }
     }
-    let all = q.commits.logged.values_view()
+    let all = if piece { q.piece_commits.clone() } else {
+        let items: Vec<Logged> = []
+        for h in q.commits.logged.values_view() { for x in h.records { items.push(x) } }
+        items
+    }
     b.push_u32_le(all.len().to_u32())
-    for h in all {
-        b.push_u32_le(h.records[0].dir)
-        b.push_u32_le(h.records.len().to_u32())
-        for x in h.records {
-            b.push_u64_le(x.at)
-            b.push_u64_le(x.size)
-            b.push_u64_le(x.record)
-            b.push_u64_le(x.generation)
-        }
+    for x in all {
+        b.push_u32_le(x.dir)
+        b.push_u64_le(x.at)
+        b.push_u64_le(x.size)
+        b.push_u64_le(x.record)
+        b.push_u64_le(x.generation)
     }
     b.push_u64_le(from)
     b
@@ -213,36 +273,32 @@ priv fn Queue.rows_of(q: Queue, c: Catalog, end: u64) -> std.bytes.Bytes {
 /// Takes the places of the log's records from a checked file.
 fn Queue.use_rows(mut q: Queue, bytes: [u8]) fails { Error } {
     let f = Fields.new(bytes)
-    q.stretches = [Stretch { dir: f.small(), from: f.large()?, to: f.large()? } for _ in 0..f.count(20)?]
-    for _ in 0..f.count(4)? { let _ = q.place(f.text()?) }
+    for _ in 0..f.count(20)? { q.stretches.push(Stretch { dir: f.small(), from: f.large()?, to: f.large()? }) }
+    let names: Vec<u32> = [q.place(f.text()?) for _ in 0..f.count(4)?]
     let n = f.count(80)?
-    q.rows = Vec.with_capacity<Row>(n.to_u64())
     for _ in 0..n {
         let uid = f.small()
         let batch = f.small()
         let canceled_by = f.small()
         let index = f.small()
         let other = f.small()
+        if index != NONE { index = names[index.to_u64()] }
+        if other != NONE { other = names[other.to_u64()] }
         let kind = f.byte().to_u64()
         let status = f.byte().to_u64()
         if kind >= KINDS.len() || status >= STATUSES.len() { fail bad_record() }
         q.rows.push(Row { uid, batch, canceled_by, index, other, kind: Kind.of(kind), status: Status.of(status), noted: f.byte() == 1, enqueued: f.moment(), started: f.moment(), finished: f.moment(), at: f.large()?, size: f.small(), done_size: f.small(), done: f.large()?, done_in: f.small(), body: f.small(), packed: f.byte() == 1 })
     }
     let batches = f.count(61)?
-    q.batches = Vec.with_capacity<BatchRow>(batches.to_u64())
     for _ in 0..batches {
         let row = BatchRow { uid: f.small(), started: f.moment(), finished: f.moment(), first: f.moment(), last: f.moment(), kinds: f.small(), statuses: f.byte(), at: f.large()?, size: f.small(), at_in: f.small(), indexes: [] }
-        row.indexes = [f.small() for _ in 0..f.count(4)?]
-        q.batches.push(move row)
+        row.indexes = [names[f.small().to_u64()] for _ in 0..f.count(4)?]
+        q.remember_batch(move row)
     }
-    q.pointed = q.recount()
-    for _ in 0..f.count(8)? {
-        let dir = f.small()
-        for _ in 0..f.count(32)? {
-            q.commits.awaiting.push(Logged { dir, at: f.large()?, size: f.large()?, record: f.large()?, generation: f.large()? })
-        }
-        q.commits.accept()
+    for _ in 0..f.count(36)? {
+        q.commits.awaiting.push(Logged { dir: f.small(), at: f.large()?, size: f.large()?, record: f.large()?, generation: f.large()? })
     }
+    q.commits.accept()
     if f.r.remaining() != 0 { fail bad_record() }
 }
 
@@ -250,9 +306,9 @@ fn Queue.use_rows(mut q: Queue, bytes: [u8]) fails { Error } {
 @derive(Copy)
 struct Stretch { dir: u32, from: u64, to: u64 }
 
-/// The stop saw every frame. A task and a batch belong to the index they name, a commit to the
+/// The writer saw every frame. A task and a batch belong to the index they name, a commit to the
 /// directory it records. Frames that belong to none or to several are checked at the start.
-priv fn Queue.ranges(q: Queue, c: Catalog, frames: [(u64, u32)], safe: u64) -> Vec<Stretch> {
+priv fn Queue.ranges(q: Queue, c: Catalog, frames: [(u64, u32)], start: u64, safe: u64) -> Vec<Stretch> {
     let owners: Map<u64, u32> = Map.new()
     let dirs: Vec<u32> = [match c.indexes.get_view(name) { .Some(x) => x.dir, .None => NONE } for name in q.names]
     for r in q.rows { if r.index != NONE && r.other == NONE { owners.insert(r.at, dirs[r.index.to_u64()]) } }
@@ -273,11 +329,15 @@ priv fn Queue.ranges(q: Queue, c: Catalog, frames: [(u64, u32)], safe: u64) -> V
         let last = spans.len()
         let to = if i + 1 < frames.len() { frames[i + 1].0 - HEAD } else { safe }
         if last > 0 && spans[last - 1].dir == n { spans[last - 1].to = to } else {
-            spans.push(Stretch { dir: n, from: if i == 0 { START } else { at - HEAD }, to })
+            spans.push(Stretch { dir: n, from: if i == 0 { start } else { at - HEAD }, to })
         }
     }
-    sic.text.arrange(mut spans, { a, b => if a.dir == b.dir { a.from.cmp(b.from) } else { a.dir.cmp(b.dir) } })
+    sort_stretches(mut spans)
     spans
+}
+
+priv fn sort_stretches(mut spans: Vec<Stretch>) {
+    sic.text.arrange(mut spans, { a, b => if a.dir == b.dir { a.from.cmp(b.from) } else { a.dir.cmp(b.dir) } })
 }
 
 priv fn owner_of(c: Catalog, record: [u8]) -> u32 {

@@ -111,7 +111,7 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 |---|---|
 | `VERSION` | how the files are written, as `sic` and a number. A start refuses a higher one than it knows, and changes nothing |
 | `log` | the tasks, batches and everything that isn't in an index, and how often a batch was begun in vain, see [log.blood](log.blood) and [ledger.blood](ledger.blood), and small commits of the indexes, see [commits.blood](commits.blood). It's written anew once more than half of it and 16 MB are over, or 256 KB after five seconds in which nothing came. |
-| `log.rows` | an optional copy of the catalog, task and batch rows, and places in the log, see [restart.blood](restart.blood). Removing it while the server is stopped only makes the next start read the log from the beginning |
+| `log.rows` | an optional copy of the catalog, task and batch rows, and places in the log, see [restart.blood](restart.blood). It may be removed while the server is stopped. Then the next start reads the log from the beginning |
 | `indexes/N` | an index each, see `sic.index`. Without the log it may lack its last commits |
 | `files/N` | the documents of a task that isn't done, packed above 1 MiB if received compressed or if JSON lines arrived while another upload waited |
 | `models` | what `huggingFace` embedders run |
@@ -142,12 +142,18 @@ index is only ever removed because a log with all of this says that it was delet
 or is an old copy, is refused too. What was cut behind that, or without `attempt`, can't be told from what never
 was. An index that lost its manifest or folder fails by itself: every request and task for it, until it's deleted.
 
-For many small indexes, a stop with no open tasks can read the safe part of the log and leave `log.rows`. It costs
-a read at the stop and no sync. The next start uses it only if the log ends with a record for those exact bytes,
-the mark of this log and the safe point in `attempt`. Otherwise it reads the whole log as usual. With the copy,
-records shared by indexes are checked at the start. Each index checks its own records before opening, and a
-request for task or batch details checks the frame it reads. A damaged frame gives the same file and byte as at a
-start without the copy. If more than 512 KiB would wait for any one index, the stop leaves no new copy.
+For many small indexes, the thread that notes the length also reads newly synced batches and appends their rows
+to `log.rows`. Once the log has reached 4 MiB, it does so after another 16 MiB or 256 tasks, whichever comes
+first, and in the first pause. No task waits for it and the server can stop in the middle. The last two places to start replay
+are in `attempt`, each with the mark of the log, the hash of the last frame and the hash of the rows so far.
+A start checks the log first, then the rows. If the newest piece was torn, it tries the one before. Otherwise,
+without matching rows, it reads the whole log. A rewrite clears these places before it replaces the log.
+After a swap, a deletion, a change of counts alone or a correction to a batch, no more pieces are saved until
+the next rewrite. A start replays that part of the log as usual.
+
+Records shared by indexes are checked at startup. Each index checks its own records before opening, and a request
+for task or batch details checks the frame it reads. A damaged frame gives the same file and byte as at a start
+without the copy. A piece with more than 512 KiB to check for one index stays in the log alone.
 
 When a sync fails, the system may drop what it was to write and call the next sync a success. So nothing is synced twice:
 what wasn't safe yet is written again first, the log from memory, and the small commits of an index from the log. If that
