@@ -3,6 +3,9 @@ only the points that weren't there for the one before, of the others all. A poin
 
 ## What's new
 
+- Searches in a collection that changes are far cheaper since 0.1.0-nightly.38, as sic no longer counts a word's records one by one once any were deleted. Among made-up records three words need 4.0 million processor instructions instead of 18.7, a misspelled one among them 3.0 instead of 19.4 and a title 2.9 instead of 29.6. That's also less than with 0.1.0-nightly.36. The answers are the same.
+- A server with many indexes is back sooner after it was killed since 0.1.0-nightly.38: with 10,000 shops of 1,000 products it answers 16 ms after the start instead of 379 if something had changed before, and 17 ms instead of 193 right after a new setting in each. Meilisearch takes 30 and 29 ms.
+- Stopping such a server takes 5 ms right after loading it since 0.1.0-nightly.38 instead of 1,006, 6 ms after a new setting in each shop instead of 401, and 3 ms otherwise instead of 393.
 - Searches of several words find better answers since 0.1.0-nightly.37. Those with every word still come first, and when they don't fill the page, or the question is long, the others come by relevance: how rare the words are and how often a document has them. On twelve public sets of judged questions that's 46.4 points of nDCG@10 on average, against 44.0 for Elasticsearch's default search and 21.1 for Meilisearch's order. `--search-mode=meilisearch` brings back Meilisearch's exact order: 1,174 of its own 1,180 tests pass that way.
 - Searches need 2% fewer processor instructions together since 0.1.0-nightly.37 among 10.3 million papers, although they also look for better answers (560 searches): titles 28%, common words 10% and misspelled ones 9% fewer. With nothing in memory a search reads 25.7 MB on average instead of 27.3.
 - Long titles that are nearly the same are told apart without reading each one since 0.1.0-nightly.37: a small table of the short fields does most of that work.
@@ -245,6 +248,7 @@ only the points that weren't there for the one before, of the others all. A poin
 
 ## What got slower
 
+- With 2,048 shops the server keeps 1.3 MiB more in memory after changes since 0.1.0-nightly.38.
 - Short searches that few documents answer in full can cost more since 0.1.0-nightly.37, as sic looks for the next best: among 10.3 million papers those with a narrow filter need about 11% more processor instructions, those with `distinct` 6%, and single ones up to five times as many, such as rare words before a last word like `de` or `L`.
 - In small collections where few records hold every word, that shows most since 0.1.0-nightly.37: among made-up records three words need 18.7 million processor instructions instead of 4.5, and a misspelled one among them 19.4 instead of 3.5. Among 10.3 million papers all 560 searches together need fewer, see above.
 - Cold searches for a few words read 27.1 MB on average since 0.1.0-nightly.37 instead of 21.4 among 10.3 million papers, and those with counts wait for the disk 39 times instead of 31.
