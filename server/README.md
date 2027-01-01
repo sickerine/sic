@@ -126,12 +126,18 @@ With **one index in the snapshot**, each server can instead read its slice from 
   --slice-documents part1 --ignore-snapshot-if-db-exists
 ```
 
-Put one JSON object on each line, including in compressed files. Use only `.ndjson`, `.ndjson.gz` or `.ndjson.zst` files in the folder.
+For JSON use `.ndjson`, `.ndjson.gz` or `.ndjson.zst`. Put one object on each line, including in compressed files.
 The server reads them by filename (`0002.ndjson` before `0010.ndjson`), following links to regular files. Concatenated gzip members
 and zstd frames are allowed. Each zstd frame needs a window of at most 8 MiB. Keep the folder and its files outside the database
 and unchanged until the import ends. The server only reads them. Empty files, blank lines and unexpected entries stop the import.
 Each unpacked line may have up to 100,000,000 bytes, excluding LF or CRLF. A document larger than the batch budget gets
 a batch of its own. Put each object on its own line and leave out the surrounding array brackets.
+
+A trusted sorter can also write `.sicrun` files using the same settled sample index. The
+[run format](../index/slice_run.blood) lets the sorter pack each record before sorting. Use unique keys
+and keep each file within the slice batch budget (one quarter of indexing memory, at least 1 MiB and at most 512 MiB).
+Leave unsupported records as separate NDJSON files in the same filename order. The loader checks the snapshot,
+model and checksum before using a run. It trusts the sorter to give the same values for indexing as for display.
 
 There are no upload tasks. The server answers once the whole slice is in. After an interruption, repeat the command to rebuild an
 incomplete slice. With `--ignore-snapshot-if-db-exists` an already published database opens as it is. Use a separate, new database

@@ -1,0 +1,245 @@
+namespace sic.index
+
+// A .sicrun is a trusted sorter's input to --slice-documents. All integers are
+// unsigned little endian. The 32-byte header is ASCII "SICRUN01", the last
+// eight bytes of the original index manifest, the latest document asset's
+// 64-bit hash and wyhash(rows, 0) as u64. No padding or footer. At least one row.
+//
+// A row is u32 total bytes including this length, u32 original JSON bytes,
+// u32 packed record bytes, u16 key bytes, the ASCII key, the record produced
+// by sic.documents.Encoder with the snapshot model, a u16 count and that many
+// strictly increasing u16 top-level field numbers in snapshot order. Keys
+// must be unique in a slice. The rest of the row describes fields in the
+// record's depth-first order. Each item starts with the snapshot field u16.
+// 65535 instead introduces a new unselected nested name (u16 length, UTF-8).
+// Otherwise one byte gives search (8), column (16) and a kind in the low bits.
+// 0 null, 1 UTF-8 (u32 length then bytes), 2 binary64, 3 true, 4 ignored null
+// in an array, 5 false. Only text and null can be searched. Omit unused fields.
+// Use ordinary NDJSON for unsupported records. Checks detect damage in transit.
+// As for a snapshot, the producer is responsible for correspondence between
+// packed records, keys and their search and filter values.
+
+priv fn wrong_run() -> Error {
+    Error { code: "invalid_store_file", message: "Damaged slice run or unsupported run format." }
+}
+
+fn Manifest.run_model(m: Manifest) -> Option<u64> {
+    if m.settings.embedders != "{}" || m.primary.is_none() { return .None }
+    let model = m.latest_model()
+    for a in m.assets { if a.id == model && a.is_model() { return .Some(a.hash) } }
+    .None
+}
+
+/// The snapshot model and encoding tables shared by all workers of one sorter.
+pub struct SliceProjector {
+    priv info: Manifest
+    priv model: Vec<u8>
+    priv prepared: sic.documents.Prepared
+    priv symbols: sic.documents.Symbols
+    priv stamp: u64
+    priv sum: u64
+}
+
+/// One worker's buffers and field names for the rows it packs before sorting.
+pub struct SliceWriter {
+    priv info: Manifest
+    priv fields: Fields
+    priv capture: Extract
+    priv encoder: sic.documents.Encoder
+    priv doc: std.json.Doc
+    priv ids: Vec<u16> = []
+    priv stamp: u64
+}
+
+/// Returns None for a snapshot that needs the ordinary JSON loader.
+pub fn SliceProjector.open(dir: str) -> Option<SliceProjector> needs { std.sys.Fs } fails { Error } {
+    let (m, stamp) = Manifest.read_stamped(dir)?
+    let sum = m.run_model() ?? return .None
+    if m.names.is_empty() || m.names.len() > 65535 { return .None }
+    let path = asset_path(dir, m.latest_model())
+    let bytes: Vec<u8> = std.sys.Fs.read(path) catch { e => fail io(e) }
+    let prepared = sic.documents.Prepared.reopen(bytes, sum) catch { _ => fail damaged("seed model") }
+    let symbols = sic.documents.Symbols.new()
+    symbols.prepare(prepared.model(bytes) catch { _ => fail damaged("seed identity") }, 64 << 20)
+    .Some(SliceProjector { info: move m, model: move bytes, prepared, symbols: move symbols, stamp, sum })
+}
+
+/// Make a writer for one thread, leaving the model and its tables with the projector.
+pub fn SliceProjector.writer(p: SliceProjector) -> SliceWriter fails { Error } {
+    let fields = Fields.new(p.info.names)
+    let capture = Extract.new(p.info.settings)?
+    capture.fresh = true
+    capture.seed_names = p.info.names.len()
+    SliceWriter { info: p.info.clone(), fields: move fields, capture: move capture,
+        encoder: sic.documents.Encoder.new(), doc: std.json.Doc.new(), stamp: p.stamp }
+}
+
+/// Append a row without a header. On false the output is unchanged. Keep the
+/// original line for the ordinary loader in that case.
+pub fn SliceProjector.append(p: SliceProjector, mut w: SliceWriter, json: [u8], mut out: std.bytes.Bytes) -> bool {
+    if p.stamp != w.stamp || json.len() > std.u32.MAX.to_u64() || !std.bytes.is_valid_utf8(json) { return false }
+    let before = out.len()
+    try {
+        project_row(mut w.doc, mut w.fields, mut w.info, mut w.capture, mut w.ids,
+            mut w.encoder, p.prepared, p.model, p.symbols, json, mut out)?
+    } catch { _ => {
+        out.truncate(before)
+        return false
+    } }
+    true
+}
+
+/// Write one file from a nonempty sequence of sorted rows made with this snapshot.
+pub fn SliceProjector.run(p: SliceProjector, rows: [u8], mut out: std.bytes.Bytes) {
+    out.push_str("SICRUN01")
+    out.push_u64_le(p.stamp)
+    out.push_u64_le(p.sum)
+    out.push_u64_le(std.hash.wyhash(rows, 0))
+    out.push_bytes(rows)
+}
+
+priv fn project_row(mut doc: std.json.Doc, mut fields: Fields, mut info: Manifest, mut capture: Extract,
+    mut ids: Vec<u16>, mut encoder: sic.documents.Encoder, prepared: sic.documents.Prepared, model_bytes: Vec<u8>,
+    symbols: sic.documents.Symbols, json: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    parse_object(mut doc, json)?
+    if sic.documents.doubtful(json) { fail wrong_run() }
+    let key = info.key(doc.root())?
+    ids.clear()
+    let ordered = fields.numbered(mut info, doc.root()) { field => ids.push(field) }?
+    if !ordered {
+        let (sorted, order) = fields.object(info, doc.root(), false, "")?
+        if !order.is_empty() || sorted.len() != json.len() { fail damaged("projection reordered fields") }
+        parse_object(mut doc, sorted)?
+        ids.sort()
+    }
+    if ids.len() > 65535 { fail wrong_run() }
+    if !ids.is_empty() && ids[ids.len() - 1].to_u64() >= capture.seed_names { fail damaged("new top field") }
+    let start = out.len()
+    out.push_u32_le(0)
+    out.push_u32_le(json.len().to_u32())
+    out.push_u32_le(0)
+    out.push_u16_le(key.len().to_u16())
+    out.push_str(key)
+    let before = out.len()
+    let model = prepared.model(model_bytes) catch { _ => fail damaged("record model") }
+    encoder.encode(model, symbols, if ordered { json } else { doc.root().raw_bytes() }, mut out) catch { _ => fail damaged("prepack") }
+    let bytes = out.len() - before
+    out.put_u32_le(start + 8, bytes.to_u32())
+    out.push_u16_le(ids.len().to_u16())
+    for id in ids { out.push_u16_le(id) }
+    capture.atoms.clear()
+    capture.row(mut fields, mut info, 0, 0, key, doc.root(), [], ids)?
+    out.push_bytes(capture.atoms)
+    let total = out.len() - start
+    if total > std.u32.MAX.to_u64() { fail wrong_run() }
+    out.put_u32_le(start, total.to_u32())
+}
+
+fn Extract.atom(mut x: Extract, m: Manifest, field: u16, value: std.json.DocNode, direct: bool, look: bool) fails { Error } {
+    let i = field.to_u64()
+    let column = look && x.by_field[i].is_some()
+    let search = m.settings.priority(m.names[i]) != std.u64.MAX
+    if !column && !search { return }
+    if i >= x.seed_names { fail damaged("new selected field") }
+    x.atoms.push_u16_le(field)
+    let flags: u8 = (if search { 8 } else { 0 }) | (if column { 16 } else { 0 })
+    if value.is_null() { x.atoms.push_byte(flags | (if direct { 0 } else { 4 })) }
+    else if value.as_str_bytes() is .Some(text) {
+        if !direct && text.is_empty() { fail wrong_run() }
+        x.atoms.push_byte(flags | 1)
+        x.atoms.push_u32_le(text.len().to_u32())
+        x.atoms.push_bytes(text)
+    } else if !search && value.as_f64() is .Some(n) {
+        x.atoms.push_byte(flags | 2)
+        x.atoms.push_u64_le(n.to_bits())
+    } else if !search && value.as_bool() is .Some(b) {
+        x.atoms.push_byte(flags | (if b { 3 } else { 5 }))
+    } else { fail damaged("unexpected selected value") }
+}
+
+fn checked_run(bytes: [u8], stamp: u64, m: Manifest) fails { Error } {
+    if bytes.len() <= 32 || !bytes[0..8].eq(std.bytes.of_str("SICRUN01")) { fail wrong_run() }
+    if std.bytes.load_u64_le(bytes, 8) != stamp || m.run_model() != .Some(std.bytes.load_u64_le(bytes, 16)) {
+        fail Error { code: "invalid_store_file", message: "This slice run was made for a different snapshot or document model." }
+    }
+    if std.bytes.load_u64_le(bytes, 24) != std.hash.wyhash(bytes[32..], 0) { fail wrong_run() }
+}
+
+// Validate the row boundary before handing any of it to a worker.
+fn run_key(bytes: [u8], at: u64) -> (str, u64) fails { Error } {
+    if at + 14 > bytes.len() { fail wrong_run() }
+    let end = at + std.bytes.load_u32_le(bytes, at).to_u64()
+    let start = at + 14 + std.bytes.load_u16_le(bytes, at + 12).to_u64()
+    let packed = std.bytes.load_u32_le(bytes, at + 8).to_u64()
+    if end > bytes.len() || packed == 0 || start + packed + 2 > end || std.bytes.load_u32_le(bytes, at + 4) == 0 { fail wrong_run() }
+    let key = std.text.from_utf8_lossy(bytes[at + 14..start])
+    if !valid_key(key) { fail wrong_run() }
+    (move key, end)
+}
+
+fn Extract.replay(mut x: Extract, mut fields: Fields, mut m: Manifest, local: u32, bytes: [u8], mut records: Records, encode: bool) fails { Error } {
+    let n = std.bytes.load_u32_le(bytes, 8).to_u64()
+    let start = 14 + std.bytes.load_u16_le(bytes, 12).to_u64()
+    if encode {
+        records.lengths.push(n.to_u32())
+        records.data.push_bytes(bytes[start..start + n])
+    }
+    let at = start + n
+    let tops = std.bytes.load_u16_le(bytes, at).to_u64()
+    at += 2
+    if tops == 0 || at + tops * 2 > bytes.len() { fail wrong_run() }
+    let next = 0u64
+    for _ in 0..tops {
+        let field = std.bytes.load_u16_le(bytes, at)
+        at += 2
+        if field.to_u64() < next || field.to_u64() >= m.names.len() || field == 65535 { fail wrong_run() }
+        next = field.to_u64() + 1
+        m.counts[field.to_u64()] += 1
+        let _ = x.looks_at(m, field)
+    }
+    while at < bytes.len() {
+        if at + 3 > bytes.len() { fail wrong_run() }
+        let field = std.bytes.load_u16_le(bytes, at)
+        at += 2
+        if field == 65535 {
+            if at + 2 > bytes.len() { fail wrong_run() }
+            let len = std.bytes.load_u16_le(bytes, at).to_u64()
+            at += 2
+            if at + len > bytes.len() { fail wrong_run() }
+            if !std.bytes.is_valid_utf8_range(bytes, at, at + len) { fail wrong_run() }
+            let name = std.text.from_utf8_lossy(bytes[at..at + len])
+            let _ = fields.id(mut m, name)?
+            at += len
+            continue
+        }
+        let flags = bytes[at]
+        let kind = flags & 7
+        at += 1
+        if field.to_u64() >= m.names.len() || flags < 8 || flags >= 32 || kind > 5 ||
+            (flags & 8 != 0 && kind != 0 && kind != 1 && kind != 4) { fail wrong_run() }
+        let len = 0u64
+        if kind == 1 {
+            if at + 4 > bytes.len() { fail wrong_run() }
+            len = std.bytes.load_u32_le(bytes, at).to_u64()
+            at += 4
+            if at + len > bytes.len() || !std.bytes.is_valid_utf8_range(bytes, at, at + len) { fail wrong_run() }
+        }
+        if flags & 16 != 0 {
+            let c = x.begin(m, field, local) ?? fail wrong_run()
+            if kind == 0 { x.columns[c].null() }
+            else if kind == 1 {
+                if len == 0 { x.columns[c].empty() }
+                else { x.columns[c].text(std.text.from_utf8_lossy(bytes[at..at + len])) }
+            } else if kind == 2 {
+                if at + 8 > bytes.len() { fail wrong_run() }
+                let value = std.f64.from_bits(std.bytes.load_u64_le(bytes, at))
+                if !value.is_finite() { fail wrong_run() }
+                x.columns[c].number(value)
+                at += 8
+            } else if kind == 3 || kind == 5 { x.columns[c].text(if kind == 3 { "true" } else { "false" }) }
+        }
+        if flags & 8 != 0 { x.inverted.projected(m, local, field, bytes[at..at + len], kind == 1) }
+        at += len
+    }
+    x.inverted.end_row()
+}
