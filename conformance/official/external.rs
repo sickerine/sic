@@ -79,6 +79,11 @@ impl Process {
                 command.env_remove(name);
             }
         }
+        if let Ok(strategy) = std::env::var("SIC_MATCHING") {
+            if !strategy.is_empty() {
+                command.arg(strategy);
+            }
+        }
         // One at a time, or else another server would inherit our end of the pipe.
         static SPAWN: Mutex<()> = Mutex::new(());
         let mut child = {
