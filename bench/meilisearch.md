@@ -119,6 +119,18 @@ Runs that something else on the machine disturbed were done again, by themselves
 
 These are ordinary questions. Unusual ones can still be much slower than in Meilisearch: of 1,128 random searches with many features at once on a million records, 95 of 100 took at most 0.29 s, against 0.03 s in Meilisearch, and 1 ran into sic's limit of 1.5 s, with the right answer all the same. sic c2b819ed and Meilisearch 1.60.1, 2026-12-29, medians of five runs in turns on one core, files in memory.
 
+### 100,000 papers again, with nightly.27
+
+sic nightly.27 and Meilisearch 1.60.2, 30 December 2026, on 4 cores with 8 GB of memory, five pairs in turns, the same papers and script as the table above. The numbers are in [meilisearch_papers.json](meilisearch_papers.json).
+
+| 100,000 papers | Meilisearch | sic | sic is |
+|---|---:|---:|---:|
+| a typical search for 2 to 4 words | 3.57 ms | 1.32 ms | **2.7× faster** |
+| ready to search | 17.7 s | 2.1 s | **8.4× faster** |
+| processor time to load | 51.8 s | 6.2 s | **8.4× less** |
+| most memory while loading | 4,556 MB | 330 MB | **14× less** |
+| on disk | 1,609 MB | 58.8 MB | **27× smaller** |
+
 ## Values of a field
 
 <!-- facet_search -->
@@ -153,61 +165,83 @@ A dump of 1 million papers took sic 25 s, 0.4 GB of memory of its own and at mos
 
 ## Small shops
 
-sic nightly.26 and Meilisearch 1.60.2 searched the title, brand, colour and bullet points of [shop products](shop/README.md#data). They took turns for [five rounds on GitHub](https://github.com/sickerine/sic/actions/runs/52681198354) on 30 December 2026, between 04:44 and 04:57 UTC. Each server had three processors and the client had one. The replies compared in the first round matched.
+sic nightly.27 and Meilisearch 1.60.2 searched the title, brand, colour and bullet points of [shop products](shop/README.md#data). They took turns for [five rounds on GitHub](https://github.com/sickerine/sic/actions/runs/52708547250) on 30 December 2026. Each server had three processors and the client had one. Both were slower on that day's machines than in the round with nightly.26 the day before, so compare within a row.
 
 These times are in milliseconds for 100 questions sampled from what shoppers asked, with a typo added to some. Each question counts with its middle time over the five rounds.
 
 | products | Meilisearch, typical | sic, typical | Meilisearch, slow | sic, slow |
 |---|---:|---:|---:|---:|
-| 1,000 on x86-64 | 0.88 | **0.34** | 2.02 | **0.58** |
-| 10,000 on x86-64 | 1.39 | **0.51** | 3.32 | **1.00** |
-| 100,000 on x86-64 | 1.83 | **0.62** | 4.76 | **1.58** |
-| 1,000 on Arm64 | 0.65 | **0.25** | 1.63 | **0.41** |
-| 10,000 on Arm64 | 1.65 | **0.63** | 3.72 | **1.05** |
-| 100,000 on Arm64 | 2.47 | **0.88** | 6.29 | **2.15** |
+| 1,000 on x86-64 | 1.15 | **0.47** | 2.70 | **0.67** |
+| 10,000 on x86-64 | 1.78 | **0.60** | 4.32 | **1.07** |
+| 100,000 on x86-64 | 2.34 | **0.80** | 6.25 | **1.95** |
+| 1,000 on Arm64 | 1.11 | **0.43** | 2.37 | **0.61** |
+| 10,000 on Arm64 | 1.62 | **0.61** | 3.69 | **1.01** |
+| 100,000 on Arm64 | 2.51 | **0.92** | 6.45 | **2.19** |
 
 **How often sic was slower.** We also timed 1,160 searches separately, including common words, short beginnings, filters and sorting. Each server answered each search seven times in a row. We counted every search where sic's middle time was longer, even by less than 5%. The same words can occur more than once.
 
 | products | slower on x86-64 | slower on Arm64 |
 |---|---:|---:|
-| 1,000 | 36 | 50 |
-| 10,000 | 80 | 68 |
-| 100,000 | 268 | 276 |
+| 1,000 | 18 | 17 |
+| 10,000 | 76 | 69 |
+| 100,000 | 262 | 272 |
 
 <details>
 <summary>Two letters, common words, loading and changing a price</summary>
 
-For the 60 most common two-letter beginnings of words in titles, sic usually answered faster. At 100,000 products its slow searches took more than twice as long on both machines. Times in milliseconds from the five rounds.
+For the 60 most common two-letter beginnings of words in titles, sic usually answered faster. At 100,000 products its slow searches took 2.5 times as long on both machines. Times in milliseconds from the five rounds.
 
 | products | Meilisearch, typical | sic, typical | Meilisearch, slow | sic, slow |
 |---|---:|---:|---:|---:|
-| 1,000 on x86-64 | 0.94 | **0.60** | 1.18 | 1.36 |
-| 10,000 on x86-64 | 0.82 | **0.51** | 0.99 | **0.96** |
-| 100,000 on x86-64 | 0.65 | **0.60** | 0.70 | 1.86 |
-| 1,000 on Arm64 | 0.68 | **0.46** | 0.90 | 1.04 |
-| 10,000 on Arm64 | 1.05 | **0.66** | 1.20 | **1.24** |
-| 100,000 on Arm64 | 1.00 | **0.91** | 1.06 | 2.75 |
+| 1,000 on x86-64 | 1.19 | **0.52** | 1.52 | **0.81** |
+| 10,000 on x86-64 | 1.08 | **0.65** | 1.25 | **1.23** |
+| 100,000 on x86-64 | 0.89 | **0.79** | 0.96 | 2.39 |
+| 1,000 on Arm64 | 1.11 | **0.50** | 1.41 | **0.76** |
+| 10,000 on Arm64 | 1.02 | **0.64** | 1.19 | **1.13** |
+| 100,000 on Arm64 | 1.01 | **0.96** | 1.08 | 2.72 |
 
 Slow searches with a common word, in milliseconds. All words had to match. In the second pair the cheapest products came first. At 100,000 products sic also fell behind on slow phrase searches and while typing.
 
 | products | Meilisearch | sic | Meilisearch, sorted | sic, sorted |
 |---|---:|---:|---:|---:|
-| 1,000 on x86-64 | 1.49 | **0.81** | 2.54 | **1.72** |
-| 10,000 on x86-64 | 1.47 | 1.80 | 2.38 | **2.25** |
-| 100,000 on x86-64 | 1.99 | 2.67 | 2.94 | 3.30 |
-| 1,000 on Arm64 | 1.13 | **0.61** | 2.11 | **1.16** |
-| 10,000 on Arm64 | 1.72 | 2.24 | 2.76 | 3.09 |
-| 100,000 on Arm64 | 2.53 | 3.90 | 3.92 | 5.33 |
+| 1,000 on x86-64 | 1.90 | **0.91** | 3.51 | **1.64** |
+| 10,000 on x86-64 | 1.95 | 2.20 | 3.21 | **2.32** |
+| 100,000 on x86-64 | 2.59 | 3.47 | 4.08 | **4.26** |
+| 1,000 on Arm64 | 1.75 | **0.82** | 3.08 | **1.91** |
+| 10,000 on Arm64 | 1.71 | 2.20 | 2.67 | 2.90 |
+| 100,000 on Arm64 | 2.56 | 3.82 | 4.05 | 6.15 |
 
 Time to load all products in seconds and typical time until a search shows a new price in milliseconds.
 
 | products | Meilisearch, load | sic, load | Meilisearch, price | sic, price |
 |---|---:|---:|---:|---:|
-| 1,000 on x86-64 | 0.77 | **0.07** | 10.9 | **1.37** |
-| 10,000 on x86-64 | 5.36 | **0.39** | 30.1 | **1.26** |
-| 100,000 on x86-64 | 47.1 | **2.91** | 93.3 | **1.07** |
-| 1,000 on Arm64 | 0.69 | **0.06** | 7.26 | **0.75** |
-| 10,000 on Arm64 | 7.74 | **0.57** | 34.3 | **1.75** |
-| 100,000 on Arm64 | 64.3 | **3.38** | 105 | **1.44** |
+| 1,000 on x86-64 | 1.06 | **0.09** | 14.1 | **1.48** |
+| 10,000 on x86-64 | 7.72 | **0.52** | 48.5 | **1.58** |
+| 100,000 on x86-64 | 62.4 | **3.48** | 130 | **1.35** |
+| 1,000 on Arm64 | 0.97 | **0.09** | 12.4 | **1.61** |
+| 10,000 on Arm64 | 7.40 | **0.59** | 33.9 | **1.72** |
+| 100,000 on Arm64 | 67.1 | **3.79** | 112 | **1.66** |
 
 </details>
+
+## Ten thousand shops in one server
+
+10,000 indexes in one server, each a shop of 1,000 short products. sic nightly.33 and Meilisearch 1.60.2 on [one of GitHub's machines](https://github.com/sickerine/sic/actions/runs/53010493611) with four processors, 31 December 2026. Both took everything: neither ran out of open files, mappings, memory or disk.
+
+| 10,000 shops | Meilisearch | sic | sic is |
+|---|---:|---:|---:|
+| the first search in a shop after a start | 1.27 ms | 0.67 ms | **1.9× faster** |
+| the same search again | 0.93 ms | 0.39 ms | **2.4× faster** |
+| on disk, a shop | 831 KiB | 545 KiB | **1.5× smaller** |
+| start until it answers | 31 ms | 1,150 ms | 37× slower |
+| new displayed fields, shop by shop | 41 s | 247 s | 6.0× slower |
+
+A search asks for one word and returns 20 whole products, in every shop once, in shuffled order, the middle of all. The last row changes one setting in each shop with 100 products, one after the other, each waiting for the one before. sic read its whole log again at a start.
+
+nightly.34 and nightly.35 went after the two losses, measured sic against sic on GitHub, with 10,000 shops of 100 products. Meilisearch wasn't measured again.
+
+| 10,000 shops of 100 products | before | after |
+|---|---:|---:|
+| new settings for 400 shops, then 400 new shops | 11.9 s <sub>nightly.33</sub> | 3.6 s <sub>nightly.34</sub> |
+| new displayed fields for all shops | 14.9 s <sub>nightly.34</sub> | 4.0 s <sub>nightly.35</sub> |
+| start until it answers | 49.5 ms <sub>nightly.34</sub> | 24.0 ms <sub>nightly.35</sub> |
