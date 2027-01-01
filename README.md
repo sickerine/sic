@@ -23,14 +23,16 @@ A search engine written from scratch in [Blood](https://github.com/anomalyco/blo
 | most memory while loading | **14× less** | **2.1× less** |
 | on disk | **27× smaller** | **2.7× smaller** |
 | *paper pages a second, 64 clients* <sub>nightly.31</sub> | *1 million* | *1 million* |
-| 20 papers by ID | **2.9× more** | **4.5× more** |
 | a paper, 20 others by ID and 20 similar | **3.2× more** | **1.1× more** |
 | the same with nothing in memory | **1.3× more** | **3.6× more** |
 | 20 similar papers | **3.2× more** | 1.4× fewer |
-| a paper by its ID <sub>nightly.36</sub> | **1.6× more** | – |
-| a paper by its ID, nothing in memory | **1.7× more** | 1.4× fewer |
+| *papers by ID, 64 clients* <sub>nightly.36</sub> | *1 million short* | *2.1 million whole* |
+| a paper by its ID | **1.6× more** | **3.3× more** |
+| the same with nothing in memory | – | 1.3× fewer |
+| 20 papers by ID | – | **19× more** |
+| the same with nothing in memory | – | **2.9× more** |
 
-<sub>The sic of each part stands in its first row. [Titles](bench/load.md): Meilisearch 1.60.2 and Elasticsearch 9.5.5. [Shops](bench/meilisearch.md#small-shops): Meilisearch 1.60.2, typical times. Papers: Meilisearch 1.60.2 ([numbers](bench/meilisearch.md#100000-papers-again-with-nightly27)), Elasticsearch 9.5.5 ([numbers](bench/elasticsearch.md#five-runs-in-turns)). Paper pages: Meilisearch 1.60.2 and Elasticsearch 9.5.5, the others tuned to find 95% of the similar papers, where sic finds 99.8% ([numbers](bench/pages.md)). A paper by its ID: Meilisearch 1.60.2 only, as Elasticsearch hasn't been asked with nightly.36 yet ([numbers](bench/pages.md#a-paper-by-its-id-again)).</sub>
+<sub>The sic of each part stands in its first row. [Titles](bench/load.md): Meilisearch 1.60.2 and Elasticsearch 9.5.5. [Shops](bench/meilisearch.md#small-shops): Meilisearch 1.60.2, typical times. Papers: Meilisearch 1.60.2 ([numbers](bench/meilisearch.md#100000-papers-again-with-nightly27)), Elasticsearch 9.5.5 ([numbers](bench/elasticsearch.md#five-runs-in-turns)). Paper pages: Meilisearch 1.60.2 and Elasticsearch 9.5.5, the others tuned to find 95% of the similar papers, where sic finds 99.8% ([numbers](bench/pages.md)). Papers by ID: Elasticsearch 9.5.5 with its default store on another collection, 2,060,949 whole records of 9 KB ([numbers](bench/pages.md#2060949-papers)). Meilisearch only on the million short records of 519 bytes, as its store of whole ones needs more disk than we had ([numbers](bench/pages.md#a-paper-by-its-id-again)).</sub>
 <!-- end -->
 
 - **The same answers.** nightly.36 passes 1,174 of Meilisearch's own 1,180 tests and 1,763 of the 1,765 of its JavaScript SDK. In 54,000 ordinary searches every document, order, score and total was the same. [All results](conformance/README.md#results)

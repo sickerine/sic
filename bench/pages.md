@@ -3,11 +3,9 @@
 A crawler asks for a paper that the site hasn't cached. We time the whole record by ID, a list of references by ID, the 20 most similar papers and a page that needs all three. The page waits for the record and then asks for the two lists in parallel. Its time ends with the last byte of the last reply. Every part of a page uses the same collection.
 
 <!-- pages -->
-sic nightly.31, Elasticsearch 9.5.5 and Meilisearch 1.60.2.
-
-2026-12-31 06:21 to 2026-12-31 08:25 UTC. Five rounds in turns.
-
 ## 1,000,000 papers
+
+sic nightly.31, Elasticsearch 9.5.5 and Meilisearch 1.60.2, 2026-12-31 06:21 to 2026-12-31 08:25 UTC. Five rounds in turns.
 
 Each engine had 12 logical CPUs and 12 GiB including files. Clients used 4 other logical CPUs.
 
@@ -540,6 +538,171 @@ Then 1,000,000 papers drawn at random from all of them, 632,221 different ones, 
 | 256 | p95 ms | 0.392 | 0.846 |
 | 256 | CPU ms | 0.014 | 0.022 |
 | 256 | MiB | 1,872 | 8,609 |
+
+</details>
+
+## 2,060,949 papers
+
+sic nightly.36 and Elasticsearch 9.5.5, 2027-01-01 09:19 to 2027-01-01 09:41 UTC. Five rounds in turns.
+
+Meilisearch not run: it needs more disk than we had. Its million-paper store used 8.93 GB.
+
+Each engine had 12 logical CPUs and 12 GiB including files. Clients used 4 other logical CPUs.
+
+### Loading
+
+| Whole records | sic | Elasticsearch | Elasticsearch, best_compression |
+|---|---:|---:|---:|
+| all can be searched | 68 s | 68 s | 55 s |
+| merging is done | 76 s | 103 s | 57 s |
+| processor time | 159 s | 264 s | 235 s |
+| most memory besides files | 0.5 GB | 2.7 GB | 2.8 GB |
+| most on disk | 2.2 GB | 25.6 GB | 12.9 GB |
+| on disk | 1.1 GB | 8.8 GB | 7.3 GB |
+| on disk when asked, merged | 1.1 GB | 6.0 GB | 2.7 GB |
+| the server waited for us, at most | 33 s | 0 s | 0 s |
+
+### The whole record
+
+| Clients | Warm | sic | Elasticsearch | Elasticsearch, best_compression |
+|---|---:|---:|---:|---:|
+| 1 | pages/s | 11,908 | 3,748 | 2,842 |
+| 16 | pages/s | 388,509 | 58,090 | 38,634 |
+| 64 | pages/s | 453,411 | 138,958 | 75,509 |
+| 256 | pages/s | 451,800 | 152,989 | 79,284 |
+
+<details>
+<summary>Time, memory and reply size</summary>
+
+| Clients | Measure | sic | Elasticsearch | Elasticsearch, best_compression |
+|---|---:|---:|---:|---:|
+| 1 | typical ms | 0.077 | 0.259 | 0.342 |
+| 1 | p95 ms | 0.132 | 0.333 | 0.434 |
+| 1 | CPU ms | 0.056 | 0.311 | 0.407 |
+| 1 | MiB | 1,076 | 8,229 | 5,160 |
+| 1 | bytes | 9,029 | 9,029 | 9,029 |
+| 16 | typical ms | 0.033 | 0.253 | 0.382 |
+| 16 | p95 ms | 0.087 | 0.419 | 0.640 |
+| 16 | CPU ms | 0.030 | 0.164 | 0.261 |
+| 16 | MiB | 1,076 | 8,229 | 5,160 |
+| 16 | bytes | 9,029 | 9,029 | 9,029 |
+| 64 | typical ms | 0.130 | 0.368 | 0.558 |
+| 64 | p95 ms | 0.204 | 0.868 | 2.44 |
+| 64 | CPU ms | 0.026 | 0.079 | 0.153 |
+| 64 | MiB | 1,077 | 8,246 | 5,179 |
+| 64 | bytes | 9,029 | 9,029 | 9,029 |
+| 256 | typical ms | 0.537 | 1.37 | 2.68 |
+| 256 | p95 ms | 0.754 | 3.39 | 7.08 |
+| 256 | CPU ms | 0.026 | 0.071 | 0.145 |
+| 256 | MiB | 1,080 | 8,251 | 5,183 |
+| 256 | bytes | 9,029 | 9,029 | 9,029 |
+
+</details>
+
+| Clients | Cold | sic | Elasticsearch | Elasticsearch, best_compression |
+|---|---:|---:|---:|---:|
+| 1 | pages/s | 1,436 | 230 | 214 |
+| 16 | pages/s | 9,781 | 3,602 | 3,348 |
+| 64 | pages/s | 3,442 | 4,578 | 4,570 |
+| 256 | pages/s | 4,686 | 3,721 | 3,444 |
+
+<details>
+<summary>Time, memory and reply size</summary>
+
+| Clients | Measure | sic | Elasticsearch | Elasticsearch, best_compression |
+|---|---:|---:|---:|---:|
+| 1 | typical ms | 0.597 | 4.30 | 4.58 |
+| 1 | p95 ms | 0.832 | 5.07 | 5.36 |
+| 1 | CPU ms | 0.254 | 1.88 | 1.91 |
+| 1 | MiB | 47.2 | 2,528 | 2,540 |
+| 1 | bytes | 9,211 | 9,211 | 9,211 |
+| 16 | typical ms | 1.22 | 3.84 | 4.29 |
+| 16 | p95 ms | 1.57 | 4.35 | 4.72 |
+| 16 | CPU ms | 0.451 | 1.95 | 1.91 |
+| 16 | MiB | 47.3 | 2,544 | 2,559 |
+| 16 | bytes | 9,409 | 9,409 | 9,409 |
+| 64 | typical ms | 1.98 | 7.45 | 8.34 |
+| 64 | p95 ms | 2.94 | 8.58 | 9.18 |
+| 64 | CPU ms | 0.273 | 1.25 | 1.36 |
+| 64 | MiB | 49.9 | 2,560 | 2,573 |
+| 64 | bytes | 9,021 | 9,021 | 9,021 |
+| 256 | typical ms | 5.09 | 17.9 | 22.9 |
+| 256 | p95 ms | 8.33 | 21.0 | 25.0 |
+| 256 | CPU ms | 0.219 | 1.26 | 1.53 |
+| 256 | MiB | 60.4 | 2,576 | 2,622 |
+| 256 | bytes | 8,909 | 8,909 | 8,909 |
+
+</details>
+
+### 20 papers by ID
+
+| Clients | Warm | sic | Elasticsearch | Elasticsearch, best_compression |
+|---|---:|---:|---:|---:|
+| 1 | pages/s | 7,994 | 956 | 395 |
+| 16 | pages/s | 183,154 | 8,874 | 4,130 |
+| 64 | pages/s | 184,058 | 9,852 | 4,396 |
+| 256 | pages/s | 181,448 | 9,757 | 4,380 |
+
+<details>
+<summary>Time, memory and reply size</summary>
+
+| Clients | Measure | sic | Elasticsearch | Elasticsearch, best_compression |
+|---|---:|---:|---:|---:|
+| 1 | typical ms | 0.118 | 0.967 | 2.39 |
+| 1 | p95 ms | 0.169 | 1.39 | 3.21 |
+| 1 | CPU ms | 0.097 | 1.03 | 2.52 |
+| 1 | MiB | 1,077 | 8,253 | 5,191 |
+| 1 | bytes | 2,524 | 4,676 | 4,676 |
+| 16 | typical ms | 0.077 | 1.54 | 3.41 |
+| 16 | p95 ms | 0.148 | 3.21 | 6.50 |
+| 16 | CPU ms | 0.064 | 1.21 | 2.79 |
+| 16 | MiB | 1,078 | 8,253 | 5,191 |
+| 16 | bytes | 2,524 | 4,676 | 4,676 |
+| 64 | typical ms | 0.311 | 5.66 | 13.3 |
+| 64 | p95 ms | 0.544 | 11.8 | 23.2 |
+| 64 | CPU ms | 0.063 | 1.11 | 2.68 |
+| 64 | MiB | 1,078 | 8,253 | 5,191 |
+| 64 | bytes | 2,524 | 4,676 | 4,676 |
+| 256 | typical ms | 1.36 | 25.7 | 56.8 |
+| 256 | p95 ms | 1.84 | 32.1 | 68.2 |
+| 256 | CPU ms | 0.063 | 1.11 | 2.69 |
+| 256 | MiB | 1,080 | 8,263 | 5,193 |
+| 256 | bytes | 2,524 | 4,676 | 4,676 |
+
+</details>
+
+| Clients | Cold | sic | Elasticsearch | Elasticsearch, best_compression |
+|---|---:|---:|---:|---:|
+| 1 | pages/s | 659 | 29.1 | 27.1 |
+| 16 | pages/s | 2,979 | 771 | 578 |
+| 64 | pages/s | 2,788 | 971 | 680 |
+| 256 | pages/s | 3,541 | 1,099 | 817 |
+
+<details>
+<summary>Time, memory and reply size</summary>
+
+| Clients | Measure | sic | Elasticsearch | Elasticsearch, best_compression |
+|---|---:|---:|---:|---:|
+| 1 | typical ms | 1.35 | 34.1 | 36.4 |
+| 1 | p95 ms | 1.92 | 36.7 | 40.4 |
+| 1 | CPU ms | 0.696 | 6.73 | 8.68 |
+| 1 | MiB | 49.8 | 2,569 | 2,596 |
+| 1 | bytes | 2,506 | 4,658 | 4,658 |
+| 16 | typical ms | 4.31 | 19.6 | 26.1 |
+| 16 | p95 ms | 5.02 | 20.9 | 27.5 |
+| 16 | CPU ms | 1.48 | 5.20 | 8.41 |
+| 16 | MiB | 59.0 | 2,591 | 2,641 |
+| 16 | bytes | 2,508 | 4,662 | 4,662 |
+| 64 | typical ms | 8.39 | 46.8 | 69.1 |
+| 64 | p95 ms | 12.1 | 56.6 | 83.3 |
+| 64 | CPU ms | 0.989 | 4.61 | 7.76 |
+| 64 | MiB | 87.5 | 2,616 | 2,742 |
+| 64 | bytes | 2,508 | 4,660 | 4,660 |
+| 256 | typical ms | 19.9 | 179 | 262 |
+| 256 | p95 ms | 31.8 | 182 | 266 |
+| 256 | CPU ms | 0.806 | 4.11 | 7.22 |
+| 256 | MiB | 178 | 2,704 | 3,100 |
+| 256 | bytes | 2,514 | 4,666 | 4,666 |
 
 </details>
 <!-- end -->

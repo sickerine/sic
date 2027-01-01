@@ -11,7 +11,7 @@ Use an empty WORK for each collection. ENGINE is sic, meilisearch or elasticsear
 SIC and MEILISEARCH name executables, ENGINES the folder from engines/setup.sh.
 MEMORY (bytes) includes the file cache. crawl.c is the client. Requires cgroup v2, a C compiler, numpy and orjson.
 """
-import argparse, concurrent.futures, datetime, hashlib, http.client, io, math, os, random, signal, statistics, struct, subprocess, sys, tempfile, time
+import argparse, concurrent.futures, datetime, hashlib, http.client, io, math, os, random, signal, statistics, struct, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 import numpy as np
 import orjson
@@ -338,8 +338,52 @@ def server(a):
     return side
 
 
+class Watch:
+    """The most a store holds on the disk while it's loaded, looked at twice a second."""
+
+    def __init__(self, folder):
+        self.folder, self.most, self.over = folder, 0, threading.Event()
+        self.thread = threading.Thread(target=self.follow, daemon=True)
+        self.thread.start()
+
+    def size(self):
+        total = 0
+        for path, _, names in os.walk(self.folder):
+            for name in names:
+                try:
+                    total += os.stat(os.path.join(path, name)).st_blocks * 512
+                except FileNotFoundError:
+                    pass  # merged meanwhile
+        return total
+
+    def follow(self):
+        while not self.over.wait(.5):
+            self.most = max(self.most, self.size())
+
+    def end(self):
+        self.over.set()
+        self.thread.join()
+        return max(self.most, self.size())
+
+
+def merged(side):
+    """Waits until Elasticsearch has no merge left, and returns when that was."""
+    quiet = None
+    while True:
+        node, = side.http.ask("GET", "/_nodes/stats/indices/merge")["nodes"].values()
+        if node["indices"]["merges"]["current"]:
+            quiet = None
+        elif quiet is None:
+            quiet = now()
+        elif now() - quiet > 3:
+            return quiet
+        time.sleep(.2)
+
+
 def load(a, side, source, info):
-    ask = side.http.ask
+    ask, group = side.http.ask, side.group
+    watch, started, cpu, starved = Watch(side.data), datetime.datetime.now(datetime.timezone.utc).isoformat(), group.cpu(), 0
+    began = now()
     if a.es:
         year = info["fields"][-1]
         properties = {"title": {"type": "text"}, "text" if year == "year" else "abstract": {"type": "text"}, year: {"type": "integer"}}
@@ -348,7 +392,7 @@ def load(a, side, source, info):
             if a.hnsw:
                 properties["v"]["index_options"] = {"type": "hnsw", "m": 32, "ef_construction": 200}
         ask("PUT", "/docs", {"settings": {"number_of_shards": 1, "number_of_replicas": 0, "refresh_interval": "-1",
-                                          "codec": "best_compression" if a.compressed else "default"},
+                                          "translog.durability": "async", "merge.scheduler.auto_throttle": False, "codec": "best_compression" if a.compressed else "default"},
                              "mappings": {"dynamic": False, "properties": properties}})
     else:
         side.wait(ask("POST", "/indexes", {"uid": "docs", "primaryKey": "id"}))
@@ -365,24 +409,45 @@ def load(a, side, source, info):
             if reply["errors"]:
                 raise ValueError(str(reply)[:500])
         else:
-            side.wait(ask("POST", INDEX + "/documents", batch, "application/x-ndjson"))
+            return ask("POST", INDEX + "/documents", batch, "application/x-ndjson")
 
     if info["vectors"]:
         vectors = np.memmap(source["vectors"], "<f2", "r", shape=(info["count"], WIDTH))
-    # Elasticsearch indexes each request with one thread, the others take a batch with all of theirs.
-    pool, waiting, size = concurrent.futures.ThreadPoolExecutor(8), set(), (8 if a.es else 64) << 20
+    # Elasticsearch indexes each request with one thread and gets eight at a time. The others take a batch with all of theirs, and the
+    # next one is there when they're done.
+    pool, waiting, tasks, size = concurrent.futures.ThreadPoolExecutor(8), set(), [], (8 if a.es else 64 if info["vectors"] else 256) << 20
 
     def later(batch):
-        nonlocal waiting
+        """`starved` is at most how long the server had nothing to do because we weren't quick enough."""
+        nonlocal waiting, starved
         if not a.es:
-            return send(batch)
+            if tasks and ask("GET", f"/tasks/{tasks[-1]['taskUid']}")["status"] not in ("enqueued", "processing"):
+                starved += now() - made
+            tasks.append(send(batch))
+            if len(tasks) > 1:
+                side.wait(tasks.pop(0))
+            return
+        if waiting and all(one.done() for one in waiting):
+            starved += now() - made
         done, waiting = concurrent.futures.wait(waiting, return_when="FIRST_COMPLETED") if len(waiting) >= 8 else ((), waiting)
         for one in done:
             one.result()
         waiting.add(pool.submit(send, batch))
 
-    batch = bytearray()
+    batch, made = bytearray(), now()
     for i, line in enumerate(records(source["files"])):
+        if not info["vectors"]:
+            # The record as it is in the file, which begins with its ID.
+            if a.es:
+                if line[:7] != b'{"id":"':
+                    raise ValueError("a record that doesn't begin with its ID")
+                batch += b'{"index":{"_id":"' + line[7:line.index(b'"', 7)] + b'"}}\n'
+            batch += line
+            if len(batch) >= size:
+                later(bytes(batch))
+                batch.clear()
+                made = now()
+            continue
         doc = orjson.loads(line)
         if info["vectors"]:
             row = int(doc["id"]) if info["fields"][-1] == "year" else i
@@ -394,16 +459,26 @@ def load(a, side, source, info):
         if len(batch) >= size:
             later(bytes(batch))
             batch.clear()
+            made = now()
     if batch:
         later(bytes(batch))
     for one in waiting:
         one.result()
+    for task in tasks:
+        side.wait(task)
     if a.es:
         side.refresh()
+    searchable = now()
+    settled = merged(side) if a.es else side.settle() if a.engine == "sic" else searchable
+    row = dict(engine=a.engine + ("-hnsw" if a.hnsw else "-compressed" if a.compressed else ""), version=side.version, count=info["count"], began=started,
+               utc=datetime.datetime.now(datetime.timezone.utc).isoformat(), searchable=searchable - began, settled=settled - began, starved=starved,
+               cpu=group.cpu() - cpu, memory=group.peak, most_disk=watch.end(), disk=watch.size(), budget=machine.MEMORY, server_threads=len(a.server))
+    if a.es:
         ask("POST", "/docs/_flush?force=true&wait_if_ongoing=true")  # or its log of writes, up to 10 GB, stays while it merges
-        side.settle()  # one segment
-    elif a.engine == "sic":
-        side.settle()
+        side.settle()  # one segment, which the race asks. The load is over before.
+        row["one_segment_disk"] = watch.size()
+    print(orjson.dumps(row).decode(), flush=True)
+    save(a.work / f"load-{row['engine']}.json", row)
 
 
 def cutoff(a):
@@ -420,7 +495,8 @@ def ready(a, side, info):
         ask("PUT", "/docs/_settings", settings)
         side.refresh()
         parts = ask("GET", "/_cat/segments/docs?format=json&h=segment,docs.count,size")
-        print("segments", len(parts), "codec", ask("GET", "/docs/_settings?include_defaults=true&flat_settings=true")["docs"]["defaults"].get("index.codec"), flush=True)
+        index = ask("GET", "/docs/_settings?include_defaults=true&flat_settings=true")["docs"]  # a codec that was asked for is among the settings, not the defaults
+        print("segments", len(parts), "codec", index["settings"].get("index.codec") or index["defaults"].get("index.codec"), flush=True)
         count = ask("GET", "/docs/_count")["count"]
         if info["vectors"]:
             mapping = ask("GET", "/docs/_mapping/field/v?include_defaults=true")["docs"]["mappings"]["v"]["mapping"]["v"]
@@ -615,8 +691,9 @@ def settings(a):
 def report(folders, held=None):
     """Only combine measurements of the same draws, versions and resource limits, and none from when memory was held back."""
     periods = [tuple(map(float, line.split())) for line in open(held)] if held else []
-    collections, versions, dates = [], {}, []
+    collections = []
     for folder in folders:
+        versions, dates = {}, []
         plan = orjson.loads((folder / "plan.json").read_bytes())
         rows = [orjson.loads(f.read_bytes()) for f in sorted((folder / "runs").glob("*.json"))]
         names = NAMES if plan["vectors"] else WHOLE
@@ -654,11 +731,18 @@ def report(folders, held=None):
         for group, rounds in groups.items():
             if sorted(rounds) != [1, 2, 3, 4, 5]:
                 raise ValueError(f"incomplete {group}: {rounds}")
-        collections.append(dict(plan=plan, rows=rows))
+        loads = [orjson.loads(f.read_bytes()) for f in sorted(folder.glob("load-*.json"))]
+        for row in loads:
+            if row["version"] != versions[row["engine"].split("-")[0]] or row["count"] != plan["count"]:
+                raise ValueError(f"{folder.name}: {row['engine']} was loaded with another version")
+            first, last = (datetime.datetime.fromisoformat(row[k]).timestamp() for k in ("began", "utc"))
+            if any(start < last and end > first for start, end in periods):
+                raise ValueError(f"{folder.name}: memory was held back while {row['engine']} was loaded")
+        collections.append(dict(versions=versions, start=min(dates), end=max(dates), plan=plan, loads=loads, rows=rows))
     # A line for each measurement, so that the file stays short and a change to it can be read.
-    head = orjson.dumps(dict(versions=versions, start=min(dates), end=max(dates))).decode()
-    parts = ['{"plan": %s, "rows": [\n%s]}' % (orjson.dumps(c["plan"]).decode(), ",\n".join(orjson.dumps(r).decode() for r in c["rows"])) for c in collections]
-    Path(__file__).with_suffix(".json").write_text(head[:-1] + ', "collections": [\n' + ",\n".join(parts) + "]}\n")
+    parts = [orjson.dumps({k: v for k, v in c.items() if k != "rows"}).decode()[:-1] + ', "rows": [\n' + ",\n".join(orjson.dumps(r).decode() for r in c["rows"]) + "]}"
+             for c in collections]
+    Path(__file__).with_suffix(".json").write_text('{"collections": [\n' + ",\n".join(parts) + "]}\n")
 
 
 def main():

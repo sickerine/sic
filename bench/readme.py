@@ -213,32 +213,43 @@ def short():
         _, o, m = large["loads"][name]
         text = {"ready to search": "loading, until all can be searched", "most memory": "most memory while loading"}.get(name, name)
         out.append([text, than(small["sic"][k], small["meilisearch"][k], WORDS[name]), than(m, o, WORDS[name])])
-    papers_asked = next(c["rows"] for c in crawled["collections"] if c["plan"]["count"] == 1_000_000)
+    crawled_papers = next(c for c in crawled["collections"] if c["plan"]["count"] == 1_000_000)
+    papers_asked = crawled_papers["rows"]
 
     def asked_for(kind, engine, cold=False):
         """The median of the rounds with 64 clients, tuned to find 95% where an engine has such a setting."""
         rows = [r for r in papers_asked if (r["kind"], r["engine"], r["cold"], r["clients"]) == (kind, engine, cold, 64)]
         return statistics.median(r["rate"] for r in ([r for r in rows if r["tuned"]] or rows))
-    again = crawled["again"]
+    again, whole = crawled["again"], next(c for c in crawled["collections"] if not c["plan"]["vectors"])
+    if again["versions"]["sic"] != whole["versions"]["sic"]:
+        raise SystemExit("Nothing written: the paper by its ID and the whole records come from different versions of sic")
 
     def again_for(engine):
-        """The median of the rounds with 64 clients in the race of whole records again, which had no Elasticsearch."""
+        """The median of the rounds with 64 clients in the race of short records again, which had no Elasticsearch."""
         return statistics.median(r["rate"] for r in again["rows"] if (r["engine"], r["clients"]) == (engine, 64))
-    out.append([f"*paper pages a second, 64 clients* {named(crawled)}", *["*1 million*"] * 2])
-    for name, kind, cold in (("20 papers by ID", "references", False), ("a paper, 20 others by ID and 20 similar", "page", False), ("the same with nothing in memory", "page", True),
-                             ("20 similar papers", "similar", False), ("a paper by its ID", "paper", False), ("a paper by its ID, nothing in memory", "paper", True)):
-        if (kind, cold) == ("paper", False):
-            out.append([f"{name} {named(again)}", than(again_for("sic"), again_for("meilisearch"), ("more", "fewer"), True), "–"])
-            continue
-        out.append([name, *(than(asked_for(kind, "sic", cold), asked_for(kind, e, cold), ("more", "fewer"), True) for e in engines)])
+
+    def whole_for(kind, engine, cold=False):
+        """The median of the rounds with 64 clients among the whole records, which had no Meilisearch."""
+        return statistics.median(r["rate"] for r in whole["rows"] if (r["kind"], r["engine"], r["cold"], r["clients"]) == (kind, engine, cold, 64))
+    pages = lambda mine, other: than(mine, other, ("more", "fewer"), True)
+    out.append([f"*paper pages a second, 64 clients* {named(crawled_papers)}", *["*1 million*"] * 2])
+    for name, kind, cold in (("a paper, 20 others by ID and 20 similar", "page", False), ("the same with nothing in memory", "page", True), ("20 similar papers", "similar", False)):
+        out.append([name, *(pages(asked_for(kind, "sic", cold), asked_for(kind, e, cold)) for e in engines)])
+    out += [[f"*papers by ID, 64 clients* {named(whole)}", "*1 million short*", f"*{whole['plan']['count'] / 1e6:.1f} million whole*"],
+            ["a paper by its ID", pages(again_for("sic"), again_for("meilisearch")), pages(whole_for("paper", "sic"), whole_for("paper", "elasticsearch"))],
+            *([name, "–", pages(whole_for(kind, "sic", cold), whole_for(kind, "elasticsearch", cold))]
+              for name, kind, cold in (("the same with nothing in memory", "paper", True), ("20 papers by ID", "references", False), ("the same with nothing in memory", "references", True)))]
+    size = lambda rows: statistics.median(r["bytes"] for r in rows if r["kind"] == "paper" and not r["cold"])
     others = lambda all, *e: re.sub(r"^sic \S+(, | and )", "", versions(all, "sic", *e))
     return "\n\n".join([
         table(["sic against", *(ENGINES[e] for e in engines)], out),
         f"<sub>The sic of each part stands in its first row. [Titles](bench/load.md): {others(many, *engines)}. [Shops](bench/meilisearch.md#small-shops): {others(shops, 'meilisearch')}, "
         f"typical times. Papers: {others(papers, 'meilisearch')} ([numbers](bench/meilisearch.md#100000-papers-again-with-nightly27)), "
         f"{others({'versions': large['versions']['loads']}, 'elasticsearch')} ([numbers](bench/elasticsearch.md#five-runs-in-turns)). "
-        f"Paper pages: {others(crawled, *engines)}, the others tuned to find 95% of the similar papers, where sic finds 99.8% ([numbers](bench/pages.md)). "
-        f"A paper by its ID: {others(again, 'meilisearch')} only, as Elasticsearch hasn't been asked with {re.sub('^.*-(?=nightly)', '', again['versions']['sic'])} yet ([numbers](bench/pages.md#a-paper-by-its-id-again)).</sub>"])
+        f"Paper pages: {others(crawled_papers, *engines)}, the others tuned to find 95% of the similar papers, where sic finds 99.8% ([numbers](bench/pages.md)). "
+        f"Papers by ID: {others(whole, 'elasticsearch')} with its default store on another collection, {whole['plan']['count']:,} whole records of {size(whole['rows']) / 1e3:.0f} KB "
+        f"([numbers](bench/pages.md#{whole['plan']['count']}-papers)). Meilisearch only on the million short records of {size(again['rows']):.0f} bytes, "
+        f"as its store of whole ones needs more disk than we had ([numbers](bench/pages.md#a-paper-by-its-id-again)).</sub>"])
 
 
 def chosen(searches, rows):
@@ -578,11 +589,13 @@ def pages():
                     detail.append([str(clients), unit] + values(key, lambda v: number(v / 2**20) if key == "memory" else f"{v:.3f}" if v < 1 else number(v)))
         headings = ["Clients", label] + [called[n] for n in names]
         return [table(headings, main), folded(folded_as, table(["Clients", "Measure", *headings[2:]], detail))]
-    text = [versions(data, "sic", "elasticsearch", "meilisearch") + ".", f"{data['start']} to {data['end']} UTC. Five rounds in turns."]
+    text = []
     for collection in data["collections"]:
         plan, rows = collection["plan"], collection["rows"]
         names = [n for n in engines if any(row["engine"] == n for row in rows)]
         text.append(f"## {plan['count']:,} papers")
+        measured = [e for e in ("sic", "elasticsearch", "meilisearch") if e in names]
+        text.append(f"{versions(collection, *measured)}, {collection['start']} to {collection['end']} UTC. Five rounds in turns.")
         if "meilisearch" not in names:
             one = next(c for c in data["collections"] if c["plan"]["count"] == 1_000_000)
             disk = statistics.median(r["disk"] for r in one["rows"] if r["engine"] == "meilisearch")
@@ -590,6 +603,14 @@ def pages():
         first = rows[0]
         text.append(f"Each engine had {first['server_threads']} logical CPUs and {first['budget'] / 2**30:g} GiB including files. "
                     f"Clients used {first['client_threads']} other logical CPUs.")
+        if collection["loads"]:
+            loads = [next(({**x, "asked_disk": statistics.median(r["disk"] for r in rows if r["engine"] == n)} for x in collection["loads"] if x["engine"] == n), None) for n in names]
+            shown = [(called[n], x) for n, x in zip(names, loads) if x]
+            text += ["### Loading", table(["Whole records", *(n for n, _ in shown)], [[what, *(form(x[k]) for _, x in shown)] for what, k, form in (
+                ("all can be searched", "searchable", lambda v: f"{v:,.0f} s"), ("merging is done", "settled", lambda v: f"{v:,.0f} s"),
+                ("processor time", "cpu", lambda v: f"{v:,.0f} s"), ("most memory besides files", "memory", lambda v: f"{v / 1e9:.1f} GB"),
+                ("most on disk", "most_disk", lambda v: f"{v / 1e9:.1f} GB"), ("on disk", "disk", lambda v: f"{v / 1e9:.1f} GB"),
+                ("on disk when asked, merged", "asked_disk", lambda v: f"{v / 1e9:.1f} GB"), ("the server waited for us, at most", "starved", lambda v: f"{v:,.0f} s"))])]
         kept_part = {n: statistics.median(r["cached"] for r in rows if r["engine"] == n and not r["cold"]) for n in names}
         if min(kept_part.values()) < .99:
             text.append("Not every store fits. When warm this much of it was in memory: " + ", ".join(f"{called[n]} {100 * share:.0f}%" for n, share in kept_part.items()) + ".")
@@ -615,8 +636,8 @@ def pages():
                             samples.append(runs)
                         groups.append((clients, samples))
                     text.extend(tables(label, names, groups, meaning))
-    if again := data.get("again"):
-        text.extend(again_text(again, data, tables))
+        if plan["count"] == 1_000_000 and (again := data.get("again")):
+            text.extend(again_text(again, data, tables))
     return "\n\n".join(text)
 
 
