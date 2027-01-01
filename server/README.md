@@ -20,9 +20,9 @@ While you type, the last word still works as a prefix for the all-word matches. 
 
 `estimatedTotalHits` and numbered pages’ `totalHits` count the different matching documents after filters and grouping up to `maxTotalHits`. Facets describe the same matches before that cap. The order applies to GET, POST and each separate result of multi-search, also with field restrictions.
 
-A distinct value is kept just once across both groups. Word matches score in the upper half of the range from zero to one and the fill in the lower half. Question scores use s / (1 + s), scaled to the same two halves when a phrase takes priority. Numbers can change even when every hit keeps its place.
+A distinct value is kept just once across both groups. Word matches score in the upper half of the range from zero to one and the fill in the lower half. Question scores use s / (1 + s), scaled to the same two halves when a phrase takes priority. Numbers can change even when every hit keeps its place. With `showRankingScoreDetails` the order stays the same: the all-word matches show their usual rules, and the others show `question` with the score that placed them.
 
-An explicit matching strategy, a custom ranking order, sort, a score threshold, score details, search rules, personalization, federation, Boolean queries and vector or hybrid queries keep their own order.
+An explicit matching strategy, a custom ranking order, sort, a score threshold, search rules, personalization, federation, Boolean queries and vector or hybrid queries keep their own order.
 
 ## Moving from Meilisearch
 
