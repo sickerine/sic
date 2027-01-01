@@ -348,9 +348,10 @@ def best_of(all):
 
 
 def boolean():
+    """How sic and Elasticsearch compare in each kind of Boolean search. The times of each kind stand in boolean.md below the table."""
     all = json.load(open(kept("boolean")))
     days = [d for some in all["dates"].values() for d in some]
-    compared, numbers = against(best_of(all))
+    compared, _ = against(best_of(all))
     space = [("on disk", "GB", "on disk", all["disk_gb"]), *((f"most memory besides cached files, {who}, Elasticsearch with {heap} GB of heap", "MB", "most memory", all["memory_mb"][who]) for who, heap in (("one client", 2), ("16 clients", 4)) if who in all["memory_mb"])]
     cold = all.get("nothing in memory")
     return "\n\n".join([
@@ -358,8 +359,7 @@ def boolean():
         compared,
         *([cold["note"]] if cold and "note" in cold else []),
         table(["sic takes", "", "Elasticsearch", "sic"],
-              [[name, than(x["sic"], x["elasticsearch"], WORDS[words]), f"{number(x['elasticsearch'])} {unit}", f"{number(x['sic'])} {unit}"] for name, unit, words, x in space]),
-        numbers])
+              [[name, than(x["sic"], x["elasticsearch"], WORDS[words]), f"{number(x['elasticsearch'])} {unit}", f"{number(x['sic'])} {unit}"] for name, unit, words, x in space])])
 
 
 def engines():

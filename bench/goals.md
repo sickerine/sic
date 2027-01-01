@@ -48,12 +48,8 @@ With nothing in memory the goal by default is 10 ms typically and 15 ms for a sl
 | the first search after a start, in the middle | 1,521 ms | 100 ms | 15× faster |
 | the longest of those | 4,736 ms | 250 ms | 19× faster |
 
-All 464,765,468 papers, with all their fields, are in one index. They take 595.8 bytes each, 277 GB on the disk together. Loading took 5.9 hours in two parts, on 8 cores and with 1.6 GB of memory. [What it took, and what's slow](all-of-openalex.md)
+[What it took, and what's slow](all-of-openalex.md). Beyond speed:
 
-**What's still to go is speed:**
-
-- **With the files in memory** a short search takes 84 ms in the middle, on 4 cores, and each should take less than 50. These 74 searches were made for shops, from the names of products. We still have to measure with words that people look for among papers. The hardest search we tried took 18.9 s.
-- **The first search after a start,** with nothing in memory, takes far too long. We tried it with ten short questions, on 13 cores.
 - **The machine isn't small enough yet.** [The aim](../DESIGN.md#what-it-has-to-do) is about 4 cores and 8 to 16 GB of memory. These papers were loaded on 8 cores with 24 GB and searched with 48 GB. We haven't tried less.
 - **Loading them in one go** hasn't been done yet either. [A fifth of the papers](load.md#93-million-papers) took 53 minutes, on 16 cores.
 

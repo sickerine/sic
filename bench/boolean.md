@@ -54,61 +54,6 @@ sic c9d9038f and Elasticsearch 9.5.5, 2026-12-27 to 2026-12-28. With nothing in 
 | on disk | **2.7× smaller** | 14.7 GB | 5.54 GB |
 | most memory besides cached files, one client, Elasticsearch with 2 GB of heap | **6.9× less** | 2,923 MB | 425 MB |
 | most memory besides cached files, 16 clients, Elasticsearch with 4 GB of heap | **12× less** | 5,120 MB | 430 MB |
-
-<details>
-<summary>All numbers</summary>
-
-| files in memory, ms | Elasticsearch, typical | sic, typical | Elasticsearch, slow | sic, slow |
-|---|---:|---:|---:|---:|
-| 2 to 4 words joined by AND | 2.79 | **1.3** | 5.63 | **2.92** |
-| groups of OR joined by AND | 4.21 | **1.82** | 12.6 | **3.37** |
-| NOT a common word | 3.73 | **1.28** | 7.51 | **1.98** |
-| a phrase | 2.19 | **0.67** | 12.4 | **4.17** |
-| two words with NEAR/3 | 3.61 | **1.6** | 18.2 | **5.77** |
-| a beginning of a word and a word | 3.94 | **1.63** | 11.9 | **3.22** |
-| phrases of common words | 72.1 | **11.5** | 1,118 | **50.9** |
-| search for a review, 5 to 19 terms | 3.12 | **1.46** | 9.22 | **4.44** |
-| search for a review, 20 to 183 terms | 7.13 | **2.0** | 20.7 | **5.96** |
-| the same, only counted | 3.93 | **1.12** | 14.7 | **3.34** |
-| the same with a filter | 5.32 | **1.58** | 18.7 | **5.88** |
-| the same, newest 100 | 13.5 | **4.9** | 47.7 | **12.9** |
-| searches of other databases | 7.54 | **2.19** | 91.7 | **10.4** |
-| a phrase of two words, none stored as a pair | 3.89 | **1.51** | 27.5 | **5.48** |
-
-| nothing in memory, ms | Elasticsearch, typical | sic, typical | Elasticsearch, slow | sic, slow |
-|---|---:|---:|---:|---:|
-| 2 to 4 words joined by AND | 30.7 | **10.4** | 59.6 | **22.4** |
-| groups of OR joined by AND | 47.6 | **11.7** | 65.8 | **17.3** |
-| NOT a common word | 34.4 | **10.4** | 51.9 | **14.3** |
-| a phrase | 21.8 | **6.07** | 98.2 | **40.4** |
-| two words with NEAR/3 | 18.4 | 35.0 | 65.3 | **63.4** |
-| a beginning of a word and a word | 38.1 | **8.84** | 52.0 | **17.1** |
-| phrases of common words | 146 | **80.8** | 466 | **94.4** |
-| search for a review, 5 to 19 terms | 32.3 | **9.17** | 76.9 | **26.3** |
-| search for a review, 20 to 183 terms | 56.1 | **18.1** | 154 | **43.9** |
-| the same, only counted | 39.3 | **9.35** | 122 | **36.4** |
-| the same with a filter | 44.3 | **18.4** | 110 | **45.7** |
-| the same, newest 100 | 87.3 | **23.7** | 197 | **49.2** |
-| searches of other databases | 51.8 | **19.0** | 243 | **61.1** |
-| a phrase of two words, none stored as a pair | 33.5 | **20.2** | 65.1 | **47.8** |
-
-| 16 at once, answers a second | Elasticsearch | sic |
-|---|---:|---:|
-| 2 to 4 words joined by AND | 3,650 | **6,081** |
-| groups of OR joined by AND | 1,453 | **2,625** |
-| NOT a common word | 2,658 | **5,678** |
-| a phrase | 1,613 | **3,618** |
-| two words with NEAR/3 | 436 | **831** |
-| a beginning of a word and a word | 1,770 | **3,381** |
-| phrases of common words | 27.0 | **84.0** |
-| search for a review, 5 to 19 terms | 2,108 | **3,664** |
-| search for a review, 20 to 183 terms | 606 | **1,081** |
-| the same, only counted | 630 | **1,770** |
-| the same with a filter | 645 | **1,405** |
-| the same, newest 100 | 427 | **1,148** |
-| searches of other databases | 224 | **713** |
-
-</details>
 <!-- end -->
 
 Elasticsearch was measured in one segment and in the 14 that its load leaves, and the better time of the two counts here. Its memory and disk are those of one segment. sic spreads a warm search over up to 8 cores. On a single one it still wins every median against one segment, and 12 of 13 against the better time: phrases of common words take 124 ms there, in 14 segments 72. The slow time, which 95 of 100 searches stay under, is ahead of one segment in all 13 kinds as well, but behind the 14, which Elasticsearch searches on several cores, in six: words joined by AND (6.95 ms against 5.63), groups of OR (13.2 against 12.6), NEAR/3 (27.8 against 18.2) and long searches for a review, ranked (34.6 against 20.7), only counted (15.4 against 14.7) or with a filter (29.3 against 18.7).
