@@ -12,6 +12,7 @@ is written if one is missing, or if sic was a trial build. sic here is the progr
 A sic from before they had names goes by its commit. The numbers in
 elasticsearch.json and engines.json are copied from elasticsearch.md and engines.md, each a typical and a slow time.
 facet_search.json is written by hand from a race of its own, large_load.json from one large load and the jobs after it.
+meilisearch_papers.json is a later `measure` of the papers alone, for the top of the README.
 boolean.json is written by boolean/race.py, retrieval.json by retrieval.py, load.json by load.py, fetch.json by fetch.py and
 languages.json by languages.py.
 """
@@ -98,8 +99,8 @@ def times(mine, other, more=False):
     return mine / other if more else other / mine
 
 
-def than(mine, other, words=("faster", "slower"), more=False):
-    """How `mine` compares with `other`, as "2.7× faster", in bold if it's better or the same."""
+def than(mine, other, words=("faster", "slower"), more=False, level=True):
+    """How `mine` compares with `other`, as "2.7× faster", in bold if it's better, or the same and `level`."""
     if mine is None or other is None:
         return "–"
     if mine == 0 < other:
@@ -107,7 +108,7 @@ def than(mine, other, words=("faster", "slower"), more=False):
     better = times(mine, other, more)
     by = max(better, 1 / better)
     text = "the same" if by < 1.05 else f"{by:,.0f}× {words[better < 1]}" if by >= 9.95 else f"{by:.{2 if by < 1.095 else 1}f}× {words[better < 1]}"
-    return bold(text, better > 1 / 1.05)
+    return bold(text, better >= 1.05 or level and better > 1 / 1.05)
 
 
 def bold(text, really=True):
@@ -187,44 +188,49 @@ SIZED = "nightly.32"
 
 
 def short():
-    """The few numbers at the top of the README: many clients and rest from load.json, loads from meilisearch.json and elasticsearch.json."""
-    many, papers, large = (json.load(open(kept(name))) for name in ("load", "meilisearch", "elasticsearch"))
+    """The few numbers at the top of the README: many clients and rest from load.json, papers from meilisearch_papers.json and elasticsearch.json.
+    Each part names the sic it measured in its first row, as the parts come from different versions."""
+    many, papers, large = (json.load(open(kept(name))) for name in ("load", "meilisearch_papers", "elasticsearch"))
     small, engines = papers["sets"]["openalex"], ("meilisearch", "elasticsearch")
     asked, rest = many["typos"], many["rest"]
+    crawled = json.load(open(kept("pages")))
+
+    def named(all):
+        return f"<sub>{re.sub('^.*-(?=nightly)', '', all['versions']['sic'])}</sub>"
     rows = [("a typical search", ("faster", "slower"), False, lambda e: asked["1"][e]["typical"]),
             ("answers a second, 16 clients", ("more", "less"), True, lambda e: asked["16"][e]["a second"]),
             ("answers a second, 4,000 clients", ("more", "less"), True, lambda e: asked["4000"][e]["a second"]),
             ("start to first answer", ("faster", "slower"), False, lambda e: rest[e]["files in memory"]),
             ("memory at rest", ("less", "more"), False, lambda e: rest[e]["own"]),
-            ("size of the program", ("smaller", "bigger"), False, lambda e: rest[e]["installed"])]
-    out = [["*short titles, typos allowed*", *["*1 million*"] * 2], *([name, *(than(get("sic"), get(e), words, more) for e in engines)] for name, words, more, get in rows),
-           ["*papers with abstracts*", f"*{small['documents']:,}*", "*10.3 million*"]]
+            (f"size of the program <sub>{SIZED}</sub>", ("smaller", "bigger"), False, lambda e: rest[e]["installed"])]
+    out = [[f"*short titles, typos allowed* {named(many)}", *["*1 million*"] * 2], *([name, *(than(get("sic"), get(e), words, more) for e in engines)] for name, words, more, get in rows),
+           ["*papers with abstracts*", f"*{small['documents']:,}* {named(papers)}", f"*10.3 million* {named({'versions': large['versions']['loads']})}"]]
     for k, name in (("load_seconds", "ready to search"), ("load_memory_bytes", "most memory"), ("disk_bytes", "on disk")):
         _, o, m = large["loads"][name]
         text = {"ready to search": "loading, until all can be searched", "most memory": "most memory while loading"}.get(name, name)
         out.append([text, than(small["sic"][k], small["meilisearch"][k], WORDS[name]), than(m, o, WORDS[name])])
-    crawled = json.load(open(kept("pages")))
     papers_asked = next(c["rows"] for c in crawled["collections"] if c["plan"]["count"] == 1_000_000)
 
     def asked_for(kind, engine, cold=False):
         """The median of the rounds with 64 clients, tuned to find 95% where an engine has such a setting."""
         rows = [r for r in papers_asked if (r["kind"], r["engine"], r["cold"], r["clients"]) == (kind, engine, cold, 64)]
         return statistics.median(r["rate"] for r in ([r for r in rows if r["tuned"]] or rows))
-    out.append(["*paper pages a second, 64 clients*", *["*1 million*"] * 2])
+    out.append([f"*paper pages a second, 64 clients* {named(crawled)}", *["*1 million*"] * 2])
     for name, kind, cold in (("20 papers by ID", "references", False), ("a paper, 20 others by ID and 20 similar", "page", False), ("the same with nothing in memory", "page", True),
                              ("20 similar papers", "similar", False), ("a paper by its ID", "paper", False), ("a paper by its ID, nothing in memory", "paper", True)):
         out.append([name, *(than(asked_for(kind, "sic", cold), asked_for(kind, e, cold), ("more", "fewer"), True) for e in engines)])
+    others = lambda all, *e: re.sub(r"^sic \S+(, | and )", "", versions(all, "sic", *e))
     return "\n\n".join([
         table(["sic against", *(ENGINES[e] for e in engines)], out),
-        f"<sub>[Titles](bench/load.md): {versions(many, 'sic', *engines)}, the size of the program from sic {SIZED}. Papers: {versions(papers, 'sic', 'meilisearch')} ([numbers](bench/meilisearch.md)), "
-        f"{versions({'versions': large['versions']['loads']}, 'sic', 'elasticsearch')} ([numbers](bench/elasticsearch.md#five-runs-in-turns)). "
-        f"Paper pages: {versions(crawled, 'sic', *engines)}, the others tuned to find 95% of the similar papers, where sic finds 99.8% ([numbers](bench/pages.md)).</sub>"])
+        f"<sub>The sic of each part stands in its first row. [Titles](bench/load.md): {others(many, *engines)}. Papers: {others(papers, 'meilisearch')} ([numbers](bench/meilisearch.md#100000-papers-again-with-nightly27)), "
+        f"{others({'versions': large['versions']['loads']}, 'elasticsearch')} ([numbers](bench/elasticsearch.md#five-runs-in-turns)). "
+        f"Paper pages: {others(crawled, *engines)}, the others tuned to find 95% of the similar papers, where sic finds 99.8% ([numbers](bench/pages.md)).</sub>"])
 
 
 def chosen(searches, rows):
     """Some kinds of search with files in memory, for the README: the typical times of Elasticsearch and sic, and how they compare."""
     times = [(text, searches[name]["elasticsearch"]["warm"][0], searches[name]["sic"]["warm"][0]) for name, text in rows.items()]
-    return table(["10.3 million papers", "Elasticsearch", "sic", "sic is"], [[text, f"{number(o)} ms", f"{number(m)} ms", than(m, o)] for text, o, m in times])
+    return table(["10.3 million papers", "Elasticsearch", "sic", "sic is"], [[text, f"{number(o)} ms", f"{number(m)} ms", than(m, o, level=False)] for text, o, m in times])
 
 
 def large():
@@ -232,10 +238,10 @@ def large():
     all = json.load(open(kept("elasticsearch")))
     of, long = ({"versions": all["versions"][k]} for k in ("searches", "long questions"))
     return "\n\n".join([
-        chosen(all["searches"], {"BM25, a question of 40 words": "a question of 40 words ¹", "all records by author": "count all papers by author",
+        chosen(all["searches"], {"BM25, a question of 40 words": f"a question of 40 words ¹ <sub>{re.sub('^.*-(?=nightly)', '', long['versions']['sic'])}</sub>", "all records by author": "count all papers by author",
                                  "how many match a new filter": "count what a new filter finds", "BM25, any word, with a filter": "any of the words, with a filter ¹",
                                  "BM25, all words": "all words, ranked by BM25 ¹", "all words, typos allowed": "all words, typos allowed", "by default": "each engine's default search"}),
-        f"<sub>Typical times with files in memory, one search at a time. {versions(of, 'sic', 'elasticsearch')}, the question of 40 words {versions(long, 'sic')}. ¹ With `/ask`, which is experimental and off by default. "
+        f"<sub>Typical times with files in memory, one search at a time. {versions(of, 'sic', 'elasticsearch')}, where a row names no other sic. ¹ With `/ask`, which is experimental and off by default. "
         "sic spreads a long question over all cores: in processor time it's 2.2 times ahead. [Every kind, the slow searches too, and with nothing in memory](bench/elasticsearch.md#five-runs-in-turns)</sub>"])
 
 
@@ -342,9 +348,10 @@ def best_of(all):
 
 
 def boolean():
+    """How sic and Elasticsearch compare in each kind of Boolean search. The times of each kind stand in boolean.md below the table."""
     all = json.load(open(kept("boolean")))
     days = [d for some in all["dates"].values() for d in some]
-    compared, numbers = against(best_of(all))
+    compared, _ = against(best_of(all))
     space = [("on disk", "GB", "on disk", all["disk_gb"]), *((f"most memory besides cached files, {who}, Elasticsearch with {heap} GB of heap", "MB", "most memory", all["memory_mb"][who]) for who, heap in (("one client", 2), ("16 clients", 4)) if who in all["memory_mb"])]
     cold = all.get("nothing in memory")
     return "\n\n".join([
@@ -352,8 +359,7 @@ def boolean():
         compared,
         *([cold["note"]] if cold and "note" in cold else []),
         table(["sic takes", "", "Elasticsearch", "sic"],
-              [[name, than(x["sic"], x["elasticsearch"], WORDS[words]), f"{number(x['elasticsearch'])} {unit}", f"{number(x['sic'])} {unit}"] for name, unit, words, x in space]),
-        numbers])
+              [[name, than(x["sic"], x["elasticsearch"], WORDS[words]), f"{number(x['elasticsearch'])} {unit}", f"{number(x['sic'])} {unit}"] for name, unit, words, x in space])])
 
 
 def engines():
