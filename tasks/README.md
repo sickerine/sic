@@ -143,7 +143,8 @@ or is an old copy, is refused too. What was cut behind that, or without `attempt
 was. An index that lost its manifest or folder fails by itself: every request and task for it, until it's deleted.
 
 For many small indexes, the thread that notes the length also reads newly synced batches and appends their rows
-to `log.rows`. No task waits for it and the server can stop in the middle. The last two places to start replay
+to `log.rows`. Once the log has reached 4 MiB, it does so after another 16 MiB or 256 tasks, whichever comes
+first, and in the first pause. No task waits for it and the server can stop in the middle. The last two places to start replay
 are in `attempt`, each with the mark of the log, the hash of the last frame and the hash of the rows so far.
 A start checks the log first, then the rows. If the newest piece was torn, it tries the one before. Otherwise,
 without matching rows, it reads the whole log. A rewrite clears these places before it replaces the log.
