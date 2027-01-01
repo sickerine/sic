@@ -28,7 +28,7 @@ pub fn Cache.find_marked(c: Cache, s: sic.index.Snapshot, clause: Clause, finder
 priv fn Cache.scan(c: Cache, s: sic.index.Snapshot, clause: Clause, finder: Option<sic.filter.Finder>, k: u64, mark: bool, searches: std.sync.Atomic<u64>, weighed: bool = false) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } {
     if k == 0 && clause.many() is .Some(least) {
         let total = 0u64
-        let parts = marked(s, clause, least, finder)
+        let parts = marked(s, clause, least, finder, std.u64.MAX)
         for bits in parts { for w in bits { total += w.popcount() } }
         return Outcome { found: Found { total }, marked: move parts }
     }
@@ -59,9 +59,10 @@ pub fn Cache.find_words(c: Cache, s: sic.index.Snapshot, words: Question, clause
     defer Slots.close(move held)
     let q = Prepared.new(s, clause, .Some(held))
     q.times = words.times.clone()
+    q.penalty = words.penalty.clone()
     q.weighed = true
     q.maximum = maximum
-    let roots = words.words.keys_view()
+    let names = words.names()
     if clause is .All { parts } | .Any { parts } | .Least { parts, .. } {
         let list = Posting {}
         for i in 0..parts.len() {
@@ -71,11 +72,11 @@ pub fn Cache.find_words(c: Cache, s: sic.index.Snapshot, words: Question, clause
             q.census.df[i] = 0
             for j in 0..s.segments() {
                 list.open(s.segment(j), spellings)
-                q.census.df[i] += held.frequency(j, s.segment(j), roots[i], list)
+                q.census.df[i] += held.frequency(j, s.segment(j), names[i], list)
             }
         }
     }
-    let found = Prepared.run(move q, s, finder, cold, k, false, searches).found
+    let found = Prepared.run(move q, s, finder, cold, k, false, searches, .None, words.until).found
     found.known.groups = clause.groups()
     found
 }
@@ -109,7 +110,7 @@ priv fn Clause.groups(c: Clause) -> Groups {
 }
 
 /// A bit for every row of each segment that has at least `least` of the words and that the filter finds.
-priv fn marked(s: sic.index.Snapshot, clause: Clause, least: u64, finder: Option<sic.filter.Finder>) -> Vec<Vec<u64>> needs { std.sys.Fs } {
+priv fn marked(s: sic.index.Snapshot, clause: Clause, least: u64, finder: Option<sic.filter.Finder>, until: u64) -> Vec<Vec<u64>> needs { std.sys.Fs } {
     let _ = s.prefetch_rows() { => clause.words() }
     let groups = clause.groups()
     let (out, long, room): (Vec<Vec<u64>>, Long, sic.filter.Room) = ([], Long {}, sic.filter.Room.new())
@@ -121,6 +122,7 @@ priv fn marked(s: sic.index.Snapshot, clause: Clause, least: u64, finder: Option
         long.hold()
         let (bits, from): (Vec<u64>, u32) = ([], 0)
         while from < part.docs {
+            if expired(until) { return [[] for _ in 0..s.segments()] }
             let n = std.num.min(WIDE.to_u32(), part.docs - from)
             within.clear()
             if finder is .Some(f) { eligible(f, s, i, from, n, mut room, mut within) }
@@ -166,6 +168,8 @@ struct Prepared {
     census: Census = Census {}
     /// How often a question has each of the words, if these are its own.
     times: Vec<u32> = []
+    /// What the weight of each of them is multiplied by, if that isn't 1 for all.
+    penalty: Vec<f32> = []
     /// Whether the weights of its words are asked for.
     weighed: bool = false
     /// How many matches are enough to have counted.
@@ -204,11 +208,11 @@ priv fn weight(clause: Clause, df: [u64], filled: u64, mut word: u64) -> f32 {
     match clause {
         .Word { .. } | .Beginning { .. } => {
             word += 1
-            term_weight(std.num.min(filled, df[word - 1]).to_u32(), filled.to_u32())
+            term_weight(df[word - 1], filled)
         }
         .Phrase { parts, .. } => {
             let sum = 0.0f32
-            for _ in parts { sum += term_weight(std.num.min(filled, df[word]).to_u32(), filled.to_u32()); word += 1 }
+            for _ in parts { sum += term_weight(df[word], filled); word += 1 }
             sum
         }
         .Near { left, right, .. } => {
@@ -285,12 +289,12 @@ fn Asker.ask(mut a: Asker, s: sic.index.Snapshot, finder: Option<sic.filter.Find
 priv const STEP: u32 = 65536
 
 /// Finds what a clause and the filter find, for asking about it in other ways.
-pub fn matches(s: sic.index.Snapshot, clause: Clause, finder: Option<sic.filter.Finder>, searches: std.sync.Atomic<u64> = std.sync.Atomic.new(1u64)) -> sic.filter.Finder needs { std.sys.Fs, std.tasks.Tasks } {
-    if clause.many() is .Some(least) { return sic.filter.Finder.marked(marked(s, clause, least, finder)) }
+pub fn matches(s: sic.index.Snapshot, clause: Clause, finder: Option<sic.filter.Finder>, searches: std.sync.Atomic<u64> = std.sync.Atomic.new(1u64), until: u64 = std.u64.MAX) -> sic.filter.Finder needs { std.sys.Fs, std.tasks.Tasks } {
+    if clause.many() is .Some(least) { return sic.filter.Finder.marked(marked(s, clause, least, finder, until)) }
     let cold = s.prefetch_first_rows() { => clause.words() }
     let q = Prepared.new(s, clause, .None)
     q.first = cold
-    let bits = Prepared.run(move q, s, finder, cold, 0, true, searches).marked
+    let bits = Prepared.run(move q, s, finder, cold, 0, true, searches, .None, until).marked
     sic.filter.Finder.marked(move bits)
 }
 
@@ -386,6 +390,7 @@ fn Noted.settle(mut noted: Noted, t: Tree, mut w: Work, part: sic.index.Segment,
 
 /// All workers read the same tree, filter and weights. Each has its own cursors and best hits.
 struct Scan {
+    until: u64 = std.u64.MAX
     snapshot: view sic.index.Snapshot
     finder: view Option<sic.filter.Finder>
     trees: [Tree]
@@ -434,6 +439,8 @@ struct Outcome {
 
 /// Looking up in a row where the words of a phrase or a NEAR are takes at least as long as going past so many rows of a list.
 priv const LOOKUP: u64 = 32
+/// Scoring a row that matches costs as much as going past so many postings.
+priv const SCORED: u64 = 2
 /// Trying one of so many stretches costs little.
 priv const TRIAL: u64 = 32
 
@@ -602,6 +609,7 @@ priv fn Scan.alone(p: Scan, mut work: Vec<Work>) -> Share needs { std.sys.Fs } {
         h.begin(p, i, mut work[i])
         let n = 0u64
         while h.ask.next(t, mut work[i], p.snapshot.segment(i), n) is .Some(m) {
+            if expired(p.until) { return h }
             h.seen = m + 1
             h.take(p, i, m, mut work[i])
             n = m + 1
@@ -614,7 +622,7 @@ priv fn Scan.alone(p: Scan, mut work: Vec<Work>) -> Share needs { std.sys.Fs } {
 priv fn Scan.help(p: Scan, work: [Work], turns: sic.index.Turns, main: bool) -> Share needs { std.sys.Fs } {
     let h = Share { rank: Ranker { best: Best { k: p.k } } }
     let (at, w) = (sic.index.Turn.new(), Work {})
-    while turns.next(mut at, main) {
+    while !expired(p.until) && turns.next(mut at, main) {
         let i = at.segment
         if at.fresh {
             w = work[i].clone()
@@ -643,8 +651,8 @@ priv fn long_points(trees: [Tree], work: [Work], scale: Scale, weights: [f32]) -
     .Some(Points.new(scale, weights))
 }
 
-fn Prepared.run(move q: Prepared, s: sic.index.Snapshot, finder: Option<sic.filter.Finder>, cold: bool, k: u64, mark: bool, searches: std.sync.Atomic<u64>, distinct: Option<view Distinct> = .None) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } {
-    let Prepared { clause, trees, work, census, times, weighed, maximum, first } = move q
+fn Prepared.run(move q: Prepared, s: sic.index.Snapshot, finder: Option<sic.filter.Finder>, cold: bool, k: u64, mark: bool, searches: std.sync.Atomic<u64>, distinct: Option<view Distinct> = .None, until: u64 = std.u64.MAX) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } {
+    let Prepared { clause, trees, work, census, times, penalty, weighed, maximum, first } = move q
     if trees.is_empty() { return Outcome {} }
     if first { ask_rows(trees, mut work, s, finder) }
     // Even when most list pages are there, the places and field ends can still be missing.
@@ -664,14 +672,14 @@ fn Prepared.run(move q: Prepared, s: sic.index.Snapshot, finder: Option<sic.filt
     if k > 0 { weigh(clause, census.df, filled, mut word, mut weights) }
     let terms = word
     for i in 0..std.num.min(times.len(), weights.len()) {
-        weights[i] *= times[i].to_f32()
+        weights[i] *= times[i].to_f32() * weight_of(penalty, i)
         terms += times[i].to_u64() - 1
     }
     let scale: Option<Scale> = if k > 0 { .Some(Scale.new(tokens, filled, terms)) } else { .None }
     let points: Option<Points> = if scale is .Some(x) { long_points(trees, work, x, weights) } else { .None }
-    let p = Scan { snapshot: s, finder, trees, scale, points, weights, sized, k, mark, maximum, cold }
+    let p = Scan { snapshot: s, until, finder, trees, scale, points, weights, sized, k, mark, maximum, cold }
     if k > 0 && p.trees.any({ t => t.close_leaf().is_some() }) { p.worth = worths() }
-    if distinct is .Some(d) { return p.representatives(mut work, d) }
+    if distinct is .Some(d) { return p.representatives(mut work, d, searches) }
     if !p.worth.is_empty() { p.later = [t.close_leaf().is_some() for t in p.trees] }
     let workers = p.workers(work, searches)
     let turns = sic.index.Turns { stretches: p.stretches(), searches }
@@ -683,8 +691,8 @@ fn Prepared.run(move q: Prepared, s: sic.index.Snapshot, finder: Option<sic.filt
     let out = Outcome {}
     if weighed && k > 0 {
         for i in 0..word {
-            let weight = if census.df[i] == 0 { 0.0f32 } else { term_weight(std.num.min(filled, census.df[i]).to_u32(), filled.to_u32()) }
-            out.found.weights.push(if i < times.len() { weight * times[i].to_f32() } else { weight })
+            let weight = if census.df[i] == 0 { 0.0f32 } else { term_weight(census.df[i], filled) }
+            out.found.weights.push(if i < times.len() { weight * times[i].to_f32() * weight_of(penalty, i) } else { weight })
         }
     }
     if mark {
@@ -737,11 +745,26 @@ priv fn Known.tell(k: Known, from: u32, rows: [u32], mut counts: Vec<u32>, mut l
 
 /// Score each matching row once. A stretch cannot fill this heap, so neither scorer can cut off a row needed for a
 /// later value. On a tie the document number is global, even across segments.
-priv fn Scan.representatives(p: Scan, mut work: Vec<Work>, d: Distinct) -> Outcome needs { std.sys.Fs } {
-    let h = Share { rank: Ranker { best: Best { k: 65537, in_order: true } } }
+priv fn Scan.representatives(p: Scan, mut work: Vec<Work>, d: Distinct, searches: std.sync.Atomic<u64>) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } {
     let order = Representatives.new(p.snapshot, d)
     let runs: Vec<std.ReadMap> = Vec.new_linear()
     defer runs.drain_with { move m => close_run(move m) }
+    // With one value for each document every worker can keep the best of each value in its own stretches. Every match is
+    // scored here, so workers pay only when the rows that can match are enough for two; then the postings say how many.
+    let workers = if order.numbers.known() { p.workers(work, searches) } else { 1 }
+    if workers > 1 {
+        let rows = 0u64
+        for t in p.trees { rows += t.sizes[t.top] }
+        if sic.index.sharers(searches, rows * SCORED, p.stretches()) < 2 { workers = 1 }
+    }
+    if workers > 1 {
+        for w in mut work { w.one_stretch() }
+        let turns = sic.index.Turns { stretches: p.stretches(), searches }
+        let pieces = std.tasks.run_workers<Representatives>(workers) { i => p.pick(work, turns, i == 0, d) }
+        for piece in pieces { order.join(p.snapshot, piece) }
+        return order.finish(p.snapshot, d, runs)
+    }
+    let h = Share { rank: Ranker { best: Best { k: 65537, in_order: true } } }
     for i in 0..p.trees.len {
         let t: view Tree = p.trees[i]
         if t.nodes[t.top] is .Nothing { continue }
@@ -759,4 +782,30 @@ priv fn Scan.representatives(p: Scan, mut work: Vec<Work>, d: Distinct) -> Outco
         work[i].marks = []
     }
     order.finish(p.snapshot, d, runs)
+}
+
+/// The stretches one worker gets. It numbers the values it meets in its own order.
+priv fn Scan.pick(p: Scan, work: [Work], turns: sic.index.Turns, main: bool, d: Distinct) -> Representatives needs { std.sys.Fs } {
+    let h = Share { rank: Ranker { best: Best { k: 65537, in_order: true } } }
+    let x = Representatives.new(p.snapshot, d)
+    let runs: Vec<std.ReadMap> = Vec.new_linear()
+    defer runs.drain_with { move m => close_run(move m) }
+    let (at, w) = (sic.index.Turn.new(), Work {})
+    let column: Option<sic.index.Column> = .None
+    while turns.next(mut at, main) {
+        let i = at.segment
+        let part = p.snapshot.segment(i)
+        if at.fresh {
+            w = work[i].clone()
+            h.begin(p, i, mut w)
+            column = sic.filter.value_column(part, x.numbers.field)
+        }
+        h.seen += 1
+        if h.ask.next(p.trees[i], mut w, part, at.stretch) == .Some(at.stretch) {
+            h.take(p, i, at.stretch, mut w)
+            let _ = x.offer(i, part, column, h.rank.best.heap, d, mut runs)
+            h.rank.best.heap.clear()
+        }
+    }
+    x
 }
