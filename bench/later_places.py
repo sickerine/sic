@@ -50,10 +50,10 @@ def counts(client, questions, out):
         return client.ask("POST", "/indexes/docs/search", json.dumps(body))
 
     def numbers(reply):
-        n = [0] * 64
+        n = [0] * 80
         for step in reply.get("performanceDetails", {}):
             parts = step.split()
-            if len(parts) == 5 and parts[2] == "probe" and int(parts[3]) < 64:
+            if len(parts) == 5 and parts[2] == "probe" and int(parts[3]) < 80:
                 n[int(parts[3])] += int(parts[4])
         return n
 
@@ -77,7 +77,7 @@ def counts(client, questions, out):
 
 def show(result):
     rows = result["rows"]
-    s = [sum(r["n"][i] for r in rows) for i in range(64)]
+    s = [sum(r["n"][i] for r in rows) for i in range(80)]
     later = s[1] + s[2] + s[3]
     lost = sum(s[15:22])
     unjudged = later - s[6]
