@@ -55,7 +55,7 @@ def query(c, body, sample=lambda: []):
     return ids, a.get("estimatedTotalHits", a.get("totalHits")), work
 
 
-def relevance(c, rows, build):
+def relevance(c, rows):
     results = []
     for key, text, grades, skip in rows:
         requested = 100 + len(skip)
@@ -69,7 +69,7 @@ def relevance(c, rows, build):
         score = 100*dcg([grades.get(i, 0) for i in found])/ideal if ideal else 0
         results.append([str(key), found, total, score])
     print(name, len(rows), np.mean([a[-1] for a in results]), flush=True)
-    json.dump(dict(versions=versions, rows=results), open(out / (("base-" if build=="base" else "") + f"score-{name}.json"), "w"))
+    json.dump(dict(versions=versions, rows=results), open(out / f"score-{name}.json", "w"))
 
 
 def ordinary(c, p, data, build, turn):
@@ -94,15 +94,23 @@ def ordinary(c, p, data, build, turn):
             random.Random(turn).shuffle(order)
             for i in order:
                 body = {**batch[i], "attributesToRetrieve": ["id", "title"]}
-                data[i] = query(c, body, sample)
-            counts = np.array([r[-1] for r in data])
-            assert (counts[:, :2].sum(axis=0)>0).all()
-            print(build, turn, kind, len(batch), counts.sum(axis=0), flush=True)
-            json.dump(dict(versions=versions, rows=data), open(out/f"{kind}-{build}-{turn}.json", "w"))
-            if turn == 0 and build == "base":
-                strict = [query(c, {**b, "attributesToRetrieve":["id"], "matchingStrategy":"all"})[:2]
-                          if b.get("q") and not set(b)&{"boolean","matchingStrategy","sort","distinct","hybrid","vector"} else None for b in batch]
-                json.dump(strict, open(out/f"{kind}-all.json", "w"))
+                if not body.get('q') or set(body)&{"boolean","matchingStrategy","sort","distinct","hybrid","vector","offset","page","limit"}:
+                    continue
+                plain = {k:v for k,v in body.items() if k!="facets"}
+                cut = query(c,{**plain,"limit":26},sample)
+                if cut[0] or cut[1] not in (997,998):continue
+                stages = {"route":cut, "last":query(c,{**body,"matchingStrategy":"last"},sample)}
+                stages["22"]=query(c,{**plain,"limit":22},sample)
+                if len(stages["22"][0])==20: continue
+                limits=[21,23,24,25,27,28,29,31,20]
+                random.Random(turn*1777+i).shuffle(limits)
+                for limit in limits:
+                    stages[str(limit)] = query(c,{**plain,"limit":limit},sample)
+                stages["countLast"]=query(c,{**plain,"matchingStrategy":"last","limit":0},sample)
+                if "facets" in body: stages["facets"]=query(c,body,sample)
+                data[i]=stages
+            print(build,turn,kind,len(data),sum(x is not None for x in data),flush=True)
+            json.dump(dict(versions=versions,rows=data),open(out/f"{kind}-split-{turn}.json","w"))
 
 
 files, settings, size, rows = corpus()
@@ -119,103 +127,14 @@ with tempfile.TemporaryDirectory() as folder:
         settle(p, c)
         assert c.ask("GET","/indexes/docs/stats")["numberOfDocuments"] == size
         if name not in ("buyers", "papers"):
-            relevance(c, rows, "new")
+            relevance(c, rows)
     finally:
         stop(p)
-    if name not in ("buyers","papers"):
-        p,c,_ = launch("base")
-        try:
-            settle(p,c)
-            relevance(c, rows, "base")
-        finally:
-            stop(p)
     if name in ("buyers","papers"):
         for turn in range(3):
-            for build in (["base","new"] if turn%2==0 else ["new","base"]):
-                p, c, _ = launch(build)
-                try:
-                    settle(p, c)
-                    ordinary(c, p, rows, build, turn)
-                finally:
-                    stop(p)
-        # Evict only this runner's idle segments. Open the store with one empty query, then measure the search.
-        from cold_words import io, faults, evict
-        segments = [str(p) for p in Path(folder,"data").rglob("*") if p.suffix in (".seg",".part") and p.is_file()]
-        assert segments
-        batches = [("buyers", [{"q": x["text"]} for x in rows[:5000]])] if name=="buyers" else [
-            ("typed", [{"q":t} for t in json.load(open(root/"ordinary/typed.json"))]),
-            ("usual", [b for _,b in json.load(open(root/"ordinary/usual.json"))])]
-        for kind, batch in batches:
-            got = []
-            for j, i in enumerate(random.Random(36).sample(range(len(batch)), 32)):
-                for build in (["base","new"] if j%2==0 else ["new","base"]):
-                    if not evict(segments):
-                        print("segments still resident", kind, i, build)
-                        continue
-                    p,c,_ = launch(build)
-                    try:
-                        query(c, {"q":"", "limit":1,"attributesToRetrieve":["id"]})
-                        pids = processes(p)
-                        _,_,delta = query(c,{**batch[i],"attributesToRetrieve":["id","title"]},lambda:[io(pids),faults(pids)])
-                        got.append([i,build,*delta])
-                    finally:
-                        stop(p)
-            json.dump(got, open(out/f"{kind}-cold.json","w"))
-    if name == "buyers":
-        # Distinct and multi-search are not in the bare buyer list. Exercise them separately on the same snapshot.
-        sample = random.Random(36).sample(range(5000), 200)
-        for build in ["base", "new"]:
-            p,c,_ = launch(build)
+            p,c,_ = launch("new")
             try:
-                collected = []
-                details = []
-                for i in sample:
-                    b = {"q":rows[i]["text"], "attributesToRetrieve":["id","brand"], "distinct":"brand", "showRankingScore":True}
-                    def ask(extra):
-                        return c.ask("POST","/indexes/docs/search",json.dumps({**b,**extra}))
-                    full = ask({"limit":20})
-                    with_facets = {"indexUid":"docs",**b, "facets":["brand","rating"], "limit":20}
-                    m = c.ask("POST","/multi-search",json.dumps({"queries":[with_facets,{**with_facets,"limit":0}]}))["results"]
-                    parts = [ask({"page":n,"hitsPerPage":10}) for n in (1,2)]
-                    def ids(l): return [r["id"] for r in l]
-                    scores = [r["_rankingScore"] for r in full["hits"]]
-                    details.append(dict(i=i,q=b["q"],full=full,pages=parts,facets=m))
-                    collected.append([i,ids(full["hits"]),full["estimatedTotalHits"],
-                                      ids(full["hits"]) == ids(m[0]["hits"]),
-                                      ids(full["hits"]) == ids(parts[0]["hits"]+parts[1]["hits"]),
-                                      parts[0]["totalHits"] == parts[1]["totalHits"],
-                                      m[0]["facetDistribution"] == m[1]["facetDistribution"],
-                                      scores == sorted(scores,reverse=True)])
-                json.dump(collected,open(out/f"distinct-{build}.json","w"))
-                json.dump(details,open(out/f"brand-{build}.json","w"))
-            finally:
-                stop(p)
-    if name == "papers":
-        # A fixed addition in word five of each of 300 different titles. The old keyboard set has 36 such events.
-        import re
-        randomizer = random.Random(36)
-        titles = []
-        known = set()
-        for file in files:
-            with open(file) as stream:
-                for line in stream:
-                    words = re.findall(r"[a-z]+", (json.loads(line).get("title") or "").casefold())
-                    if len(words)<5 or len(words[4])<4 or len(words[4])>20: continue
-                    whole = " ".join(words[:5])
-                    if whole in known: continue
-                    known.add(whole)
-                    titles.append(whole)
-                    if len(titles)==10000:break
-            if len(titles)==10000:break
-        assert len(titles)==10000
-        events = []
-        for title in randomizer.sample(titles,300):
-            place = randomizer.randrange(title.rindex(" ")+1,len(title))
-            events.append([title[:place], title[:place+1]])
-        for build in ["base", "new"]:
-            p,c,_ = launch(build)
-            try:
-                data = [[pair,[query(c, {"q":t,"attributesToRetrieve":["id"]})[0] for t in pair]] for pair in events]
-                json.dump(data,open(out/f"fifth-{build}.json","w"))
+                settle(p,c)
+                ordinary(c,p,rows,"new",turn)
             finally:
                 stop(p)
