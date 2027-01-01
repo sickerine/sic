@@ -183,27 +183,30 @@ def fetch():
         pairs("milliseconds", "Meilisearch", [(text, kinds[k]["meilisearch"], kinds[k]["sic"]) for k, text in rows.items()])])
 
 
-# The nightly whose program was weighed for load.json, after its other numbers.
-SIZED = "nightly.32"
+# The shop of the README's short table, on x86-64.
+SHOP = 10_000
 
 
 def short():
-    """The few numbers at the top of the README: many clients and rest from load.json, papers from meilisearch_papers.json and elasticsearch.json.
+    """The few numbers at the top of the README: many clients and rest from load.json, shops from meilisearch_shops.json, papers from meilisearch_papers.json
+    and elasticsearch.json.
     Each part names the sic it measured in its first row, as the parts come from different versions."""
-    many, papers, large = (json.load(open(kept(name))) for name in ("load", "meilisearch_papers", "elasticsearch"))
+    many, shops, papers, large = (json.load(open(kept(name))) for name in ("load", "meilisearch_shops", "meilisearch_papers", "elasticsearch"))
     small, engines = papers["sets"]["openalex"], ("meilisearch", "elasticsearch")
     asked, rest = many["typos"], many["rest"]
     crawled = json.load(open(kept("pages")))
+    shop = shops["small"]["machines"]["x86-64"][str(SHOP)]["rows"]
 
     def named(all):
         return f"<sub>{re.sub('^.*-(?=nightly)', '', all['versions']['sic'])}</sub>"
     rows = [("a typical search", ("faster", "slower"), False, lambda e: asked["1"][e]["typical"]),
-            ("answers a second, 16 clients", ("more", "less"), True, lambda e: asked["16"][e]["a second"]),
             ("answers a second, 4,000 clients", ("more", "less"), True, lambda e: asked["4000"][e]["a second"]),
             ("start to first answer", ("faster", "slower"), False, lambda e: rest[e]["files in memory"]),
             ("memory at rest", ("less", "more"), False, lambda e: rest[e]["own"]),
-            (f"size of the program <sub>{SIZED}</sub>", ("smaller", "bigger"), False, lambda e: rest[e]["installed"])]
+            ("size of the program", ("smaller", "bigger"), False, lambda e: rest[e]["installed"])]
     out = [[f"*short titles, typos allowed* {named(many)}", *["*1 million*"] * 2], *([name, *(than(get("sic"), get(e), words, more) for e in engines)] for name, words, more, get in rows),
+           [f"*shop products* {named(shops)}", f"*{SHOP:,}*", "–"],
+           *([name, than(shop[k]["sic"], shop[k]["meilisearch"], ("faster", "slower")), "–"] for k, name in (("a price, typical", "a new price, until searches show it"), ("shop page, typical", "a whole shop page"))),
            ["*papers with abstracts*", f"*{small['documents']:,}* {named(papers)}", f"*10.3 million* {named({'versions': large['versions']['loads']})}"]]
     for k, name in (("load_seconds", "ready to search"), ("load_memory_bytes", "most memory"), ("disk_bytes", "on disk")):
         _, o, m = large["loads"][name]
@@ -222,7 +225,8 @@ def short():
     others = lambda all, *e: re.sub(r"^sic \S+(, | and )", "", versions(all, "sic", *e))
     return "\n\n".join([
         table(["sic against", *(ENGINES[e] for e in engines)], out),
-        f"<sub>The sic of each part stands in its first row. [Titles](bench/load.md): {others(many, *engines)}. Papers: {others(papers, 'meilisearch')} ([numbers](bench/meilisearch.md#100000-papers-again-with-nightly27)), "
+        f"<sub>The sic of each part stands in its first row. [Titles](bench/load.md): {others(many, *engines)}. [Shops](bench/meilisearch.md#small-shops): {others(shops, 'meilisearch')}, "
+        f"typical times. Papers: {others(papers, 'meilisearch')} ([numbers](bench/meilisearch.md#100000-papers-again-with-nightly27)), "
         f"{others({'versions': large['versions']['loads']}, 'elasticsearch')} ([numbers](bench/elasticsearch.md#five-runs-in-turns)). "
         f"Paper pages: {others(crawled, *engines)}, the others tuned to find 95% of the similar papers, where sic finds 99.8% ([numbers](bench/pages.md)).</sub>"])
 
@@ -514,7 +518,7 @@ def load():
     def numbers(first, rows):
         return table([first, *(ENGINES[e] for e in names)],
                      [[name, *(shown(get(e), unit) for e in names[:-1]), ours(get("sic"), [get(e) for e in names[:-1]], more, unit)] for name, get, unit, _, more in rows])
-    return "\n\n".join([versions(all, "sic", "meilisearch", "elasticsearch") + f", {all['date']}. The size of the program is that of sic {SIZED}.", compared("sic takes", rows), compared("sic answers a second", asked),
+    return "\n\n".join([versions(all, "sic", "meilisearch", "elasticsearch") + f", {all['date']}.", compared("sic takes", rows), compared("sic answers a second", asked),
                         folded("All numbers", numbers("", rows), numbers("answers a second", asked), numbers("a slow answer, ms", waits))])
 
 
