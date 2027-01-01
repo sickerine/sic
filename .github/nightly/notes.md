@@ -3,6 +3,16 @@ only the points that weren't there for the one before, of the others all. A poin
 
 ## What's new
 
+- Among 10.3 million papers a search that finds nothing in memory waits for the disk 36 times on average instead of 46 since 0.1.0-nightly.36, for 1.5% more bytes read. In memory the usual kinds of search cost the same as before, with the same answers, and so does the load.
+- Uploads no longer wait while sic learns how to pack your documents since 0.1.0-nightly.36, if the server was started with `--expected-documents`: on four cores all of a million papers can be found after 46.5 s instead of 59.2, on two after 81.4 s instead of 94.1, and on one after 147 s instead of 174.5.
+- `NEAR` between long lists of very common words needs 74% fewer processor cycles since 0.1.0-nightly.36: 119 million instead of 460 for the dearest such search among 300,000 papers, and 3.7 MB of memory instead of 30 on four cores, with the same answers.
+- Short questions to `/ask` need 6% fewer processor cycles since 0.1.0-nightly.36 among 20,000 papers and 11% fewer among 87,000 products, with the same answers.
+- Counts of a field's values beside a filter that leaves many documents need up to 13% fewer processor instructions since 0.1.0-nightly.36, among two million products in 39 files.
+- A search that finds nothing in memory waits for the disk less often since 0.1.0-nightly.36. Where Linux reads at most 256 kB at once, smaller requests alone bring a search with counts from 50 waits to 40, a misspelled one from 44 to 39 and a sorted one from 41 to 37, among a million papers. Disks that read 512 kB or more at once gain nothing from that part.
+- If memory ran out and systemd then stops sic, the log says so since 0.1.0-nightly.36.
+- The files have a new form again since 0.1.0-nightly.36, and a folder that an earlier nightly has written is refused with one clear error. Load your documents again, or make a dump with the version you have and start the new one with `--import-dump`.
+- Mended in 0.1.0-nightly.36: a dump made with 0.1.0-nightly.35 left out the experimental features that were turned on with options, so a server that started from it had them off. If you made one, start the new server with the same options.
+- Mended in 0.1.0-nightly.36: among many indexes, a closed one whose files can't be read any more no longer keeps the log of all others from being shortened.
 - Ordinary searches need 19% fewer processor instructions and 11% fewer cycles since 0.1.0-nightly.35 among 10.3 million papers, with the same answers (560 searches). Browsing without words gains most, 56% of the cycles, pages far down 27%, `distinct` 25% and half-typed searches 20%. Loading costs the same.
 - Filters with long lists of scattered IDs are far cheaper since 0.1.0-nightly.35: 10,000 IDs such as `W` and ten digits, among a million made-up papers, need 22 million processor instructions instead of 199, and 68 instead of 662 if the index is in 39 files.
 - Grouped searches (`distinct`) are far cheaper since 0.1.0-nightly.35 in an index of many files: with two million products in 39 files the first one over real Amazon product groups needs 111 million processor instructions instead of 4,067, and with 200,000 of them deleted a page of 20 needs 13 million instead of 2,024.
@@ -226,6 +236,10 @@ only the points that weren't there for the one before, of the others all. A poin
 
 ## What got slower
 
+- Among 10.3 million papers a search with a filter of many values that finds nothing in memory waits for the disk 64 times instead of 57 since 0.1.0-nightly.36.
+- With `--expected-documents` a load leaves more to tidy up since 0.1.0-nightly.36: on four cores sic comes to rest after 67.4 s instead of 64.0 for a million papers. At its peak it takes 1,502 MiB of memory instead of 1,309, and in the middle of the load searches need up to 17% more processor instructions, as there are more files then.
+- Words that were looked up for `/ask` stay in memory since 0.1.0-nightly.36, up to about 2 MB for each file of an index.
+- The files grow by 0.6 bytes a paper since 0.1.0-nightly.36, for `NEAR` between a common word and itself.
 - `/ask` needs 5.6% more processor cycles since 0.1.0-nightly.35 among a million papers, 7% more among 20,000 and up to 16% more in a small index of short made-up records. That's the price of its better answers.
 - With `--expected-documents`, uploads during a load of a million papers can only be found 11 to 14 seconds after they arrive in 0.1.0-nightly.35.
 - Counting a facet with very many values after a search for a word is dearer since 0.1.0-nightly.34 in an index of many files: `red` with its brands needs 174 million processor instructions instead of 161 among two million made-up products in 39 files, 8% more, and `chair` 7% more. In a joined index it isn't.
