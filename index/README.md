@@ -165,11 +165,14 @@ store.follow(note, useless: mut u64)              // Requests it all. After eigh
 
 A note that's late, dropped or about an older generation changes nothing but the time.
 
-`s.expect_models()` leaves another kind of note: this search shows records. Whoever follows it checks the index's document
-models and copies them into the memory of the process, where they stay for all readers, so that no later search waits for the
-disk to unpack what it found. Opening an index doesn't read through its models. `store.model_bytes()` tells how much is copied and how
-much isn't, `store.forget_models()` gives the copies up, and `note.keeps()` tells these notes from the others. sic keeps at most a
-sixteenth of `--max-indexing-memory` for all indexes together, and no more than 256 MB (`tasks/shelf.blood`).
+`s.expect_models()` leaves another kind of note: this search shows records. Whoever follows it checks the
+[fronts](../documents/README.md#record-layout) of the index's document models and copies them into the memory of the process,
+where they stay for all readers. The texts behind them are requested for the records of a page once these are there. Only writing
+reads through a whole model. `store.model_bytes()` tells how much is copied and how much of the fronts isn't,
+`store.forget_models()` gives the copies up, and `note.keeps()` tells these notes from the others. sic keeps at most a sixteenth
+of `--max-indexing-memory` for all indexes together, and no more than 256 MB (`tasks/shelf.blood`). Fronts that take more than
+that alone stay in the mapping, whose pages the system can take back. Each block behind a front is compared with its sum the first
+time a record needs it, and then never again while the index is open.
 
 ## Words and matches
 
@@ -593,7 +596,8 @@ the segment's number and the damaged place, so damage never gets into a new segm
 damaged one is left out of joins until the index is opened anew, and the others are joined. Opening
 one compares its end, the checksums themselves and the starts of its directories, not the rest:
 that would mean reading the whole index. Searches compare only the documents they show: each has a
-checksum, and of a long one with the wanted fields near its start only the blocks with these are read and compared. So a damaged
+checksum, and of a long one with the wanted fields near its start only the blocks with these are read and compared. Of a document model
+they compare the front, and behind it the texts that these documents have. So a damaged
 segment can still give wrong answers or end the server. Shared files and the manifest have one checksum each.
 The lists beside exact vectors (near.blood) end with one too, but it only shows that the file belongs
 to the segment: nothing compares it with the rest. A changed byte there can hide a vector. It can't

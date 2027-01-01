@@ -1,14 +1,18 @@
 namespace sic.index
 
 // The mapping of a model leaves memory like any other file's, and then each record that a search shows waits for it in many
-// places. So the first search that shows records has a copy made that stays, by a thread that also checks the model. Until it's
-// there, records are read with the mapping. An index that nobody searches gets no copy.
+// places. So the first search that shows records has a copy made of the model's front, which stays, by a thread that also checks it.
+// Until it's there, records are read with the mapping. An index that nobody searches gets no copy. The texts behind the front are
+// requested for the records of a page. Only a writer needs all of a model, and checks it whole.
 
-/// A document model that all readers of a store share. Its check has a lock of its own, for it may have to wait for the disk, and
+/// A document model that all readers of a store share. Its checks have locks of their own, for they may have to wait for the disk, and
 /// whoever only asks for the copy doesn't wait for that.
 linear struct SharedModel {
     priv sum: u64
-    priv check: Shared<Mutex<Option<sic.documents.Prepared>>>
+    priv whole: Shared<Mutex<Option<sic.documents.Prepared>>>
+    priv front: Shared<Mutex<Option<sic.documents.Prepared>>>
+    // Which blocks behind the front readers found sound, see Prepared.reader of the documents.
+    priv sound: Shared<Vec<std.sync.Atomic<u64>>>
     priv copy: Shared<Mutex<Copied>>
 }
 
@@ -18,20 +22,22 @@ priv linear struct Copied {
     busy: bool = false
 }
 
-/// A checked model in memory of its own.
-struct OwnModel { prepared: sic.documents.Prepared, bytes: Vec<u8> }
+/// A model whose front is in memory of its own.
+struct OwnModel { prepared: sic.documents.Prepared, front: Vec<u8> }
 
 /// The copy of the model with this number, while a set of mappings is in use. Taking it for each record would cost more than
 /// some searches take for the rest of it.
 linear struct Taken { id: u64, model: Shared<OwnModel> }
 
-/// A model that nobody has checked yet.
-fn SharedModel.begin(sum: u64) -> SharedModel {
+/// A model that nobody has checked yet, with the sum of its front from the manifest and so many words for the bits of its blocks.
+fn SharedModel.begin(sum: u64, words: u64) -> SharedModel {
     let none: Option<sic.documents.Prepared> = .None
-    SharedModel { sum, check: Shared.new_mutex(none), copy: Shared.new_mutex(Copied {}) }
+    SharedModel { sum, whole: Shared.new_mutex(none), front: Shared.new_mutex(none), sound: Shared.new(Vec.zeroed_atomic_u64(words)), copy: Shared.new_mutex(Copied {}) }
 }
 
-fn SharedModel.share(m: SharedModel) -> SharedModel { SharedModel { sum: m.sum, check: m.check.share(), copy: m.copy.share() } }
+fn SharedModel.share(m: SharedModel) -> SharedModel {
+    SharedModel { sum: m.sum, whole: m.whole.share(), front: m.front.share(), sound: m.sound.share(), copy: m.copy.share() }
+}
 
 /// Whether a shared file is a model.
 fn Asset.is_model(a: Asset) -> bool { a.owner is .None && a.name is .None }
@@ -39,8 +45,10 @@ fn Asset.is_model(a: Asset) -> bool { a.owner is .None && a.name is .None }
 fn share_model(m: view Option<SharedModel>) -> Option<SharedModel> { if m is .Some(x) { .Some(x.share()) } else { .None } }
 
 fn SharedModel.close(move m: SharedModel) {
-    let SharedModel { check, copy, .. } = move m
-    Shared.release_mutex(move check)
+    let SharedModel { whole, front, sound, copy, .. } = move m
+    Shared.release_mutex(move whole)
+    Shared.release_mutex(move front)
+    Shared.release(move sound)
     Shared.release_mutex_with(move copy) { move c =>
         let Copied { own, .. } = move c
         if move own is .Some(x) { Shared.release(move x) }
@@ -49,13 +57,19 @@ fn SharedModel.close(move m: SharedModel) {
 
 fn close_model(move m: Option<SharedModel>) { if move m is .Some(x) { SharedModel.close(move x) } }
 
-/// What the check of these bytes found, which are the model's. The first to need it checks them while others wait.
-fn SharedModel.prepared(m: SharedModel, bytes: [u8]) -> sic.documents.Prepared fails { Error } {
-    Shared.with_mutex(m.check) { mut known =>
+/// What the check of these bytes found, which are the model's, all of which a writer needs. The first to need it checks them while
+/// others wait.
+fn SharedModel.prepared(m: SharedModel, bytes: [u8]) -> sic.documents.Prepared fails { Error } { checked_once(m.whole, bytes, m.sum, true)? }
+
+// The same for the front alone, which is all that a reader needs first.
+priv fn SharedModel.prepared_front(m: SharedModel, bytes: [u8]) -> sic.documents.Prepared fails { Error } { checked_once(m.front, bytes, m.sum, false)? }
+
+priv fn checked_once(known: Shared<Mutex<Option<sic.documents.Prepared>>>, bytes: [u8], sum: u64, whole: bool) -> sic.documents.Prepared fails { Error } {
+    Shared.with_mutex(known) { mut known =>
         match known {
             .Some(p) => p,
             .None => {
-                let p = sic.documents.Prepared.reopen(bytes, m.sum) catch { _ => fail damaged("document model") }
+                let p = sic.documents.Prepared.reopen(bytes, sum, whole) catch { _ => fail damaged("document model") }
                 known = .Some(p)
                 p
             },
@@ -83,7 +97,7 @@ fn leave_models(move taken: Vec<Taken>) {
 /// Whether there's no copy yet and nobody makes one.
 fn SharedModel.lacks_own(m: SharedModel) -> bool { Shared.with_mutex(m.copy) { mut c => c.own is .None && !c.busy } }
 
-/// Copies these bytes, which are the model's, unless that's done.
+/// Copies the front of these bytes, which are the model's, unless that's done.
 fn SharedModel.keep(m: SharedModel, bytes: [u8]) fails { Error } {
     let mine = Shared.with_mutex(m.copy) { mut c =>
         let free = c.own is .None && !c.busy
@@ -92,7 +106,9 @@ fn SharedModel.keep(m: SharedModel, bytes: [u8]) fails { Error } {
     }
     if !mine { return }
     errdefer Shared.with_mutex(m.copy) { mut c => c.busy = false }
-    let own: Option<Shared<OwnModel>> = .Some(Shared.new(OwnModel { prepared: m.prepared(bytes)?, bytes: bytes.to_vec() }))
+    let prepared = m.prepared_front(bytes)?
+    let front = bytes[..sic.documents.front_size(bytes)].to_vec()
+    let own: Option<Shared<OwnModel>> = .Some(Shared.new(OwnModel { prepared, front }))
     Shared.with_mutex(m.copy) { mut c =>
         std.mem.swap(mut c.own, mut own)
         c.busy = false
@@ -101,10 +117,14 @@ fn SharedModel.keep(m: SharedModel, bytes: [u8]) fails { Error } {
 }
 
 /// Fails if one of the models that records are read or written with is damaged. Nothing is written to an index before that.
-fn Generation.check_models(st: Generation) fails { Error } {
+fn Generation.check_models(st: Generation) needs { std.sys.Fs } fails { Error } {
     let latest = st.info.latest_model()
     for i in 0..st.models.len() {
-        if st.models[i] is .Some(m) && (st.is_read(i) || st.info.assets[i].id == latest) { let _ = m.prepared(st.assets[i].view_of())? }
+        let .Some(m) = st.models[i] else { continue }
+        let a = st.info.assets[i]
+        if !st.is_read(i) && a.id != latest { continue }
+        if Shared.with_mutex(m.whole, { mut known => known is .None }) { ask_for_model(st.dir, a, a.bytes) }
+        let _ = m.prepared(st.assets[i].view_of())?
     }
 }
 
@@ -115,14 +135,15 @@ priv fn SharedModel.forget(m: SharedModel) {
     if move own is .Some(x) { Shared.release(move x) }
 }
 
-/// The bytes of this index's models that have a copy, together with the tables of where its keys' rows are, and of the models without one.
+/// The bytes of the fronts of this index's models that have a copy, together with the tables of where its keys' rows are, and of the
+/// fronts of those without one.
 pub fn Store.model_bytes(s: Store) -> (u64, u64) {
     let (own, rest) = (0u64, 0u64)
     Shared.with_mutex(s.pool) { mut p =>
         for c in p.checked {
             if c.near is .Some(x) { own += Shared.with_mutex(x) { mut n => n.bytes() } }
             let .Some(m) = c.model else { continue }
-            let n = if p.info.assets.find_index({ a => a.id == c.id }) is .Some(i) { p.info.assets[i].bytes } else { 0u64 }
+            let n = if p.info.assets.find_index({ a => a.id == c.id }) is .Some(i) { p.info.assets[i].front_bytes() } else { 0u64 }
             if m.lacks_own() { rest += n } else { own += n }
         }
     }
@@ -135,15 +156,25 @@ pub fn Store.forget_models(s: Store) {
     Shared.with_mutex(s.pool) { mut p => for c in p.checked { if c.model is .Some(m) { m.forget() } } }
 }
 
+// Lends `read` a record if that and its model make sense, and returns whether they do.
+priv fn Segment.lend(s: Segment, local: u32, model: Result<sic.documents.Model, sic.documents.Error>, read: (sic.documents.Model, [u8]) -> bool) -> bool {
+    if model is .Ok(m) && (try s.stored(local, m)) is .Ok((decoder, record)) { read(decoder, record) } else { false }
+}
+
 /// Lends `read` a stored record and the model it was written with. `read` returns whether it made sense.
 fn Generation.read_record(st: Generation, p: Place, read: (sic.documents.Model, [u8]) -> bool) fails { Error } {
     let s = st.segment(p.piece)
     let id = st.info.pieces[p.piece].model
-    let sound = if st.taken.find_index({ t => t.id == id }) is .Some(i) {
-        st.taken[i].model.with { o => if (try o.prepared.model(o.bytes)) is .Ok(model) && (try s.stored(p.local, model)) is .Ok((decoder, record)) { read(decoder, record) } else { false } }
-    } else {
-        let (decoder, record) = s.stored(p.local, st.model_for(p.piece)?)?
-        read(decoder, record)
+    let sound = if id == 0 { s.lend(p.local, .Ok(empty_model()?), read) } else {
+        let i = st.info.assets.find_index({ a => a.id == id }) ?? fail damaged("missing model")
+        let file: [u8] = st.assets[i].view_of()
+        let .Some(m) = st.models[i] else { fail damaged("missing model") }
+        if st.taken.find_index({ t => t.id == id }) is .Some(k) {
+            st.taken[k].model.with { o => m.sound.with { bits => s.lend(p.local, try o.prepared.reader(o.front, file, bits), read) } }
+        } else {
+            let prepared = m.prepared_front(file)?
+            m.sound.with { bits => s.lend(p.local, try prepared.reader(file[..sic.documents.front_size(file)], file, bits), read) }
+        }
     }
     if !sound { fail damaged("document record") }
 }
@@ -168,13 +199,13 @@ pub fn Snapshot.expect_models(s: Snapshot) {
 /// Whether there's a segment whose records need this model.
 priv fn Generation.is_read(st: Generation, i: u64) -> bool { st.info.pieces.any({ p => p.model == st.info.assets[i].id }) }
 
-/// Reads those models from the disk, checks and copies them, and learns where the records start.
+/// Reads the fronts of those models from the disk, checks and copies them, and learns where the records start.
 fn Generation.keep_models(st: Generation) needs { std.sys.Fs } fails { Error } {
     for i in 0..st.files.len() { st.learn_starts(i) }
     for i in 0..st.models.len() {
         let .Some(m) = st.models[i] else { continue }
         if !st.is_read(i) || !m.lacks_own() { continue }
-        ask_for_model(st.dir, st.info.assets[i])
+        ask_for_model(st.dir, st.info.assets[i], st.info.assets[i].front_bytes())
         m.keep(st.assets[i].view_of())?
     }
 }
@@ -198,8 +229,41 @@ priv fn Generation.learn_starts(st: Generation, i: u64) needs { std.sys.Fs } {
     }
 }
 
-fn ask_for_model(dir: str, a: Asset) needs { std.sys.Fs } {
+/// Asks for so many bytes from the start of a model.
+fn ask_for_model(dir: str, a: Asset, bytes: u64) needs { std.sys.Fs } {
     let .Ok(fd) = try std.sys.Fs.open(asset_path(dir, a.id), .Read) else { return }
-    ask(fd, 0, a.bytes)
+    ask(fd, 0, bytes)
     std.sys.Fs.close_quiet(move fd)
+}
+
+// A record has texts from about so many blocks behind the front.
+priv const BLOCKS_OF_RECORD: u64 = 16
+
+/// Asks for the texts that these records have from behind the fronts of their models. The records were requested, and it waits for them.
+fn Generation.prefetch_texts(st: Generation, rows: [RowHint]) needs { std.sys.Fs } {
+    let places: Vec<(u64, u64)> = []
+    for i in 0..st.models.len() {
+        let a = st.info.assets[i]
+        if st.models[i] is .None { continue }
+        let wanted = [row for row in rows if st.info.pieces[row.piece].model == a.id]
+        if wanted.is_empty() { continue }
+        places.clear()
+        if wanted.len() * BLOCKS_OF_RECORD >= a.bytes >> 12 { places.push((a.front_bytes(), a.bytes)) }
+        else {
+            for row in wanted {
+                // Whoever shows a damaged record gets the error.
+                let _ = try st.read_record(Place { piece: row.piece, local: row.local }) { model, record =>
+                    model.texts(record, mut places)
+                    true
+                }
+            }
+        }
+        if places.is_empty() { continue }
+        places.sort_unstable()
+        let .Ok(fd) = try std.sys.Fs.open(asset_path(st.dir, a.id), .Read) else { continue }
+        let (run, budget) = (Pages {}, std.u64.MAX)
+        for (from, to) in places { run.include(fd, from, std.num.min(to, a.bytes), mut budget) }
+        run.send(fd, mut budget)
+        std.sys.Fs.close_quiet(move fd)
+    }
 }
