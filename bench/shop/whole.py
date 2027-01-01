@@ -346,10 +346,10 @@ def summary(a, lines, last=False):
     if clients:
         busy, busiest = max(clients, key=lambda c: c[0]["busy"]), max(clients, key=lambda c: c[0]["busiest"])
         out += [f"The clients had {busy[0]['cores']} cores and used at most {busy[0]['busy']:.0%} of them ({busy[1]}). The busiest of their processes used {busiest[0]['busiest']:.0%} of a core ({busiest[1]}). "
-                f"They held at most {max(c['memory'] for c, _ in clients) / 1e9:.1f} GB.", ""]
+                f"They held at most {max(c['memory'] for c, _ in clients) / 1e9:.1f} GB, counted after each part.", ""]
     used = [(name, [r["used"] for r in rs if "used" in r]) for name, rs in by.items()]
     if any(u for _, u in used):
-        out += ["## What they used", "", "| | its share of pages in memory, MB (PSS) | most in memory, MB (VmHWM) | disk, GB | others on our cores | taken by the host | load of the machine, mean and most |", "|---|---:|---:|---:|---:|---:|---:|"]
+        out += ["## What they used", "", "| | larger share of memory before and after, MB (PSS) | most in memory, MB (VmHWM) | disk, GB | others on our cores | taken by the host | load of the machine, mean and most |", "|---|---:|---:|---:|---:|---:|---:|"]
         out += [f"| {name} | {middle([x['PSS'] / 1e6 for x in u])} | {middle([x['VmHWM'] / 1e6 for x in u])} | {middle([x['disk'] / 1e9 for x in u], '{:,.1f}')} | {middle([x['others'] * 100 for x in u], '{:.1f}%')} | "
                 f"{middle([x['stolen'] * 100 for x in u], '{:.1f}%')} | {middle([x['load']['mean'] for x in u], '{:.1f}')}, {max(x['load']['most'] for x in u):.1f} |" for name, u in used if u]
         out += ["", "This is what was used, not a limit. PSS and VmHWM contain cached files that the engine has mapped. *Others* is the time that programs which aren't of this race ran on its cores.", ""]

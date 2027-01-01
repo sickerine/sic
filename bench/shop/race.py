@@ -249,7 +249,7 @@ class Watch:
         self.engine, self.over, self.high, self.user, self.system = engine, threading.Event(), {}, {}, {}
         self.pss, self.disk, self.loads, self.looks, self.slowest = 0, 0, [], 0, 0
         self.began, self.first, self.mine, self.held = now(), self.ticks(), os.times(), self.throttled()
-        self.look(True)
+        self.look(True, pages=True)
         self.base = sum(self.user.values()), sum(self.system.values())
         self.thread = threading.Thread(target=self.follow, daemon=True)
         self.thread.start()
@@ -278,7 +278,7 @@ class Watch:
                 path = os.path.dirname(path)
         return most
 
-    def look(self, files=False):
+    def look(self, files=False, *, pages=False):
         began, pss, disk = now(), 0, sum(machine.sizes(self.engine.files()).values()) if files else 0
         for pid in self.engine.group.processes():
             try:
@@ -286,7 +286,9 @@ class Watch:
                 self.user[pid], self.system[pid] = int(x[11]), int(x[12])
                 high = [line for line in open(f"/proc/{pid}/status") if line.startswith("VmHWM")]
                 self.high[pid] = int(high[0].split()[1]) << 10 if high else 0
-                pss += next(int(line.split()[1]) << 10 for line in open(f"/proc/{pid}/smaps_rollup") if line.startswith("Pss:"))
+                # Walking the pages holds the engine's mapping lock. Do it only before and after the timed work.
+                if pages:
+                    pss += next(int(line.split()[1]) << 10 for line in open(f"/proc/{pid}/smaps_rollup") if line.startswith("Pss:"))
                 if files:
                     # Files without a name any more take room as well.
                     for f in os.scandir(f"/proc/{pid}/fd"):
@@ -301,14 +303,14 @@ class Watch:
         return now() - began
 
     def follow(self):
-        # Each second, but going through the pages of a large engine may take long. It shouldn't take more than a hundredth of the time.
+        # Each second, but going through many files may take long. It shouldn't take more than a hundredth of the time.
         while not self.over.wait(max(1, 100 * self.look(self.looks % 10 == 0))):
             pass
 
     def result(self):
         self.over.set()
         self.thread.join()
-        self.look(True)
+        self.look(True, pages=True)
         t, mine = os.times(), self.mine
         all = (now() - self.began) * os.sysconf("SC_CLK_TCK") * len(CORES)
         programs, kernel, stolen = (b - a for a, b in zip(self.first, self.ticks()))
@@ -579,11 +581,12 @@ def falls_behind(minutes, rate):
     return len(last) == GROWS + 1 and all(x < y for x, y in zip(last, last[1:])) and last[-1] > rate * LATE
 
 
-def timed(what, args, more, out):
-    """One client, which says in the end how many seconds of processor time it took."""
+def timed(what, args, more, out, counted):
+    """One client, which says in the end how many seconds of processor time it took. Then it stays until its memory has been counted."""
     began = time.process_time()
     what(*args, **more)
     out.put(time.process_time() - began)
+    counted.wait()
 
 
 def held_by(processes):
@@ -599,7 +602,7 @@ def held_by(processes):
 
 def phase(engine, a, table, products, questions, seconds, kind="mix", rate=None, updates=True, searches=False, probe=False, most=None):
     begin, sent, out = now() + 0.3, mp.Value("q", 0), {k: mp.Queue() for k in "usp"}
-    jobs, spent, memory = [], mp.Queue(), 0
+    jobs, spent, counted = [], mp.Queue(), mp.Event()
     # The rule is for the rate that's asked for while people search. The search for the most a second has steps of its own.
     stop, ruled, waited, ended, giving_up = mp.Event(), bool(rate and searches), [], None, None
     # When more changes were done the last time that was looked, and how many. A batch in the works counts once it's done.
@@ -613,7 +616,7 @@ def phase(engine, a, table, products, questions, seconds, kind="mix", rate=None,
         return w
 
     def client(kind, what, *args, **more):
-        jobs.append((kind, mp.Process(target=timed, args=(what, args, more, spent))))
+        jobs.append((kind, mp.Process(target=timed, args=(what, args, more, spent, counted))))
     for i in range(a.senders if updates else 0):
         client("u", many_senders, engine, i, a.senders, a, table, products, kind, rate, seconds, begin, sent, most, stop, out=out["u"])
     for i in range(a.clients if searches else 0):
@@ -631,8 +634,6 @@ def phase(engine, a, table, products, questions, seconds, kind="mix", rate=None,
             raise SystemExit(f"a client failed, see the log: {failed}")
         if a.times:
             reads.append((round(now() - begin, 2), machine.loaded(engine.group)))
-        if not memory and now() > begin + seconds * 0.8:
-            memory = held_by([mp.current_process(), *(j for _, j in jobs)])
         # Changes that were due but aren't done.
         due = min(now() - begin, seconds) * rate if rate else sent.value
         behind.append(round(due - sent.value + still() * a.batch))
@@ -645,7 +646,6 @@ def phase(engine, a, table, products, questions, seconds, kind="mix", rate=None,
             if ruled and falls_behind(waited, rate):
                 ended = now()
                 stop.set()
-                memory = memory or held_by([mp.current_process(), *(j for _, j in jobs)])
                 break
     if ruled and not ended:
         giving_up = threading.Timer(max(0, begin + seconds + GROWS * MINUTE - now()), stop.set)
@@ -664,11 +664,9 @@ def phase(engine, a, table, products, questions, seconds, kind="mix", rate=None,
                     raise SystemExit(f"a client failed, see the log: {failed}")
     for k, _ in jobs:
         got[k].append(told(out[k]))
-    for _, j in jobs:
-        j.join()
-    over = now()
     took = [told(spent) for _ in jobs]
-    result["clients"] = {"cores": len(cores()[1]), "busy": round(sum(took) / (over - begin) / len(cores()[1]), 3), "busiest": round(max(took) / (over - begin), 3), "memory": memory}
+    over = now()
+    result["clients"] = {"cores": len(cores()[1]), "busy": round(sum(took) / (over - begin) / len(cores()[1]), 3), "busiest": round(max(took) / (over - begin), 3)}
     over = ended or begin + seconds
     while left := still():
         if ruled and not ended and now() > over + GROWS * MINUTE:
@@ -696,6 +694,11 @@ def phase(engine, a, table, products, questions, seconds, kind="mix", rate=None,
     if updates and not searches:
         quiet(engine)
         result["cpu"], result["written"] = round(engine.group.cpu() - cpu, 2), machine.written(engine.group) - b
+    # Only now that nothing is timed any more, as it would hold up a client too.
+    result["clients"]["memory"] = held_by([mp.current_process(), *(j for _, j in jobs)])
+    counted.set()
+    for _, j in jobs:
+        j.join()
     if searches:
         all = {}
         for took, _ in got["s"]:
@@ -843,7 +846,9 @@ def run(a):
         if a.changed:
             json.dump(table, open(a.changed, "w"))
     finally:
-        # Also what there is if it was ended early, which then has no `wrong`.
+        # Also what there is if it was ended early, which then has no `wrong`. Clients that still wait to be counted would wait for ever.
+        for child in mp.active_children():
+            child.kill()
         engine.stop()
         say(**result)
 
