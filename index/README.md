@@ -139,6 +139,7 @@ search itself, so these are for that case only:
 ```blood
 s.prefetch_spellings(words: [ReadWord], pairs: bool)  // What looking up edits and splits reads.
 s.prefetch_counts(docs: [u32])                        // The word counts of a few documents.
+s.prefetch_places(words: [Postings], docs: [u32])     // Where words are in a few documents, and their word counts.
 s.prefetch_all_counts()                               // Those of all documents, in fewer, longer reads.
 s.prefetch_documents(docs: [u32])                     // The stored records of a page.
 ```
@@ -156,6 +157,7 @@ s.expect_records(docs: [u32]) -> bool
 p.waits(s, docs: [u32]) -> bool                      // Only looks, at where these documents have the word.
 p.expect(s, n: u64, bits: [u64]) -> u64           // The word counts of rows with this word, and from which window on to call it again.
 ahead.reach(s, piece: u64, from: u32, rows: u64)     // A `LengthsAhead`: ranking goes on from this row of a segment.
+columns.reach(s, window: u64, piece: u64) { => fields }  // A `ColumnsAhead`: a filter, sort or count looks at these columns there.
 Store.hinting(store, sink: Sink<Upcoming>) -> Store  // Where the notes go. Without it nothing is said.
 store.follow(note, useless: mut u64)              // Requests it all. After eight in a row about nothing that was missing,
                                                   // only if one of a few other places is.
