@@ -345,36 +345,73 @@ priv fn named(d: Dictionary, piece: u64, x: sic.spellings.Lists) -> Option<Name>
     .Some(Name { piece, list: h.list })
 }
 
-// No cut starts this far into a word, so the place holds whether a short word is finished.
-priv const FINISHED: u64 = 65535
+/// What's remembered of a word that costs too much to decide.
+priv const DEAR: u64 = 2
 
 /// Is this a word in at least one in ten of the documents containing it or an extension?
-/// If nothing begins this way either, there's no completion to wait for. Unlike ranking a prefix,
-/// count every spelling, and each live row only once.
-pub fn Snapshot.finished(s: Snapshot, word: str, until: u64 = std.u64.MAX) -> bool {
+pub fn Snapshot.finished(s: Snapshot, word: str, until: u64 = std.u64.MAX) -> bool { s.finish(word, until) ?? false }
+
+/// What deciding whether a word is finished may cost, as estimated before counting: rows of its spellings' lists, and a step for
+/// each list in each window of rows, or for one letter the rows alone. Looking up how many documents have the word itself isn't part of it.
+pub const FINISH_PRICE: u64 = 1 << 20
+
+/// Whether the word is finished, or nothing if counting it would read more than `price`. If nothing begins this way
+/// either, there's no completion to wait for. Unlike ranking a prefix, count every spelling, and each live row only once.
+pub fn Snapshot.finish(s: Snapshot, word: str, until: u64 = std.u64.MAX, price: u64 = FINISH_PRICE) -> Option<bool> {
     let limit = 10 * s.df(word)
-    if limit >= s.len() { return true }
+    if limit >= s.len() { return .Some(true) }
     // The short prefixes have their union on disk. Opening every spelling of a letter can cost more
     // than the whole search. With no literal, one live extension is enough to decide below.
     if limit > 0 && word.len() <= PREFIX_BYTES && s.uncapped(word) {
         // It only changes with the generation, so it's remembered beside the cuts, and as long as what it took to count.
         // The stored counts and the dictionary usually decide it without opening a list.
-        let known = s.best_cut(word, FINISHED) { =>
-            let (least, most) = s.prefix_bounds(word, limit, until)
-            if least > limit { return .Some((0u64, most)) }
-            if most <= limit { return .Some((1u64, most)) }
-            let finished = s.within_limit(s.prefix_postings(word), limit, until)
-            if until != std.u64.MAX && std.perf.now_ns() >= until { return .None }
-            .Some((if finished { 1u64 } else { 0u64 }, s.len()))
-        }
-        return known == .Some(1)
+        // Only the usual price is remembered.
+        let known: Option<u64> = if price == FINISH_PRICE { s.best_cut(word, FINISHED) { => s.count_short(word, limit, price, until) } }
+            else if s.count_short(word, limit, price, until) is .Some((at, _)) { .Some(at) } else { .None }
+        return if known == .Some(DEAR) { .None } else { .Some(known == .Some(1)) }
     }
     let v = Vocabulary.new(s, word)
     let names: Vec<Name> = []
     let lists = Postings.new()
-    let most = 0u64
+    let (most, steps) = (0u64, 0u64)
     while !v.heap.is_empty() {
-        if until != std.u64.MAX && std.perf.now_ns() >= until { return false }
+        if until != std.u64.MAX && std.perf.now_ns() >= until { return .Some(false) }
+        v.take(s, mut names)
+        let least = 0u64
+        for n in names {
+            most += n.list.df
+            least += std.num.max(1, n.list.df.saturating_sub(s.segment(n.piece).removed_rows.to_u64()))
+        }
+        if least > limit { return .Some(false) }
+        steps += names.len() * s.windows()
+        if most + steps > price { return .None }
+        lists.add_names(names)
+    }
+    if most <= limit { return .Some(true) }
+    lists.by_segment(s)
+    .Some(s.within_limit(lists, limit, until))
+}
+
+/// Whether telling if the word is finished is estimated to read more than [[FINISH_PRICE]], found from the dictionary without
+/// counting the union, so that a search can choose its way before it starts. [[Snapshot.finish]] then gives nothing exactly for these.
+pub fn Snapshot.dear(s: Snapshot, word: str) -> bool {
+    let limit = 10 * s.df(word)
+    if limit >= s.len() { return false }
+    if limit > 0 && word.len() <= PREFIX_BYTES && s.uncapped(word) {
+        // What the bounds decide is remembered as the count would be. A count still to do is left to it.
+        let known = s.best_cut(word, FINISHED) { =>
+            let (least, most, reads) = s.prefix_bounds(word, limit, FINISH_PRICE, std.u64.MAX)
+            if least > limit { return .Some((0u64, most)) }
+            if most <= limit { return .Some((1u64, most)) }
+            if reads > FINISH_PRICE { return .Some((DEAR, most)) }
+            .None
+        }
+        return known == .Some(DEAR)
+    }
+    let v = Vocabulary.new(s, word)
+    let names: Vec<Name> = []
+    let (most, steps) = (0u64, 0u64)
+    while !v.heap.is_empty() {
         v.take(s, mut names)
         let least = 0u64
         for n in names {
@@ -382,17 +419,30 @@ pub fn Snapshot.finished(s: Snapshot, word: str, until: u64 = std.u64.MAX) -> bo
             least += std.num.max(1, n.list.df.saturating_sub(s.segment(n.piece).removed_rows.to_u64()))
         }
         if least > limit { return false }
-        lists.add_names(names)
+        steps += names.len() * s.windows()
+        if most + steps > FINISH_PRICE { return true }
     }
-    if most <= limit { return true }
-    lists.by_segment(s)
-    s.within_limit(lists, limit, until)
+    false
+}
+
+/// For a short word: 1 if finished, 0 if not, [[DEAR]] if that costs more than the price, each with how many rows it took.
+priv fn Snapshot.count_short(s: Snapshot, word: str, limit: u64, price: u64, until: u64) -> Option<(u64, u64)> {
+    let (least, most, reads) = s.prefix_bounds(word, limit, price, until)
+    if least > limit { return .Some((0u64, most)) }
+    if most <= limit { return .Some((1u64, most)) }
+    // A walk cut short by the deadline says nothing of the price, and nothing of it is remembered.
+    if until != std.u64.MAX && std.perf.now_ns() >= until { return .None }
+    if reads > price { return .Some((DEAR, most)) }
+    let finished = s.within_limit(s.prefix_postings(word), limit, until)
+    if until != std.u64.MAX && std.perf.now_ns() >= until { return .None }
+    .Some((if finished { 1u64 } else { 0u64 }, s.len()))
 }
 
 /// Bounds on the live documents with the word or a longer spelling, first from what segments store for the beginning, else
 /// their rows, then from the dictionary: each spelling is in at least its live documents, and all of them in no more than their sum.
-/// Returns as soon as the lower bound passes the limit. Removed rows only make the union smaller.
-fn Snapshot.prefix_bounds(s: Snapshot, word: str, limit: u64, until: u64) -> (u64, u64) {
+/// Returns as soon as the lower bound passes the limit. Removed rows only make the union smaller. Third, what counting the union
+/// would read, or at least more than `price`.
+fn Snapshot.prefix_bounds(s: Snapshot, word: str, limit: u64, price: u64, until: u64) -> (u64, u64, u64) {
     let df = s.df(word)
     let (stored, most) = (0u64, df)
     for piece in 0..s.segments() {
@@ -406,10 +456,10 @@ fn Snapshot.prefix_bounds(s: Snapshot, word: str, limit: u64, until: u64) -> (u6
     }
     let least = std.num.max(stored, df)
     // Opening every spelling of a letter can cost more than counting the union.
-    if one_letter(word) || least > limit || most <= limit { return (least, most) }
+    if one_letter(word) || least > limit || most <= limit { return (least, most, most) }
     let v = Vocabulary.new(s, word)
     let names: Vec<Name> = []
-    let total = 0u64
+    let (total, steps) = (0u64, 0u64)
     while !v.heap.is_empty() {
         if until != std.u64.MAX && std.perf.now_ns() >= until { break }
         v.take(s, mut names)
@@ -419,10 +469,13 @@ fn Snapshot.prefix_bounds(s: Snapshot, word: str, limit: u64, until: u64) -> (u6
             live += n.list.df.saturating_sub(s.segment(n.piece).removed_rows.to_u64())
         }
         least = std.num.max(least, live)
-        if least > limit { return (least, most) }
+        if least > limit { return (least, most, most) }
+        // Past the price the count is given up, and so is the rest of the walk.
+        steps += names.len() * s.windows()
+        if total + steps > price { return (least, most, total + steps) }
     }
     if v.heap.is_empty() { most = std.num.min(most, total) }
-    (least, most)
+    (least, most, most + steps)
 }
 
 priv fn Snapshot.within_limit(s: Snapshot, lists: Postings, limit: u64, until: u64) -> bool {
