@@ -1,0 +1,322 @@
+namespace sic.tasks
+
+// A stop can leave the rows and the catalog for a start. They only describe the safe prefix. The log
+// ends with a receipt for those exact bytes. Any later record or a torn file means an ordinary replay.
+//
+// log.rows   u64 where the receipt goes, catalog, queue, u64 where the queue starts
+// catalog    other changes, entries with a number for their fields, counts and settings (NONE and
+//            the layout itself the first time)
+// queue      stretches to check per index, index names, rows, batches, commits still in the log
+// receipt    SAFE, u64 up to where the log is safe, u64 hash of log.rows with the mark of this log
+
+priv const RECEIPT: u64 = HEAD + 17
+priv const PER_INDEX: u64 = 512 << 10
+priv const MOST_ROWS: u64 = 64 << 20
+
+/// Writes down a safe prefix with no unfinished work. The receipt itself is no promise and needs no sync.
+fn Queue.leave_rows(mut q: Queue, path: str, least: u64) needs { std.sys.Fs } fails { Error } {
+    let safe = q.log.safe_prefix()
+    if safe < least || safe <= START || safe > q.log.end || q.log.moved || q.log.left || q.log.loose || q.log.failed { return }
+    // Each directory and the records left over are limited below. One large index
+    // mustn't have to read a long history just to answer the first question.
+    if q.saved == safe || q.log.end - safe > FILL { return }
+    if safe > (q.rows.len() + 1) * PER_INDEX { return }
+    if !q.open.is_empty() || !q.failed.is_empty() || !q.swaps.is_empty() { return }
+    let saved = Queue.new(Log.open(path)?)
+    defer Queue.close(move saved)
+    let c = Catalog.new()
+    let frames: Vec<(u64, u32)> = []
+    let end = q.log.each(safe) { record, at =>
+        let _ = saved.take(mut c, record, at)?
+        if record[0] != SAFE && record[0] != TRIED && record[0] != VOID { frames.push((at, owner_of(c, record))) }
+    }?
+    if end != safe || !saved.failed.is_empty() || !saved.swaps.is_empty() || saved.rows.any({ r => !r.is_over() }) { return }
+    if frames.is_empty() { return }
+    saved.stretches = saved.ranges(c, frames, safe)
+    let prev = NONE
+    let size = 0u64
+    for x in saved.stretches {
+        if x.dir != prev { prev = x.dir; size = 0 }
+        size += x.to - x.from
+        if size > PER_INDEX { return }
+    }
+    let b = saved.rows_of(c, q.log.end)
+    if b.len() > MOST_ROWS { return }
+    write_quickly("$path.rows", b)?
+    let receipt = std.bytes.Bytes.new()
+    receipt.push_byte(SAFE)
+    receipt.push_u64_le(safe)
+    receipt.push_u64_le(std.hash.wyhash(b, q.log.mark))
+    let _ = q.log.append(receipt)?
+}
+
+linear struct SavedRows { queue: Queue, catalog: Catalog, end: u64 }
+
+/// The last receipt is only a hint. Without a match, start at the beginning.
+fn saved_rows(path: str, safe: u64) -> Option<SavedRows> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if safe < START { return .None }
+    let b = {
+        let fd = std.sys.Fs.open("$path.rows", .Read) catch { _ => return .None }
+        defer std.sys.Fs.close_quiet(move fd)
+        let n = std.sys.Fs.size(fd) catch { _ => return .None }
+        if n > MOST_ROWS { return .None }
+        let bytes = std.bytes.Bytes.with_capacity(n)
+        while bytes.len() < n {
+            if (std.sys.Fs.read_at(fd, bytes.len(), n - bytes.len(), mut bytes) catch { _ => return .None }) == 0 { return .None }
+        }
+        move bytes
+    }
+    if b.len() < 16 { return .None }
+    let at = std.bytes.load_u64_le(b, 0)
+    let l = Log.open(path)?
+    if !l.accepts(b, at, safe) {
+        Log.close(move l)
+        return .None
+    }
+    let q = Queue.new(move l)
+    errdefer Queue.close(move q)
+    let from = std.bytes.load_u64_le(b, b.len() - 8)
+    if from < 8 || from > b.len() - 8 { fail bad_record() }
+    let c = scope {
+        let catalog = fork { saved_catalog(b.view_of()[8..from])? }
+        let rows = try q.use_rows(b.view_of()[from..b.len() - 8])
+        let c = std.tasks.Task.join(move catalog)?
+        rows?
+        move c
+    }
+    q.saved = safe
+    q.source = path.clone()
+    .Some(SavedRows { queue: move q, catalog: move c, end: at + RECEIPT })
+}
+
+priv fn Log.accepts(l: Log, b: [u8], at: u64, safe: u64) -> bool needs { std.sys.Fs } {
+    if at < safe || at > l.end || l.end - at < RECEIPT || l.end - safe > 2 * FILL + RECEIPT { return false }
+    let .Ok(tail) = try l.read(safe, l.end - safe) else { return false }
+    let pos = 0u64
+    while pos < at - safe {
+        let .Some((from, to)) = next_record(tail, mut pos, l.mark) else { return false }
+        if to != from + 9 || tail.view_of()[from] != SAFE || std.bytes.load_u64_le(tail, from + 1) > safe { return false }
+    }
+    if pos != at - safe { return false }
+    let .Some((from, to)) = next_record(tail, mut pos, l.mark) else { return false }
+    if to != from + 17 || tail.view_of()[from] != SAFE || std.bytes.load_u64_le(tail, from + 1) != safe { return false }
+    std.hash.wyhash(b, l.mark) == std.bytes.load_u64_le(tail, from + 9) && all_zero(tail.view_of()[to..tail.len()])
+}
+
+priv fn saved_catalog(bytes: [u8]) -> Catalog fails { Error } {
+    let f = Fields.new(bytes)
+    let c = Catalog.new()
+    for _ in 0..f.count(4)? {
+        let size = f.count(1)?
+        let record = f.r.take(size.to_u64()) ?? fail bad_record()
+        c.apply(change_of(record) ?? fail bad_record())
+    }
+    for _ in 0..f.count(4)? {
+        let entry = f.entry()?
+        let place = f.small()
+        if place == NONE {
+            place = c.layouts.len().to_u32()
+            c.layouts.push(std.json.decode<Layout>(f.text()?) ?? fail bad_record())
+        }
+        if place.to_u64() >= c.layouts.len() { fail bad_record() }
+        c.layout.insert(entry.dir, place)
+        c.put_entry(move entry)
+    }
+    if f.r.remaining() != 0 { fail bad_record() }
+    c
+}
+
+priv fn Queue.rows_of(q: Queue, c: Catalog, end: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(end)
+    let other = c.other_changes()
+    b.push_u32_le(other.len().to_u32())
+    for x in other {
+        let record = change_record(x)
+        b.push_u32_le(record.len().to_u32())
+        b.push_bytes(record)
+    }
+    let layouts: Map<str, u32> = Map.new()
+    b.push_u32_le(c.indexes.len().to_u32())
+    let entries = c.indexes.values()
+    for e in mut entries {
+        let text = std.json.encode(Layout { fields: std.mem.take(mut e.fields), counts: std.mem.take(mut e.counts), settings: c.settings.lookup(e.uid) })
+        let record = change_record(.Index { entry: e.clone() })
+        b.push_bytes(record.view_of()[2..record.len()])
+        if layouts.lookup(text) is .Some(n) { b.push_u32_le(n) } else {
+            layouts.insert(text.clone(), layouts.len().to_u32())
+            b.push_u32_le(NONE)
+            push_text(mut b, text)
+        }
+    }
+    let from = b.len()
+    b.push_u32_le(q.stretches.len().to_u32())
+    for x in q.stretches {
+        b.push_u32_le(x.dir)
+        b.push_u64_le(x.from)
+        b.push_u64_le(x.to)
+    }
+    b.push_u32_le(q.names.len().to_u32())
+    for name in q.names { push_text(mut b, name) }
+    b.push_u32_le(q.rows.len().to_u32())
+    for r in q.rows {
+        b.push_u32_le(r.uid)
+        b.push_u32_le(r.batch)
+        b.push_u32_le(r.canceled_by)
+        b.push_u32_le(r.index)
+        b.push_u32_le(r.other)
+        b.push_byte(r.kind.number().to_u8())
+        b.push_byte(r.status.number().to_u8())
+        b.push_byte(if r.noted { 1 } else { 0 })
+        b.push_u64_le(r.enqueued.to_u64())
+        b.push_u64_le(r.started.to_u64())
+        b.push_u64_le(r.finished.to_u64())
+        b.push_u64_le(r.at)
+        b.push_u32_le(r.size)
+        b.push_u32_le(r.done_size)
+        b.push_u64_le(r.done)
+        b.push_u32_le(r.done_in)
+        b.push_u32_le(r.body)
+        b.push_byte(if r.packed { 1 } else { 0 })
+    }
+    b.push_u32_le(q.batches.len().to_u32())
+    for r in q.batches {
+        b.push_u32_le(r.uid)
+        b.push_u64_le(r.started.to_u64())
+        b.push_u64_le(r.finished.to_u64())
+        b.push_u64_le(r.first.to_u64())
+        b.push_u64_le(r.last.to_u64())
+        b.push_u32_le(r.kinds)
+        b.push_byte(r.statuses)
+        b.push_u64_le(r.at)
+        b.push_u32_le(r.size)
+        b.push_u32_le(r.at_in)
+        b.push_u32_le(r.indexes.len().to_u32())
+        for n in r.indexes { b.push_u32_le(n) }
+    }
+    let all = q.commits.logged.values_view()
+    b.push_u32_le(all.len().to_u32())
+    for h in all {
+        b.push_u32_le(h.records[0].dir)
+        b.push_u32_le(h.records.len().to_u32())
+        for x in h.records {
+            b.push_u64_le(x.at)
+            b.push_u64_le(x.size)
+            b.push_u64_le(x.record)
+            b.push_u64_le(x.generation)
+        }
+    }
+    b.push_u64_le(from)
+    b
+}
+
+/// Takes the places of the log's records from a checked file.
+fn Queue.use_rows(mut q: Queue, bytes: [u8]) fails { Error } {
+    let f = Fields.new(bytes)
+    q.stretches = [Stretch { dir: f.small(), from: f.large()?, to: f.large()? } for _ in 0..f.count(20)?]
+    for _ in 0..f.count(4)? { let _ = q.place(f.text()?) }
+    let n = f.count(80)?
+    q.rows = Vec.with_capacity<Row>(n.to_u64())
+    for _ in 0..n {
+        let uid = f.small()
+        let batch = f.small()
+        let canceled_by = f.small()
+        let index = f.small()
+        let other = f.small()
+        let kind = f.byte().to_u64()
+        let status = f.byte().to_u64()
+        if kind >= KINDS.len() || status >= STATUSES.len() { fail bad_record() }
+        q.rows.push(Row { uid, batch, canceled_by, index, other, kind: Kind.of(kind), status: Status.of(status), noted: f.byte() == 1, enqueued: f.moment(), started: f.moment(), finished: f.moment(), at: f.large()?, size: f.small(), done_size: f.small(), done: f.large()?, done_in: f.small(), body: f.small(), packed: f.byte() == 1 })
+    }
+    let batches = f.count(61)?
+    q.batches = Vec.with_capacity<BatchRow>(batches.to_u64())
+    for _ in 0..batches {
+        let row = BatchRow { uid: f.small(), started: f.moment(), finished: f.moment(), first: f.moment(), last: f.moment(), kinds: f.small(), statuses: f.byte(), at: f.large()?, size: f.small(), at_in: f.small(), indexes: [] }
+        row.indexes = [f.small() for _ in 0..f.count(4)?]
+        q.batches.push(move row)
+    }
+    q.pointed = q.recount()
+    for _ in 0..f.count(8)? {
+        let dir = f.small()
+        for _ in 0..f.count(32)? {
+            q.commits.awaiting.push(Logged { dir, at: f.large()?, size: f.large()?, record: f.large()?, generation: f.large()? })
+        }
+        q.commits.accept()
+    }
+    if f.r.remaining() != 0 { fail bad_record() }
+}
+
+/// Consecutive frames to check together when an index is opened.
+@derive(Copy)
+struct Stretch { dir: u32, from: u64, to: u64 }
+
+/// The stop saw every frame. A task and a batch belong to the index they name, a commit to the
+/// directory it records. Frames that belong to none or to several are checked at the start.
+priv fn Queue.ranges(q: Queue, c: Catalog, frames: [(u64, u32)], safe: u64) -> Vec<Stretch> {
+    let owners: Map<u64, u32> = Map.new()
+    let dirs: Vec<u32> = [match c.indexes.get_view(name) { .Some(x) => x.dir, .None => NONE } for name in q.names]
+    for r in q.rows { if r.index != NONE && r.other == NONE { owners.insert(r.at, dirs[r.index.to_u64()]) } }
+    for b in q.batches {
+        if b.indexes.len() == 1 { owners.insert(b.at - b.at_in.to_u64(), dirs[b.indexes[0].to_u64()]) }
+    }
+    // A batch can also carry a join of another index. In that case neither can wait for the other to open.
+    for h in q.commits.logged.values_view() {
+        for x in h.records {
+            if owners.lookup(x.record) is .Some(dir) && dir != x.dir { owners.insert(x.record, NONE) }
+        }
+    }
+    let spans: Vec<Stretch> = []
+    for i in 0..frames.len() {
+        let (at, dir) = frames[i]
+        let owner = owners.lookup(at) ?? dir
+        let n = if c.uids.contains(owner) { owner } else { NONE }
+        let last = spans.len()
+        let to = if i + 1 < frames.len() { frames[i + 1].0 - HEAD } else { safe }
+        if last > 0 && spans[last - 1].dir == n { spans[last - 1].to = to } else {
+            spans.push(Stretch { dir: n, from: if i == 0 { START } else { at - HEAD }, to })
+        }
+    }
+    sic.text.arrange(mut spans, { a, b => if a.dir == b.dir { a.from.cmp(b.from) } else { a.dir.cmp(b.dir) } })
+    spans
+}
+
+priv fn owner_of(c: Catalog, record: [u8]) -> u32 {
+    if record[0] == CHANGE && change_of(record) is .Some(change) {
+        match change {
+            .Index { entry } => return entry.dir,
+            .Settings { uid, .. } => if c.indexes.get_view(uid) is .Some(x) { return x.dir },
+            .Count { uid, .. } => if c.indexes.get_view(uid) is .Some(x) { return x.dir },
+            _ => (),
+        }
+    }
+    if record[0] == COMMITS && record.len() >= 13 && std.bytes.load_u32_le(record, 9).to_u64() == record.len() - 13 {
+        return std.bytes.load_u32_le(record, 5)
+    }
+    NONE
+}
+
+fn Queue.check_rows(q: Queue, dir: u32) needs { std.sys.Fs } fails { Error } {
+    let (lo, hi): (u64, u64) = (0, q.stretches.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if q.stretches[mid].dir < dir { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < q.stretches.len() && q.stretches[lo].dir == dir {
+        let x = q.stretches[lo]
+        let end = q.log.each(x.to, x.from) { _, _ => () }?
+        if end != x.to { fail damaged_log(q.source, end) }
+        lo += 1
+    }
+}
+
+/// A task or batch can be read before its index. Check its whole frame before returning any part.
+fn Queue.part(q: Queue, at: u64, inside: u32, size: u32) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    if at >= q.saved { return q.log.read_all(at, size.to_u64())? }
+    let start = at - inside.to_u64()
+    let .Some(b) = q.log.sound(start, PER_INDEX)? else { fail damaged_log(q.source, start - HEAD) }
+    let to = inside.to_u64() + size.to_u64()
+    if to > b.len() { fail damaged_log(q.source, start - HEAD) }
+    let out = std.bytes.Bytes.with_capacity(size.to_u64())
+    out.push_bytes(b.view_of()[inside.to_u64()..to])
+    out
+}
