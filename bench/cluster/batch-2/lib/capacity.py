@@ -301,7 +301,7 @@ def load(name, folder, papers, most, server, until, settled):
 
 
 def turn(name, folder, asked, server, people_, seed, until, kept, before):
-    """Asks one engine all kinds, and notes each as soon as it's known. Each kind gets the same share of the time that's left."""
+    """Asks one engine all kinds, and notes each as soon as it's known. Each kind gets the same share of the time that's left, and may take a little more."""
     side = SIDES[name](folder)
     engines.within(max(0, until - now()) + 900)
     try:
@@ -318,7 +318,7 @@ def turn(name, folder, asked, server, people_, seed, until, kept, before):
             requests = [b"POST %s HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s" % (side.path.encode(), len(b), b) for b in bodies]
             totals = [side.total(side.http.ask("POST", side.path, b)) for b in bodies[:100]]
             warm = people.warmed(side.port, requests, seed, WARM, people_)
-            kept[kind] = {"totals": totals, "closed": round(warm, 1), **highest(side, requests, seed, warm, people_, mine, server, before.get((name, kind)))}
+            kept[kind] = {"totals": totals, "closed": round(warm, 1), **highest(side, requests, seed, warm, people_, min(mine + 90, until + 30), server, before.get((name, kind)))}
             before[name, kind] = kept[kind]["held"]
         return kept
     finally:
@@ -327,7 +327,8 @@ def turn(name, folder, asked, server, people_, seed, until, kept, before):
 
 
 def highest(side, requests, seed, warm, people_, until, processors, before):
-    """The highest rate that's held, on a ladder that's the same for all. It begins at what was held a turn before."""
+    """The highest rate that's held, on a ladder that's the same for all. It begins at what was held a turn before.
+    One that the time ends without any rate held has no number, not 0."""
     tried = {}
 
     def holds(step):
@@ -355,14 +356,14 @@ def highest(side, requests, seed, warm, people_, until, processors, before):
     # Where 16 who ask all the time get so many answers, a little less is held or not.
     step = first = round(math.log(before or max(warm * 0.7, 0.1), STEP))
     up = holds(step)
-    while now() < until and -10 <= step <= 50:
+    while now() < until and -10 <= step <= 60:
         step += 1 if up else -1
         if holds(step) != up:
             break
     held = [s for s, l in tried.items() if l["held"]]
     best = max(held) if held else None
     whole = best is not None and best + 1 in tried or best is None and step < -10
-    return {"held": round(STEP ** best, 2) if held else 0, "whole": whole, "levels": [tried[s] for s in sorted(tried)]}
+    return {"held": round(STEP ** best, 2) if held else 0 if whole else None, "whole": whole, "levels": [tried[s] for s in sorted(tried)]}
 
 
 def run(out, work, papers, names, most, turns, minutes, loading):
@@ -405,9 +406,15 @@ def run(out, work, papers, names, most, turns, minutes, loading):
             except Exception as e:
                 kept["failed"] = engines.cut(repr(e), 1500)
                 print(name, "FAILED", engines.cut(kept["failed"], 300), flush=True)
-            print(f"turn {t + 1} {name}:", ", ".join(f"{k} {v['held']:.1f}{'' if v['whole'] else '+'}" for k, v in kept.items() if k != "failed"), flush=True)
+            print(f"turn {t + 1} {name}:", ", ".join(f"{k} {rate(v)}" for k, v in kept.items() if k != "failed"), flush=True)
             keep()
     shutil.rmtree(work, ignore_errors=True)
+
+
+
+def rate(k):
+    """A turn's highest rate as it's shown. If the time ended first, it's at least this (+), or under the lowest that was tried."""
+    return f"{k['held']:.1f}{'' if k['whole'] else '+'}" if k["held"] or k["whole"] else f"under {min(l['rate'] for l in k['levels']):.1f}"
 
 
 def show(files):
@@ -444,11 +451,15 @@ def show(files):
                 totals[name] = got[0]["totals"]
                 best = [next((l for l in reversed(k["levels"]) if l["held"]), None) for k in got]
                 best = [b for b in best if b]
-                print(f"{kind:8}{name:15}{statistics.median(k['held'] for k in got):9.1f}  {' '.join(f'''{k['held']:.1f}{'' if k['whole'] else '+'}''' for k in got):28}"
+                # Only a search that came to its end has a highest rate.
+                over = [k["held"] for k in got if k["whole"]]
+                if not over:
+                    missing.append(f"the highest rate of {kind} {name}")
+                print(f"{kind:8}{name:15}{f'{statistics.median(over):.1f}' if over else 'open':>9}  {' '.join(rate(k) for k in got):28}"
                       + (f"p95 {statistics.median(b['p95'] for b in best):6.1f} ms {statistics.median(b.get('instructions', 0) for b in best) / 1e6:9.1f} M" if best else "none held")
                       + ("  THE CLIENTS WERE THE LIMIT" if max(l["clients_busy"] for k in got for l in k["levels"]) > 0.85 else ""))
                 # The first rate that wasn't held: were it the engine's processors that ran out, or those who ask?
-                over = [next((l for l in k["levels"] if not l["held"] and l["rate"] > k["held"]), None) for k in got]
+                over = [next((l for l in k["levels"] if not l["held"] and l["rate"] > (k["held"] or 0)), None) for k in got]
                 if over := [l for l in over if l]:
                     print(f"{'':23}  a step higher: p95 {statistics.median(l['p95'] for l in over):.0f} ms, {sum(l['failed'] for l in over)} failed, server {statistics.median(l['server_busy'] for l in over):.0%} of its processors, all together {statistics.median(l['processors_busy'] for l in over):.0%} busy, busiest client {max(l['clients_busy'] for l in over):.0%}")
             for a, b in (("sic", "elasticsearch"), ("sic", "meilisearch")):

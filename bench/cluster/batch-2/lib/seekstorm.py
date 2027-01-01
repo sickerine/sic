@@ -25,6 +25,9 @@ KINDS = ["word", "all", "any", "phrase", "common phrase", "not", "their all", "t
 WAYS = {"one asks": 1, "one asks, one core": 1, "16 ask": 16}
 PROGRAM, WORDS, THEIRS = (os.path.abspath(engines.PROGRAMS + x) for x in ("/seekstorm_server", "/words", "/their-questions.txt"))
 
+# Whatever else SeekStorm takes for a space, as JSON has it. In sic's words it's no end: papers have `di\u000berent`, with a tab for a lost `ff`.
+SPACES = re.compile(rb"(?i: |\\[tfr]|\\u00(?:09|0b|0c|0d|85|a0)|\\u(?:1680|200[0-9a]|202[89f]|205f|3000))|\xc2[\x85\xa0]|\xe1\x9a\x80|\xe2\x80[\x80-\x8a\xa8\xa9\xaf]|\xe2\x81\x9f|\xe3\x80\x80")
+
 
 def opened(file):
     unpack = {"gz": ["gzip", "-dc"], "zst": ["zstd", "-dcq"]}.get(file.rsplit(".", 1)[1], ["cat"])
@@ -37,14 +40,14 @@ def split(job):
     """sic's words of a file's papers. A dot stands where words aren't neighbours; one is enough, as SeekStorm counts each as a word."""
     file, out = job
     source, n = opened(file), 0
-    p = subprocess.Popen([WORDS, "words"], stdin=source.stdout, stdout=subprocess.PIPE)
+    p = subprocess.Popen([WORDS, "words", "title", "abstract", "authorships.author.display_name"], stdin=source.stdout, stdout=subprocess.PIPE)
     with open(out, "wb") as f:
         for line in p.stdout:
             if not line.startswith(b'{"text":"'):
                 raise RuntimeError(line[:200])
-            text = line[9:line.index(b'","title_words":"')].replace(b" ", b"_").replace(b"\\n", b" ")
+            text = line[9:line.index(b'","title_words":"')].replace(b"\\n", b"\n")
             at = line.index(b'","id":"') + 8
-            f.write(b'{"id":"' + line[at:line.index(b'"', at)] + b'","text":"' + re.sub(rb"(?: \.)+(?= |$)", b" .", text).strip() + b'"}\n')
+            f.write(b'{"id":"' + line[at:line.index(b'"', at)] + b'","text":"' + re.sub(rb"(?: \.)+(?= |$)", b" .", SPACES.sub(b"_", text).replace(b"\n", b" ")).strip() + b'"}\n')
             n += 1
     if p.wait():
         raise RuntimeError(f"the words of {file} failed")
@@ -285,7 +288,6 @@ def check(work, asked, server):
                     apart += [[" ".join(w), a, b]] * (a != b)
                     shared, full = shared + len(mine & hits), full + max(len(mine), len(hits))
                 out[f"{other}, {kind}"] = {"asked": len(asked[kind]), "totals apart": len(apart), "first": apart[:5], "hits shared": round(shared / max(full, 1), 3)}
-                print("check", other, kind, json.dumps(out[f"{other}, {kind}"]), flush=True)
         finally:
             ours.stop(), theirs.stop()
     return out
@@ -367,7 +369,6 @@ def run(out, work, turns, seconds, minutes, files):
                                      **{k: after[k] - before[k] for k in ("instructions", "cpu", "written") if k in after}, "memory": side.most["memory"], **more}
         finally:
             side.stop()
-        print("load", name, json.dumps(result["loads"][name]), flush=True)
         keep()
         if name == "seekstorm-default-pairs":
             shutil.rmtree(folder)
@@ -378,14 +379,12 @@ def run(out, work, turns, seconds, minutes, files):
         for way in WAYS:
             for name in ("sic", "seekstorm")[:: -1 if t % 2 else 1]:
                 if now() > end - 300:
-                    print("no time for", way, name, "turn", t + 1, flush=True)
                     continue
                 alone = way == "one asks, one core"
                 folder = f"{work}/{name}" + "-one-part" * (alone and name != "sic")
                 got = race("seekstorm-one-part" if alone and name != "sic" else name, folder, way, asked, one if alone else server, people_, 100 * t, seconds)
                 result["turns"].append({"engine": name, "way": way, "turn": t, **got})
                 keep()
-        print("turn", t + 1, "of", turns, "is over", flush=True)
     shutil.rmtree(work)
 
 
@@ -394,7 +393,7 @@ def show(file):
     print("processors for the server, for one core, for those who ask:", r["processors"])
     for name, l in r["loads"].items():
         print(f"{name:32}{l['version']:>22}{l['papers']:12,} papers, searchable {l['searchable']} s, {l.get('instructions', 0) / 1e12:.2f} T instructions, {l['disk'] / 1e9:.2f} GB on disk, {l['memory'] / 1e9:.1f} GB of memory")
-    wrong = [f"{k}: {v['totals apart']} of {v['asked']} totals differ" for k, v in r.get("check", {}).items() if v["totals apart"]] + ["the totals weren't compared"] * ("check" not in r)
+    wrong = [f"{k}: {v['totals apart']} of {v['asked']} totals differ, SeekStorm's last: {v['first'][:2]}" for k, v in r.get("check", {}).items() if v["totals apart"]] + ["the totals weren't compared"] * ("check" not in r)
     missing = [f"{w}, {n}" for w in WAYS for n in ("sic", "seekstorm") if sum(t["way"] == w and t["engine"] == n for t in r["turns"]) < r["planned"]]
     for way in WAYS:
         got = {n: [t for t in r["turns"] if t["way"] == way and t["engine"] == n] for n in ("seekstorm", "sic")}

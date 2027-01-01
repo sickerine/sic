@@ -1,5 +1,5 @@
 #!/bin/bash
-# fetch.sh NIGHTLY: the three programs, for all jobs of this batch. `fetch.sh 31`, once.
+# fetch.sh NIGHTLY: the three programs, for all jobs of this batch. `fetch.sh 33`, once.
 # The only step that needs the internet. It unpacks nothing. 1.2 GB, about a minute. Decides nothing by itself.
 # SHARE is a folder on lasting shared storage. Run it wherever downloads are allowed.
 set -euo pipefail; n=${1:?which nightly}; mkdir -p "$SHARE/batch-2/programs"; cd "$SHARE/batch-2/programs"
