@@ -86,12 +86,21 @@ struct WholeWriter {
 /// For at most `most` entries of rows below `rows`, unless they might take `bits` or more. The gaps are near 2^KEY_BITS / n, and Rice
 /// codes them best with that many low bits, or one fewer.
 priv fn WholeWriter.new(most: u64, rows: u64, bits: u64) -> Option<WholeWriter> {
-    let low = if most < 2 { KEY_BITS - 1 } else { short_width((1u64 << KEY_BITS) / most) - 1 }
-    let row_bits = short_width(if rows == 0 { 0 } else { rows - 1 })
-    // An entry takes at most its row, its low part and the one that ends its high part. The high parts together are at most the range
-    // of the keys over 2^low, and the last byte is filled up.
-    if most * (row_bits + low + 1) + ((1u64 << KEY_BITS) >> low) + 7 >= bits { return .None }
+    let (low, row_bits) = whole_widths(most, rows)
+    if whole_bound(most, rows) >= bits { return .None }
     .Some(WholeWriter { low, row_bits })
+}
+
+/// The low bits and those of a row for at most `most` entries of rows below `rows`.
+priv fn whole_widths(most: u64, rows: u64) -> (u64, u64) {
+    (if most < 2 { KEY_BITS - 1 } else { short_width((1u64 << KEY_BITS) / most) - 1 }, short_width(if rows == 0 { 0 } else { rows - 1 }))
+}
+
+/// The most bits that so many entries take before the blocks' index. An entry takes at most its row, its low part and the one that ends
+/// its high part. The high parts together are at most the range of the keys over 2^low, and the last byte is filled up.
+priv fn whole_bound(most: u64, rows: u64) -> u64 {
+    let (low, row_bits) = whole_widths(most, rows)
+    most * (row_bits + low + 1) + ((1u64 << KEY_BITS) >> low) + 7
 }
 
 priv fn WholeWriter.add(mut w: WholeWriter, key: u64, row: u64) {
@@ -143,14 +152,16 @@ priv fn short_bits(b: [u8], at: u64, n: u64) -> u64 requires n <= 32 {
     (std.bytes.load_u64_le(b, at >> 3) >> (at & 7)) & ((1u64 << n) - 1)
 }
 
-priv fn short_zeros(b: [u8], from: u64) -> u64 {
+// The zeros from `from` on before the next one, or NO_ROW if there's none before `end`.
+priv fn short_zeros(b: [u8], from: u64, end: u64) -> u64 {
     let (n, at) = (0u64, from)
-    loop {
+    while at < end {
         let w = std.bytes.load_u64_le(b, at >> 3) >> (at & 7)
-        if w != 0 { return n + w.trailing_zeros() }
+        if w != 0 { return if at + w.trailing_zeros() < end { n + w.trailing_zeros() } else { NO_ROW } }
         n += 64 - (at & 7)
         at += 64 - (at & 7)
     }
+    NO_ROW
 }
 
 /// What the end of such an attachment says.
@@ -166,41 +177,60 @@ fn whole_head(b: [u8], bits: u64 = WHOLE_BITS_MOST) -> Option<WholeHead> {
     .Some(WholeHead { n, low: b[t + 4].to_u64(), row_bits: b[t + 5].to_u64(), index: t - blocks * 8 })
 }
 
-/// Goes through the entries of an attachment from one on.
-priv struct WholeCursor { i: u64 = 0, at: u64 = 0, key: u64 = 0, row: u64 = 0 }
+/// Goes through the entries of an attachment from one on. It's `broken` if they'd go past the bits, or a block it read to its end
+/// doesn't end where the next one begins, as only in a damaged file. `read` once it has read an entry.
+priv struct WholeCursor { i: u64 = 0, at: u64 = 0, key: u64 = 0, row: u64 = 0, broken: bool = false, read: bool = false }
 
 /// The cursor before the first entry of block `k`.
 priv fn whole_cursor(k: u64) -> WholeCursor { WholeCursor { i: k * WHOLE_BLOCK } }
 
-/// Goes on to the next entry, if there's one.
+/// Goes on to the next entry, if there's one. Nothing is read past the bits, which end where the blocks' index begins, and eight
+/// more bytes always follow them.
 priv fn WholeCursor.next(mut c: WholeCursor, b: [u8], h: WholeHead) -> bool {
-    if c.i >= h.n { return false }
+    if c.i >= h.n || c.broken { return false }
+    let end = h.index * 8
     if c.i % WHOLE_BLOCK == 0 {
         let at = h.index + c.i / WHOLE_BLOCK * 8
-        c.key = std.bytes.load_u32_le(b, at).to_u64()
-        c.at = std.bytes.load_u32_le(b, at + 4).to_u64()
+        let (key, from) = (std.bytes.load_u32_le(b, at).to_u64(), std.bytes.load_u32_le(b, at + 4).to_u64())
+        if c.read && (c.at != from || c.key > key) { c.broken = true; return false }
+        c.key = key
+        c.at = from
     } else {
-        let high = short_zeros(b, c.at)
+        let high = short_zeros(b, c.at, end)
+        if high == NO_ROW || c.at + high + 1 + h.low > end { c.broken = true; return false }
         c.at += high + 1
         c.key += (high << h.low) | short_bits(b, c.at, h.low)
         c.at += h.low
+        if c.key >> KEY_BITS != 0 { c.broken = true; return false }
     }
+    if c.at + h.row_bits > end { c.broken = true; return false }
     c.row = short_bits(b, c.at, h.row_bits)
     c.at += h.row_bits
     c.i += 1
+    c.read = true
     true
 }
 
-/// Visits every entry, by key and then by row.
-fn whole_entries(b: [u8], visit: (u32, u32) -> ()) {
-    let h = whole_head(b) ?? return
-    let c = whole_cursor(0)
-    while c.next(b, h) { visit(c.key.to_u32(), c.row.to_u32()) }
+/// Reads on to the end of the block, and whether it ends where the next one begins, or the last one where the bits do. A damaged
+/// block seldom does.
+priv fn WholeCursor.ends_well(mut c: WholeCursor, b: [u8], h: WholeHead) -> bool {
+    while c.i < h.n && c.i % WHOLE_BLOCK != 0 && c.next(b, h) {}
+    if c.broken { return false }
+    if c.i < h.n { return c.next(b, h) }
+    (c.at + 7) / 8 == h.index
 }
 
-/// Visits the rows under a key while `visit` wants more.
-fn whole_find(b: [u8], key: u32, visit: (u32) -> bool) {
-    let h = whole_head(b) ?? return
+/// Visits every entry, by key and then by row. False if the attachment turns out to be damaged.
+fn whole_entries(b: [u8], visit: (u32, u32) -> ()) -> bool {
+    let h = whole_head(b) ?? return false
+    let c = whole_cursor(0)
+    while c.next(b, h) { visit(c.key.to_u32(), c.row.to_u32()) }
+    c.ends_well(b, h)
+}
+
+/// Visits the rows under a key while `visit` wants more. False if the attachment turns out to be damaged.
+fn whole_find(b: [u8], key: u32, visit: (u32) -> bool) -> bool {
+    let h = whole_head(b) ?? return false
     let blocks = (h.n + WHOLE_BLOCK - 1) / WHOLE_BLOCK
     // The last block that begins below the key; one that begins with it may follow others that end with it.
     let (a, z) = (0u64, blocks)
@@ -210,9 +240,9 @@ fn whole_find(b: [u8], key: u32, visit: (u32) -> bool) {
     }
     let c = whole_cursor(if a == 0 { 0u64 } else { a - 1 })
     while c.next(b, h) {
-        if c.key > key.to_u64() { return }
-        if c.key == key.to_u64() && !visit(c.row.to_u32()) { return }
+        if c.key > key.to_u64() || c.key == key.to_u64() && !visit(c.row.to_u32()) { break }
     }
+    c.ends_well(b, h)
 }
 
 /// The rows that may have a searchable field with exactly these words, in whatever order, by their global numbers from the lowest on.
@@ -230,11 +260,12 @@ pub fn Snapshot.whole_rows(s: Snapshot, words: [str]) -> Option<Vec<u32>> {
     for i in 0..s.segments() {
         let seg = s.segment(i)
         let b = seg.attachment(SHORT_FIELDS) ?? return .None
-        if whole_head(b) is .None { return .None }
-        whole_find(b, key) { row =>
+        // A damaged table says nothing, and the rows are found as without one.
+        let sound = whole_find(b, key) { row =>
             if row < seg.docs && seg.alive(row) { out.push(seg.global(row)) }
             out.len() <= WHOLE_MOST
         }
+        if !sound { return .None }
         if out.len() > WHOLE_MOST { return .None }
     }
     // A row with two such fields is there twice.
@@ -271,14 +302,30 @@ fn join_whole(segments: [Segment], numbers: [NewRows], pending: || -> bool, mut 
         w.add(cursors[k].key, number[k])
         number[k] = next_whole(segments[k], numbers[k], heads[k], mut cursors[k])
         done += 1
-        if done % 65536 == 0 {
+        if done % 4096 == 0 {
             if pending() { return .None }
-            if w.bits.out.len() >= 1 << 20 { out.write(w.take().view_of())? }
+            if w.bits.out.len() >= WHOLE_FLUSH { out.write(w.take().view_of())? }
         }
+    }
+    // The join compared its inputs before, so this is only for a file that changed since.
+    for i in 0..segments.len() {
+        let b = segments[i].attachment(SHORT_FIELDS) ?? fail damaged("table of short fields")
+        if !cursors[i].ends_well(b, heads[i]) { fail damaged("table of short fields") }
     }
     out.write(w.finish().view_of())?
     .Some(true)
 }
+
+/// From how many bytes on a join writes the table's bits. It holds at most that and what 4096 entries take, whose gaps add up to less
+/// than 2^KEY_BITS bits, besides the blocks' index: see [[whole_join_memory]].
+priv const WHOLE_FLUSH: u64 = 1 << 20
+
+/// What joining tables with `n` entries of rows below `rows` holds in memory: the blocks' index of the new one, 8 bytes for each
+/// WHOLE_BLOCK entries, and the bits that the writer holds before it writes them, no more than all of them.
+fn whole_join_memory(n: u64, rows: u64) -> u64 { n / WHOLE_BLOCK * 8 + 8 + std.num.min(whole_bound(n, rows) / 8 + 1, WHOLE_HELD) }
+
+/// The most bits that the writer holds of a join's table before it writes them, however large.
+priv const WHOLE_HELD: u64 = WHOLE_FLUSH + 4096 * 12 + (1 << KEY_BITS) / 8
 
 /// The writer for the join of tables with these ends, for rows below `rows`, if they might take fewer than `bits`.
 fn join_writer(heads: [WholeHead], rows: u64, bits: u64) -> Option<WholeWriter> {
