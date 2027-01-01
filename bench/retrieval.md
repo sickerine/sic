@@ -2,13 +2,44 @@
 
 Public sets of questions with documents that people judged, asked of each engine's own server over HTTP, 27 and 28 December 2026. The versions stand above the tables.
 
-- **With the defaults sic's `/search` is as weak on questions as Meilisearch, because it ranks the same.** It wants the words to be there, all if it can, which suits a few words typed into a box and not a sentence. Asked by words, every question got the same documents in the same order from both.
+- **Until .37, sic's `/search` was as weak on questions as Meilisearch with the defaults, because it ranked the same.** It wanted the words to be there, all if it could, which suits a few words typed into a box and not a sentence. Asked by words, every question got the same documents in the same order from both. Since .37 the default search ranks questions by relevance; see [The default search](#the-default-search).
 - **With words alone sic's `/ask` and Elasticsearch are level.** The mean difference is smaller than what chance can do. sic is ahead in trec-covid and litsearch, Elasticsearch in cqadupstack-gaming.
 - **By meaning sic, Meilisearch and Elasticsearch find about the same**, since they were given the same vectors. sic and Meilisearch keep them whole here. Elasticsearch looks at short codes first, which costs it about a point in fiqa and 0.2 over all sets.
 - **Mixing adds little to meaning alone**: just under a point for sic and for Elasticsearch, and nothing for Meilisearch, whose best weight leaves nearly nothing to the words. Mixed, sic and Elasticsearch are level: the difference is smaller than what chance can do. sic is ahead in arguana, Elasticsearch in cqadupstack-gaming.
 - **The model inside sic's server gives answers about a point worse** than the same model's vectors made outside: 3 points in cqadupstack-gaming, 1 to 2 in litsearch, fiqa and arguana, less in the others, and in scifact it's slightly better. It keeps short codes instead of whole vectors, which may be why; we haven't checked.
 - **Quickwit is level with sic and Elasticsearch in words as they are spelled.** It has no word forms in this release and no vectors.
 - **Typesense is weak on whole questions**, like Meilisearch, since it too wants most words to be there. By meaning it loses 11 points in litsearch and at most about one elsewhere, and mixing makes it a little worse on the whole.
+
+## The default search
+
+Since .37 sic's plain `/search` puts the documents with all the words first, in Meilisearch's order, and fills the first twenty places with the most relevant others; from five words on it ranks by relevance throughout ([how](../server/README.md#word-searches)). The same twelve public sets, asked with no options at all, on 1 January 2027. nDCG@10, **bold** the best of a row.
+
+sic 9b974824 (measured as 161fb9ba, the same change on the commit before), Elasticsearch 9.5.5.
+
+| nDCG@10 | questions | Meilisearch's order | Elasticsearch's default | sic's default |
+|---|---:|---:|---:|---:|
+| scifact | 300 | 37.7 | 66.1 | **68.9** |
+| nfcorpus | 323 | 25.7 | 30.7 | **32.6** |
+| scidocs | 1,000 | 4.7 | 14.9 | **15.6** |
+| litsearch | 597 | 1.1 | 39.9 | **43.8** |
+| trec-covid | 50 | 18.8 | 59.4 | **65.5** |
+| fiqa | 648 | 6.3 | 23.9 | **26.0** |
+| arguana | 1,401 | 15.1 | 45.8 | **47.4** |
+| cqadupstack-gaming | 1,595 | 30.3 | 47.1 | **48.9** |
+| US shopping queries | 5,000 | 51.6 | 50.2 | **55.3** |
+| WANDS | 480 | 50.9 | 67.4 | **68.8** |
+| BRIGHT economics | 103 | 4.3 | **12.0** | 11.4 |
+| MultiHop-RAG | 2,255 | 7.0 | 70.9 | **73.3** |
+| mean of 12 sets | | 21.1 | 44.0 | **46.4** |
+
+Two more sets were kept aside while the rule was made and asked only once, of a slightly earlier form of it (401507282), against Meilisearch's order: Touché-2020, 49 questions, 23.7 to 34.5, and ANTIQUE, 200 questions, 3.9 to 39.6. Elasticsearch wasn't asked those.
+
+- *Meilisearch's order* is sic's `/search` before .37, which gave every question of the first eight sets the same documents in the same order as Meilisearch 1.60.1 ([above](#three-engines)). `"matchingStrategy": "last"` or `--search-mode=meilisearch` still gives it.
+- *Elasticsearch's default* is a `match` query with its `standard` analyzer, as under *words as spelled* above.
+- *sic's default* is `/search` with the text and nothing else.
+- The first eight sets are those [below](#the-sets). The US shopping queries are the first 5,000 of the US part of Amazon's [Shopping Queries Dataset](https://github.com/amazon-science/esci-data) (Apache 2.0) with their judged products. [WANDS](https://github.com/wayfair/WANDS) is Wayfair's (MIT), [BRIGHT](https://huggingface.co/datasets/xlangai/BRIGHT)'s economics part is under CC BY 4.0 and [MultiHop-RAG](https://huggingface.co/datasets/yixuantt/MultiHopRAG) under ODC-BY. Touché-2020 is from BEIR and [ANTIQUE](https://ciir.cs.umass.edu/downloads/Antique/) from the University of Massachusetts.
+- The twelve sets were looked at while the rule was made, so they can't show alone that it's better. Touché and ANTIQUE weren't.
+- In 10.3 million papers, two to four words with fewer than twenty full matches cost more than before, because the others are found and ranked too: with a narrow filter 10.6% more instructions, with distinct values 5.6% and with words alone 4.0%, and a few single searches several times as many. Over all 560 searches this build needs 1.6% fewer than nightly.36, each on a store it loaded itself.
 
 ## Three engines
 
