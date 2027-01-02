@@ -11,6 +11,7 @@ priv struct Adjacent {
     readers: Vec<sic.index.PlaceReader> = Vec.with_capacity<sic.index.PlaceReader>(PAIR_WORDS)
     lists: Vec<u64> = Vec.with_capacity<u64>(PAIR_WORDS)
     pairs: Vec<u8>
+    order: Vec<(u64, u64)> = []
 }
 
 /// A number for each different word, including words in several phrases.
@@ -18,20 +19,21 @@ priv fn Adjacent.word(mut a: Adjacent, w: Work, set: u64) -> u64 {
     let .Some(list) = w.sets[set].only() else { return 0 }
     for i in 0..a.lists.len() { if a.lists[i] == list.place() { return i + 1 } }
     if a.lists.len() == PAIR_WORDS { return 0 }
+    a.order.push((list.len(), a.lists.len()))
     a.lists.push(list.place())
     a.readers.push(list.reader().places())
     a.lists.len()
 }
 
-/// Only dense pairs whose counts ranking wants in every row. Where a
+/// Only dense pairs. When ranking, keep counts for every row. Where a
 /// stored pair list suffices, leave it to the ordinary reader.
-priv fn Adjacent.prepare(mut a: Adjacent, t: Tree, w: Work, x: Place, parts: [u64]) -> bool {
+priv fn Adjacent.prepare(mut a: Adjacent, t: Tree, w: Work, x: Place, parts: [u64], ranked: bool = true) -> bool {
     if parts.len > 255 { return false }
     let visits = 0u64
     for i in 0..parts.len {
         let n = parts[i]
         let .Phrase { parts: two, last: 1, pair: .None, .. } = t.nodes[n] else { return false }
-        if two.len() != 2 || two[0].1 == two[1].1 || !w.keeps(t, x.from, n) { return false }
+        if two.len() != 2 || two[0].1 == two[1].1 || (ranked && !w.keeps(t, x.from, n)) { return false }
         let left = a.word(w, two[two[0].1.to_u64()].0)
         let right = a.word(w, two[two[1].1.to_u64()].0)
         if left == 0 || right == 0 { return false }
@@ -117,4 +119,104 @@ fn Work.adjacent_phrases(mut w: Work, t: Tree, x: Place, parts: [u64], among: [u
         from += ROWS
     }
     true
+}
+
+/// A negative phrase needs just one match. Read the most frequent lists
+/// first, marking a row finished as soon as either neighbour vetoes it.
+@overflow(wrap)
+fn Work.vetoes(mut w: Work, t: Tree, x: Place, parts: [u64], among: [u64], mut out: [u64]) -> bool {
+    let active = 0u64
+    for bits in among { active += bits.popcount() }
+    if active * 4 < std.num.min(65536, (x.part.docs - x.from).to_u64()) { return false }
+    let a = Adjacent { pairs: Vec.filled<u8>((PAIR_WORDS + 1) * (PAIR_WORDS + 1), 0) }
+    if !a.prepare(t, w, x, parts, false) { return false }
+    a.order.sort_by { l, r => r.0.cmp(l.0) }
+    // A common field restriction lets all hits use the same column bounds.
+    let column: Option<u64> = .None
+    if t.nodes[parts[0]] is .Phrase { fields, .. } && fields.len() == 1 &&
+        x.part.columns_of(fields) is .Some((lo, hi)) && lo == hi {
+        let same = true
+        for n in parts {
+            if t.nodes[n] is .Phrase { fields: fs, .. } && fs != fields { same = false; break }
+        }
+        if same { column = .Some(lo) }
+    }
+    let table: [u8] = a.pairs
+    let before = [0u64; 33]
+    let after = [0u64; 33]
+    for l in 1..a.lists.len() + 1 {
+        for r in 1..a.lists.len() + 1 {
+            if table[l * (PAIR_WORDS + 1) + r] == 0 { continue }
+            before[r] |= 1u64 << l
+            after[l] |= 1u64 << r
+        }
+    }
+    // Stagger the rows so the beginnings don't share a cache set.
+    let stride = WIDTH + 32
+    // Each tile has a higher tag, a multiple of 64. Earlier cells
+    // cannot be mistaken for neighbours, even without clearing them.
+    let grid = Vec.filled<u16>(64 * stride, 0)
+    clear(mut out)
+    w.looked += active
+    let wide = w.take()
+    clear(mut wide)
+    for j in 0..1024 {
+        let remaining = among[j]
+        if remaining == 0 { continue }
+        let tag = j << 6
+        let from = x.from + tag.to_u32()
+        let seen = 0u64
+        for (_, i) in a.order {
+            if remaining == 0 { break }
+            let id = i + 1
+            let keep = (before[id] | after[id]) & ~seen != 0
+            seen |= 1u64 << id
+            let (l, r) = (before[id] & seen, after[id] & seen)
+            let selected = remaining
+            a.readers[i].selected(x.part, from, selected) { row, place =>
+                if place >= WIDTH - 2 { wide[j] |= 1u64 << row; return }
+                let pos = row * stride + place + 1
+                if (l | r) == 0 { grid[pos] = (tag + id).to_u16(); return }
+                let prev = grid[pos - 1].to_u64().saturating_sub(tag)
+                let next = grid[pos + 1].to_u64().saturating_sub(tag)
+                if keep { grid[pos] = (tag + id).to_u16() }
+                if ((l >> prev) | (r >> next)) & 1 == 0 || remaining & (1u64 << row) == 0 { return }
+                if column is .Some(k) {
+                    let (lo, hi) = x.part.columns_range(from + row.to_u32(), k, k, place.to_u32())
+                    if place >= lo.to_u64() && place < hi.to_u64() &&
+                        ((l >> prev) & 1 != 0 && place > lo.to_u64() || (r >> next) & 1 != 0 && place + 1 < hi.to_u64()) {
+                        remaining &= ~(1u64 << row)
+                    }
+                    return
+                }
+                let left = table[prev * (PAIR_WORDS + 1) + id]
+                let right = table[id * (PAIR_WORDS + 1) + next]
+                if left != 0 && veto(t, x, parts, left, from + row.to_u32(), place.to_u32() - 1) ||
+                    right != 0 && veto(t, x, parts, right, from + row.to_u32(), place.to_u32()) {
+                    remaining &= ~(1u64 << row)
+                }
+            }
+        }
+        out[j] = among[j] ^ remaining
+        wide[j] &= remaining
+    }
+    if !none(wide) {
+        let some = w.take()
+        for n in parts {
+            w.find(t, x, n, wide, mut some)
+            either(mut out, some)
+            for j in 0..1024 { wide[j] &= ~some[j] }
+            if none(wide) { break }
+        }
+        w.give(move some)
+    }
+    w.give(move wide)
+    true
+}
+
+priv fn veto(t: Tree, x: Place, parts: [u64], which: u8, row: u32, first: u32) -> bool {
+    let n = parts[which.to_u64() - 1]
+    let .Phrase { fields, .. } = t.nodes[n] else { return false }
+    let (field, _, end) = x.part.field_at(row, first)
+    first + 1 < end && (fields.is_empty() || fields.contains(field))
 }
