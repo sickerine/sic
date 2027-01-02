@@ -1,0 +1,123 @@
+namespace sic.rank
+
+// Most searches with `distinct` need the first few documents and one of each value among these. So while the best documents are looked for
+// only the best of each value stays, and the search ends where one without `distinct` ends for that many. How many count is a question
+// of its own, and often answered by the first documents with the words.
+
+/// A field with more values than this has nearly as many as documents, and then asking without `distinct` is as good.
+const FEW_VALUES: u64 = 65536
+
+/// No more hits than this are asked for, and no more values than half of it.
+priv const MOST_ASKED: u64 = 1024
+
+/// After so many documents it shows whether those with the words as they are can be enough for the total.
+priv const ENOUGH_SEEN: u64 = 131_072
+
+/// The answer to a question with words and `distinct` if hits that have every word without typos fill the page. What such a hit costs is up to
+/// nobody but itself, so the best of each value are the page whatever is left out on the way.
+fn at_once<S: Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64) -> Option<Answer> {
+    let .Some(field) = q.distinct else { return .None }
+    let .Some(disk) = Source.disk(s) else { return .None }
+    let page = Page.new(s, q, settings.maximum)
+    let want = page.offset + page.limit
+    if want == 0 && !page.exhaustive || want * 2 + 24 > MOST_ASKED || q.threshold.is_some() || q.fields.is_some() || q.strategy == "frequency" ||
+        parsed.parts.is_empty() || parsed.parts.any({ part => part.quoted }) || !parsed.negatives.is_empty() || parsed.uses_synonyms(settings) { return .None }
+    let plain = q.clone()
+    plain.distinct = .None
+    plain.offset = 0
+    plain.page = .None
+    plain.per_page = .None
+    let order = fast_order(settings, plain, parsed, true, true)
+    if order.is_empty() || order.any({ rule => rule.contains(":") }) { return .None }
+    // With few documents the other ways read all of them, and a filter for the field itself may leave a single value.
+    let one = parsed.parts.len() == 1
+    for part in parsed.parts.slice(0, if q.strategy == "last" { 1u64 } else { parsed.parts.len() }) {
+        if part.words[0].len() > sic.text.MAX_WORD || !leaves(s, disk, lists_of(disk, part.words[0], part.prefix).df(), settings.room.step) { return .None }
+    }
+    let .Some(values) = sic.filter.ValueTable.of(disk, field, Source.numbers(s), FEW_VALUES) else { return .None }
+    if values.bound() <= want * 2 { return .None }
+    let most = settings.maximum + want
+    let capped = enough(s, disk, settings, q, parsed, values, most, start)
+    // For an estimate all that are equal to the last hit count as hits.
+    let ties = !capped && !page.exhaustive
+    let kept = Kept { seen: Source.unseen(s, field) }
+    if want != 0 {
+        // For one word it makes little difference how many it's asked for. With several only one document of each value stays among the
+        // best, and one more shows whether others are equal to the last hit.
+        let found = if one { kept.fill(s, disk, settings, plain, parsed, capacity, start, want, ties, field, want * 2 + 24, MOST_ASKED) } else {
+            let apart = Source.telling(s, values.clone())
+            Source.values(apart).is_some() && kept.fill(apart, disk, settings, plain, parsed, capacity, start, want, ties, field, if ties { want + 1 } else { want }, MOST_ASKED / 2)
+        }
+        if !found { return .None }
+    }
+    for i in page.offset..want { page.answer.hits.push(kept.hits[i].clone()) }
+    page.answer.total = most
+    if capped || kept.hits.len() >= most { return .Some(page.answer) }
+    let hits: Vec<u32> = [h.doc for h in kept.hits]
+    let tally = values.tally(disk, hits)
+    let total = 0u64
+    found_until(s, disk, settings, plain, parsed, start, false) { n, mut bits =>
+        if settings.over(start) { return false }
+        values.count(disk, sic.index.Window.new(n), bits, mut tally)
+        total = if page.exhaustive { tally.values + tally.blank } else { hits.len() + tally.others + tally.blank.saturating_sub(kept.blank.len()) }
+        total < most
+    }
+    if settings.over(start) { return .None }
+    page.answer.total = std.num.min(total, most)
+    .Some(page.answer)
+}
+
+/// Whether the documents with the words as they are, which all match, have enough values or are enough without one.
+priv fn enough<S: Source>(s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, parsed: Parsed, values: sic.filter.ValueTable, most: u64, start: u64) -> bool {
+    if values.bound() < most { return false }
+    let lists: Vec<sic.index.Postings> = []
+    for part in parsed.parts.slice(0, if q.strategy == "last" { 1u64 } else { parsed.parts.len() }) {
+        lists.push(lists_of(disk, part.words[0], part.prefix))
+        if lists[lists.len() - 1].df() < most { return false }
+    }
+    let (tally, seen) = (values.tally(disk), 0u64)
+    for n in 0..disk.windows() {
+        if settings.over(start) { return false }
+        let w = sic.index.Window.new(n)
+        let allowed: Vec<u64> = []
+        if !Source.allows(s, w, mut allowed) { continue }
+        let bits = lists[0].bitmap(disk, w)
+        for c in lists.slice(1, lists.len()) { cut(mut bits, c.bitmap(disk, w)) }
+        if !allowed.is_empty() { cut(mut bits, allowed) }
+        values.count(disk, w, bits, mut tally)
+        seen += row_count(bits)
+        let count = tally.values + tally.blank
+        if count >= most { return true }
+        if seen >= ENOUGH_SEEN && count < most / 2 { return false }
+    }
+    false
+}
+
+/// Takes the first hits, as many as `first` and then more up to `last`. Whether they're enough.
+priv fn Kept.fill<S: Source>(mut kept: Kept, s: S, disk: sic.index.Snapshot, settings: Settings, plain: Query, parsed: Parsed, capacity: u64, start: u64, want: u64, ties: bool, field: str, first: u64, last: u64) -> bool {
+    let (few, next) = (settings.clone(), plain.clone())
+    few.maximum = MOST_ASKED
+    next.limit = first
+    while true {
+        let (done, more) = kept.fill_from(s, disk, few, next, parsed, capacity, start, want, ties, field)
+        // Most of the first hits of a word can have the same value, like a year.
+        if done || !more || next.limit == last || kept.hits.len() * 4 < want { return done }
+        next.limit = std.num.min(last, next.limit * 4)
+    }
+    false
+}
+
+/// Starts again with the first hits as far as they have every word without typos. Whether they're enough, and if not, whether asking for more can help.
+priv fn Kept.fill_from<S: Source>(mut kept: Kept, s: S, disk: sic.index.Snapshot, few: Settings, next: Query, parsed: Parsed, capacity: u64, start: u64, want: u64, ties: bool, field: str) -> (bool, bool) {
+    let .Some(answer) = quick(s, few, next, parsed, capacity, start, mut Given {}, nobody) else { return (false, false) }
+    if answer.degraded || few.over(start) { return (false, false) }
+    let sure = 0u64
+    while sure != answer.hits.len() && clean(answer.hits[sure]) { sure += 1 }
+    kept.hits.clear()
+    kept.blank.clear()
+    kept.seen = Source.unseen(s, field)
+    let over = kept.add(s, disk, answer.hits[..sure], want, !ties)
+    // One with a typo isn't equal to a hit without any.
+    if over || kept.hits.len() >= want && sure != answer.hits.len() { return (true, false) }
+    (false, sure == next.limit)
+}

@@ -249,7 +249,15 @@ the paths that win for some document count for the rules after that.
 For proximity the last six bits of the positions give the least a document
 can cost, so those that can't get on the page aren't scored.
 
-With distinct values the first look only takes hits whose rank is up to
+Where a field has few values, `once.blood` tells documents apart while the
+best ones are looked for. The source has a table of the field's values, and
+`offer` keeps only the best document of each, so the search ends at the
+last value that the page needs. It answers if hits with every word and no
+typos fill the page, as nothing that's left out changes their rank. How
+many count is found apart from that: documents without a value count each,
+and often the first ones with the words are as many as are counted.
+
+Elsewhere the first look only takes hits whose rank is up to
 themselves. If that's not enough, `apart.blood` goes through the same
 groups from the best one down. Once a group is done, everything with a
 value of one of its hits is taken out of the groups after it, so the
