@@ -66,15 +66,19 @@ class Remote(io.RawIOBase):
         return data
 
 
-def fetch(language, data, articles):
+def fetch(language, data, articles, first=None):
+    """When first is given, stop there without changing the choice of files and row groups."""
     import pyarrow.parquet
     count, found, taken = FILES[language], [], 0
     # A group of rows is a thousand articles, so few articles come from few files.
     parts = min(count, -(-articles // 1000))
+    take = articles if first is None else first
     for i in range(parts):
+        if len(found) >= take:
+            break
         remote = Remote(SOURCE.format(language, i * count // parts, count))
         file = pyarrow.parquet.ParquetFile(remote)
-        groups, wanted = file.num_row_groups, articles * (i + 1) // parts
+        groups, wanted = file.num_row_groups, min(take, articles * (i + 1) // parts)
         # Groups from all over the file, until this file has given its part.
         for g in sorted(range(groups), key=lambda g: g * 0.618034 % 1):
             if len(found) >= wanted:
@@ -93,6 +97,8 @@ def fetch(language, data, articles):
                 if text:
                     found.append({"id": len(found), "title": row["title"], "text": text})
         taken += remote.taken
+    if len(found) != take:
+        raise ValueError(f"{language}: wanted {take} articles, found {len(found)}")
     with open(f"{data}/{language}.ndjson", "w") as out:
         for one in found:
             out.write(json.dumps(one, ensure_ascii=False) + "\n")

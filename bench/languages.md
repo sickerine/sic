@@ -2,10 +2,10 @@
 
 Articles from the English, German, Thai, Chinese, Japanese and Korean Wikipedia, loaded into both and searched. We count the processor's instructions, because they come out nearly the same each time, also on a shared machine. They aren't seconds. **Bold** is where sic is better or level.
 
-- **The answers are the same** with default settings: documents, order, scores, totals and marks.
+- **The answers matched** on documents, order, scores, totals and marks with the defaults of nightly.32.
 - **Loading** takes sic 7 to 27 times fewer instructions. Chinese, Japanese and Korean cost it 3 to 7 times as much as English, because it has to find the words first. In Korean and Japanese that was about 80% of the work in nightly.30.
 - **Searching** takes sic fewer instructions on average for titles, typing, several words, misspelled titles and phrases.
-- **Some very common words are where Meilisearch is cheaper,** in English too. In the middle of each language's searches nightly.32 needs 0.4 to 0.6 times as many instructions, but 102 of the 360 take it more, and the worst one of each language 3 to 26 times as many. nightly.33 brought that to 73 of 360, [below](#very-common-words-in-nightly33).
+- **Some very common words are where Meilisearch is cheaper,** in English too. In the middle of each language's searches nightly.32 needs 0.4 to 0.6 times as many instructions, but 102 of the 360 take it more, and the worst one of each language 3 to 26 times as many. That fell to 73 in nightly.33, rose to 79 in nightly.42 and fell to [67 in nightly.43](#very-common-words-in-nightly43).
 - **Among the slowest searches** Meilisearch is also cheaper with four of six languages for common words, three for phrases, two for three words, and one each for typing and misspelled titles. Slow means that 95 of 100 need less.
 - **German compounds are the known difference.** Once an index is told that its text is German, Meilisearch also finds the parts of *Brühtrog*, and sic doesn't. The word list for that has a [licence](../dictionaries/README.md) that sic can't take on. German without that setting is the same in both.
 
@@ -143,6 +143,26 @@ The first letter that's typed is dear in some languages: 5 million instructions 
 
 Counted in processor cycles, sic is ahead in the same kinds. For common words it needs 0.6 to 0.9 times as many as Meilisearch, and 1.3 in Japanese.
 
+## Very common words in nightly.43
+
+Of the same 360 searches, 67 cost sic more instructions than Meilisearch. They include 20 in Thai, 15 in Japanese, 12 in Chinese, 9 in German, 8 in English and 3 in Korean. The largest ratio is for *とし*. The cost of *した* fell from 9.6 times that of Meilisearch in nightly.42 to 1.5 times.
+
+| Million instructions | Meilisearch 1.60.2 | sic nightly.43 |
+|---|---:|---:|
+| All 360 | 4,416 | **2,634** |
+| *wurde*, German | 7.6 | 7.7 |
+| *年に*, Japanese | 7.7 | 37.5 |
+| *され*, Japanese | 8.1 | 28.9 |
+| *とな*, Japanese | 10.0 | 42.2 |
+| *した*, Japanese | 6.8 | 10.1 |
+| *とし*, Japanese | 7.4 | 59.1 |
+
+The [first pass](https://github.com/sickerine/sic/actions/runs/53328891240), counted as in nightly.33, gave the same 67 dearer searches and 2,650 million instructions against 4,418 million. The table and README take the median for each search over five more passes. Ratios use the counts before rounding.
+
+With the new default order, 358 of 360 answers matched on documents, order, scores to six decimal places and totals. In *特徴* and *รแข่* the pages and scores differed, and for *特徴* sic counted 433 hits against 416. With [`--search-mode=meilisearch`](https://github.com/sickerine/sic/actions/runs/53328891240) all 360 matched.
+
+We used a4be54585 for nightly.43, built with thin LTO and no training profile. We left the language setting unset. For each language we took the 20 warm-up titles and the 60 common searches from `languages.py`. We asked for the first 20 hits with just ID and title. We asked for scores separately, outside the count. The other tables on this page keep their original versions.
+
 ## Very common words in nightly.33
 
 The same 360 common words, counted again with sic fbb031c42, which went into nightly.33, and Meilisearch 1.60.2. Millions of instructions.
@@ -156,7 +176,7 @@ The same 360 common words, counted again with sic fbb031c42, which went into nig
 | *され*, Japanese | 8.1 | 242.5 | 31.6 |
 | *とな*, Japanese | 10.1 | 230.4 | 48.4 |
 
-All answers were the same. The two Japanese pairs stay 4 to 6 times as dear as in Meilisearch. The tables above are still those of nightly.32. The nightly.32 column here was counted once beside the change, while the tables above take the cheaper of two rounds, so it finds 115 dearer words where they find 102.
+All 360 answers were the same in that run. The three Japanese pairs shown here cost about 4 to 6 times as much as in Meilisearch. The nightly.32 column here used one pass, which gave 115 dearer searches. The full nightly.32 tables at the top take the cheaper of two passes and give 102.
 
 ## How it was measured
 

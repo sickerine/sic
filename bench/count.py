@@ -3,15 +3,18 @@
 
     count.py BEFORE AFTER DATA
 
-DATA is a folder with two of bench.py's sets: papers of `openalex` and the made-up `changes`. Both builds load and answer the
-same in turns, with one processor and one client. The lower of two rounds counts, as work in the background only adds.
+DATA is a folder with two of bench.py's sets: papers of `openalex` and the made-up `changes`. The common searches also use
+samples of five languages from languages.py. To fetch those before counting, run
+    python3 -c 'import count; count.articles("DATA")'
+from bench/ with pyarrow installed. Both builds load and answer in turns, with one processor and one client.
+The lower of two rounds counts, as work in the background only adds.
 With four processors both sets go at once. Instructions hardly depend on the machine or on what else it does: 1% is a real difference. Cycles contain
 waiting for memory and wrong guesses at branches, and are good to a few percent. Neither says anything about the disk,
 several threads or stores much larger than the caches. The last line names what got worse. It needs a Linux that lets
 the processor's counters be read: GitHub's ARM machines do, the others don't.
 """
 import argparse, concurrent.futures, ctypes, glob, itertools, json, os, random, struct, sys, tempfile, time
-from bench import SETS, create, disk, questions, start, stop
+from bench import SETS, create, disk, peak, questions, start, stop
 
 SEARCHES = 50
 # Of the kinds with settings of their own, whose searches take up to a hundred times as long as others.
@@ -29,6 +32,26 @@ YEARS = {"openalex": "publication_year", "changes": "year"}
 # How many documents go into the index `whole`. Papers have about 50 fields.
 WHOLE = {"openalex": 4000, "changes": 10_000}
 EVENTS = (1, 0)  # instructions, cycles
+
+
+# Each language has its own index. In the first 58,000 Japanese articles, した first needs
+# more than 16 records for the prefix. A shorter sample missed a change in how those were chosen.
+COMMON = {
+    "ja": (58_000, ["した", "年に", "れる"]),
+    "zh": (1000, ["參考"]),
+    "ko": (1000, ["살아있는"]),
+    "de": (1000, ["wurde"]),
+    "th": (1000, ["ได้แ"]),
+}
+
+
+def articles(data):
+    """Get just the beginning of each sample while the programs are built."""
+    import languages
+    with concurrent.futures.ProcessPoolExecutor(len(COMMON)) as workers:
+        sizes = [n for n, _ in COMMON.values()]
+        for line in workers.map(languages.fetch, COMMON, itertools.repeat(data), itertools.repeat(80_000), sizes):
+            print(line, flush=True)
 
 
 def opened(event, children):
@@ -85,7 +108,7 @@ def others(name, files, asked, chance):
     }
 
 
-def run(server, plan, files, asked, whole, late, in_turn):
+def run(server, plan, files, asked, whole, late, in_turn, texts):
     """Instructions and cycles of each part, and the bytes on disk and in memory."""
     counters = [(opened(e, True), opened(e, False)) for e in EVENTS]
     found = {}
@@ -157,7 +180,27 @@ def run(server, plan, files, asked, whole, late, in_turn):
             for body in bodies:
                 client.send("POST", f"/indexes/{index}/search", json.dumps(body))
             note(kind, before, logged(), len(bodies))
-        found["bytes in memory"] = [stop(process)[1]]
+        # Keep memory comparable with the papers alone. The articles use the same server after that.
+        found["bytes in memory"] = [peak(process)]
+        if texts:
+            t0 = time.monotonic()
+            searches = []
+            for language, (_, words) in COMMON.items():
+                create(client, {"searchableAttributes": ["title", "text"]}, language)
+                with open(os.path.join(texts, language + ".ndjson"), "rb") as body:
+                    client.wait(client.ask("POST", f"/indexes/{language}/documents", body, "application/x-ndjson")["taskUid"])
+                for q in words:
+                    searches.append(("POST", f"/indexes/{language}/search", json.dumps({"q": q, "attributesToRetrieve": ["id", "title"]})))
+            for request in searches:
+                if not client.ask(*request)["hits"]:
+                    raise RuntimeError(f"no hits for {request[2]}")
+            before = settled()
+            for _ in range(5):
+                for request in searches:
+                    client.send(*request)
+            note("other_languages", before, logged(), 5 * len(searches))
+            print("articles took", time.monotonic()-t0, flush=True)
+        stop(process)
     os.sched_setaffinity(0, ours)
     for counter in itertools.chain(*counters):
         os.close(counter)
@@ -179,6 +222,7 @@ def prepared(name, data):
 def compared(servers, name, data, processors):
     """Both builds with one set: a row's text for each part, what got worse, and how far apart rounds of the same build were."""
     os.sched_setaffinity(0, processors)
+    started = time.monotonic()
     plan, files, asked = prepared(name, data)
     whole, late = others(name, files, asked, random.Random(2))
     if missing := [kind for kind, bodies in [*asked.items(), *((k, bodies) for k, (*_, bodies) in late.items())] if not bodies]:
@@ -186,7 +230,7 @@ def compared(servers, name, data, processors):
     sides = ([], [])
     for i in range(ROUNDS):
         for side in (0, 1) if i % 2 == 0 else (1, 0):
-            sides[side].append(run(servers[side], plan, files, asked, whole, late, name in IN_TURN))
+            sides[side].append(run(servers[side], plan, files, asked, whole, late, name in IN_TURN, data if name == "openalex" else None))
     rows, worse, spread = {}, [], (0, "")
     for kind, values in sides[0][0].items():
         was, now = ([min(r[kind][i] for r in side) for i in range(len(values))] for side in sides)
@@ -198,6 +242,7 @@ def compared(servers, name, data, processors):
             worse.append(f"{kind} {change:+.1f}%")
         if not kind.startswith("bytes"):
             spread = max(spread, *((max(r[kind][0] for r in side) / least * 100 - 100, kind) for side, least in zip(sides, (was[0], now[0]))))
+    print("total seconds",name,time.monotonic()-started,flush=True)
     return rows, worse, spread
 
 
