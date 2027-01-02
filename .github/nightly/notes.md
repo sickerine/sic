@@ -3,6 +3,7 @@ only the points that weren't there for the one before, of the others all. A poin
 
 ## What's new
 
+- Since 0.1.0-nightly.42 a nested `NEAR` that tries too many ways to match the words in a document returns HTTP 400 (`search_too_complex`) without partial results. Use fewer words in one `NEAR` or join shorter expressions with `AND`. Boolean searches still have no time limit.
 - Boolean searches that only count are up to 10 times as fast since 0.1.0-nightly.40 if words may be far apart: among 10.3 million papers two very common words at most 50 apart take 11 ms instead of 101, two groups of three at most 100 apart 76 ms instead of 376. The totals are the same.
 - A `NEAR` inside another is nearly 4 times as fast since 0.1.0-nightly.40, 0.53 instead of 2.0 seconds among 10.3 million papers, and 32 phrases in the abstracts take 0.63 seconds instead of 1.26. The answers are the same.
 - Mended in 0.1.0-nightly.41: a `NEAR` inside another could run out of memory if a document had many matching pairs. It now needs the same small amount whatever a document holds.
@@ -315,7 +316,6 @@ only the points that weren't there for the one before, of the others all. A poin
 - If documents change without a pause for minutes, searches get slower. With 2,000 price changes a second among 2 million products a search took 3.4 ms on average in the first minute and 8.7 in the tenth, as the changed products lie in more and more pieces. Changes can still be found quickly, 99 of 100 within 42 ms in the tenth minute.
 - A filter often makes a search dearer instead of cheaper, most of all a rare value together with a short word or a sort, and long lists of values. Among 10.3 million papers 80 of 100 searches needed more processor instructions with a filter than without, and `co` with the papers of one early year 0.9 billion instead of 2 million.
 - A search can give missing or garbled documents without an error if a file was damaged on disk and sic hasn't checked it yet.
-- A ranked search with nested `NEAR`s and overlapping alternatives can still take minutes on a single document made for it, 10,000 words of the same three in turn.
 - A search pasted from Embase lets one more word stand between the words of `NEAR/n` and `NEXT/n` than Embase does, so `NEAR/1` also finds words with one between them.
 - Of 200 published searches from other databases 177 run as they stand, but most don't mean quite the same here: headings such as MeSH are looked for as words in the text, and limits sic doesn't know are left out, sometimes with a `NOT` in front. A note in the reply names nearly all of it.
 - If a search runs out of time (`searchCutoffMs`), a hit with a higher score can very rarely stand behind one with a lower score.
