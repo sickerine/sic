@@ -9,22 +9,31 @@ priv const MORE_BLOCKS: u64 = 4
 /// A stretch of lists takes as long as so many rows of a word.
 priv const CLOSE_COST: u64 = 8192
 
-/// The lists for both sides of a NEAR, if the segment has them for every pair of their words.
-fn Builder.close(b: Builder, part: sic.index.Segment, left: u64, right: u64, within: u32, ordered: bool) -> Vec<sic.index.Close> {
-    if ordered || part.attachment(sic.index.CLOSE).is_none() { return [] }
-    let .Words { set: one } = b.tree.nodes[left] else { return [] }
-    let .Words { set: two } = b.tree.nodes[right] else { return [] }
+/// For a short reach every pair needs a list. For a longer one keep whatever lists can prove matches.
+/// Every word with lists has one with itself, so even for large groups we only cross those few.
+fn Builder.close(b: Builder, part: sic.index.Segment, left: u64, right: u64, within: u32, ordered: bool) -> (Vec<sic.index.Close>, Vec<(sic.index.Close, u32)>) {
+    if ordered || part.attachment(sic.index.CLOSE).is_none() { return ([], []) }
+    // When the words have to come from disk, walking the shorter lists would add a wait at every stretch.
+    if within >= sic.index.FARTHEST && (b.inside || b.snapshot.missed()) { return ([], []) }
+    let .Words { set: one } = b.tree.nodes[left] else { return ([], []) }
+    let .Words { set: two } = b.tree.nodes[right] else { return ([], []) }
+    let long = within >= sic.index.FARTHEST
     let (firsts, seconds): (Vec<sic.index.Rows>, Vec<sic.index.Rows>) = ([], [])
-    b.work.sets[one].each_list { r => firsts.push(r) }
-    b.work.sets[two].each_list { r => seconds.push(r) }
-    let out: Vec<sic.index.Close> = []
+    b.work.sets[one].each_list { r => if !long || part.close(r, r, 4).is_some() { firsts.push(r) } }
+    b.work.sets[two].each_list { r => if !long || part.close(r, r, 4).is_some() { seconds.push(r) } }
+    let (all, shorter): (Vec<sic.index.Close>, Vec<(sic.index.Close, u32)>) = ([], [])
     for x in firsts {
         for y in seconds {
-            let .Some(pair) = part.close(x, y, within.saturating_add(1)) else { return [] }
-            out.push(pair)
+            if long {
+                let reach = if x.place() == y.place() { 4u32 } else { sic.index.FARTHEST }
+                if part.close(x, y, reach) is .Some(pair) { shorter.push((pair, reach)) }
+            } else {
+                let .Some(pair) = part.close(x, y, within + 1) else { return ([], []) }
+                all.push(pair)
+            }
         }
     }
-    out
+    (all, shorter)
 }
 
 /// The leaf that alone gives a score, if it's a NEAR with lists.
@@ -47,10 +56,12 @@ fn Work.by_lists(w: Work, t: Tree, x: Place, n: u64, among: [u64], mut out: [u64
 
 /// Does what `find` does for a NEAR by its lists. False if that isn't possible.
 fn Work.find_close(mut w: Work, t: Tree, x: Place, n: u64, among: [u64], mut out: Vec<u64>) -> bool {
-    let .Near { close, .. } = t.nodes[n] else { return false }
-    if close.is_empty() { return false }
+    let .Near { close, shorter, .. } = t.nodes[n] else { return false }
+    if close.is_empty() && (shorter.is_empty() || t.scored(n)) { return false }
+    if close.is_empty() && none(among) { clear(mut out); return true }
     let open = w.take()
-    let told = w.by_lists(t, x, n, among, mut out, mut open)
+    let told = if close.is_empty() { w.unproved(t, x, n, among, mut out, mut open); true }
+        else { w.by_lists(t, x, n, among, mut out, mut open) }
     if told && !none(open) {
         let rows: Vec<u32> = []
         list_rows(open, x.from, mut rows)
@@ -251,17 +262,23 @@ fn Tree.flat(t: Tree, w: Work, part: sic.index.Segment) -> Option<(u64, u64)> {
     .Some((a, b))
 }
 
-/// For a longer reach any one of the shorter lists proves a yes. No list can prove a no.
-priv fn Work.short_pairs(w: Work, x: Place, a: u64, b: u64, mut sure: [u64], mut open: [u64]) requires sure.len() == 1024 && open.len() == 1024 {
-    if x.part.attachment(sic.index.CLOSE).is_none() { return }
-    w.sets[a].each_list { one =>
-        w.sets[b].each_list { two =>
-            let reach = if one.place() == two.place() { 4u32 } else { sic.index.FARTHEST }
-            if x.part.close(one, two, reach) is .Some(list) {
-                let _ = list.read(x.part, x.from, reach, mut sure, mut open)
-            }
-        }
-    }
+/// Shorter lists can prove a yes, never a no. Restrict even proven matches to the live candidates.
+priv fn Tree.proven(t: Tree, x: Place, n: u64, candidates: [u64], mut sure: [u64], mut scratch: [u64]) requires candidates.len() == 1024 && sure.len() == 1024 && scratch.len() == 1024 {
+    clear(mut sure)
+    let .Near { shorter, .. } = t.nodes[n] else { return }
+    if shorter.is_empty() { return }
+    for (list, reach) in shorter { let _ = list.read(x.part, x.from, reach, mut sure, mut scratch) }
+    for i in 0..1024 { sure[i] &= candidates[i] }
+}
+
+/// With no scores, only candidates still without a proof need their places.
+priv fn Work.unproved(mut w: Work, t: Tree, x: Place, n: u64, among: [u64], mut sure: Vec<u64>, mut open: Vec<u64>) {
+    w.bound(t, x, n, among, mut open)
+    if none(open) { clear(mut sure); return }
+    let scratch = w.take()
+    t.proven(x, n, open, mut sure, mut scratch)
+    w.give(move scratch)
+    for i in 0..1024 { open[i] &= ~sure[i] }
 }
 
 /// A pair uses a position of each side, even if the two sides overlap. Saturated counts
@@ -281,8 +298,7 @@ fn Ranker.offer_pair(mut r: Ranker, t: Tree, mut w: Work, x: Place, scale: Scale
     w.sets[a].tally(x.part, x.from, bits, mut r.often)
     w.sets[b].tally(x.part, x.from, bits, mut other)
     clear(mut r.some)
-    clear(mut r.left)
-    if t.nodes[t.top] is .Near { ordered: false, .. } { w.short_pairs(x, a, b, mut r.left, mut r.more) }
+    t.proven(x, t.top, bits, mut r.left, mut r.more)
     let first = r.best.heap.len() < r.best.k
     let tops = Vec.filled<f32>(if first { 1024 } else { 0 }, 0.0f32)
     if first {
