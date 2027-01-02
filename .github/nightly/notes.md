@@ -3,6 +3,8 @@ only the points that weren't there for the one before, of the others all. A poin
 
 ## What's new
 
+- NEAR with words far apart is 7 to 11 times as fast since 0.1.0-nightly.39 for two very common words and 3 to 7 times for two groups of three, at 50 to 255 words apart among 10.3 million papers. Two words at most 255 apart take 25 ms instead of 284. sic counts the pairs of places in one pass and scores only papers that can still reach the page. The answers are the same.
+- Searches with a filter need 19% fewer processor cycles since 0.1.0-nightly.39 among 10.3 million papers. sic starts from whatever leaves the fewest papers, and unpacks a block of a word's list only if one of them can be in it. With nothing in memory they read 12% less from the disk. The answers are the same.
 - Searches with a filter that leaves few papers need 57% fewer processor instructions since 0.1.0-nightly.39 among 10.3 million papers, as sic no longer searches twice and reads the few papers themselves where that's cheaper. That's also far less than with 0.1.0-nightly.36. The answers are the same.
 - sic is built with Blood 0.0.30 since 0.1.0-nightly.39. Loading needs 1 to 3% fewer processor instructions, and the program is 1 to 2% smaller.
 - Searches in a collection that changes are far cheaper since 0.1.0-nightly.38, as sic no longer counts a word's records one by one once any were deleted. Among made-up records three words need 4.0 million processor instructions instead of 18.7, a misspelled one among them 3.0 instead of 19.4 and a title 2.9 instead of 29.6. That's also less than with 0.1.0-nightly.36. The answers are the same.
