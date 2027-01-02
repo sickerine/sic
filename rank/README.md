@@ -250,7 +250,10 @@ For proximity the last six bits of the positions give the least a document
 can cost, so those that can't get on the page aren't scored.
 
 With distinct values the first look only takes hits whose rank is up to
-themselves. If that's not enough, `apart.blood` goes through the same
+themselves. Among many documents it looks once more, as far down as the
+values seen so far make likely to be enough. Where all values that match
+are told, `counted.blood` reads them window by window and stops at the
+cap. If the first look isn't enough, `apart.blood` goes through the same
 groups from the best one down. Once a group is done, everything with a
 value of one of its hits is taken out of the groups after it, so the
 rules see only the paths of documents that are left. A sort takes the
