@@ -14,6 +14,8 @@ pub enum Pile {
     Small
     /// Those that joins of small ones leave. It takes a few seconds.
     Large
+    /// Four similarly sized segments of replacements, on a worker of their own.
+    Replacements
     /// All of them, to learn a model for the documents that are expected. No segment is written, only the next ones use it.
     Learning
 }
@@ -30,11 +32,26 @@ struct Limits {
     /// How many rows a segment has at least, and how many segments there are.
     from: u64 = 0
     least: u64 = 2
+    classes: bool = false
 }
 
 priv const LARGE: Limits = Limits { rows: 120_000, bytes: 128 << 20, from: 10_000, least: 3 }
 
-priv fn Pile.limits(p: Pile) -> Limits { if p == .Large { LARGE } else { Limits { rows: 30_000 } } }
+priv fn Pile.limits(p: Pile) -> Limits {
+    match p {
+        .Replacements => Limits { rows: 1_200_000, from: 30_001, least: 4, classes: true },
+        .Large => LARGE,
+        _ => Limits { rows: 30_000 },
+    }
+}
+
+// A fold with each new group would copy its oldest rows over and over. Class by the size written, even as rows disappear.
+// Replacements cover numbers from earlier segments. Consecutively numbered runs from a load stay with the ordinary policy.
+priv fn Piece.replacement_class(p: Piece) -> u64 {
+    let n = p.docs.to_u64()
+    if n <= 30_000 || p.last.to_u64() - p.first.to_u64() + 1 <= n { return 0 }
+    if n <= 120_000 { 1 } else if n <= 480_000 { 2 } else { 3 }
+}
 
 /// The most bytes that are read for each one that's written. A segment is read whole, however few of its documents are left.
 priv const READ_FOR_EACH: u64 = 8
@@ -56,13 +73,14 @@ pub linear struct Copying {
     priv model: Option<std.bytes.Bytes> = .None
 }
 
-/// Picks the segments to be joined next. None if there are no such or if there's no `room`. Until this is closed the writer mustn't join
-/// segments of the same index.
+/// Picks the segments to be joined next. None if there are no such or if there's no `room`. Each range stays reserved until the writer takes or
+/// discards its output.
 pub fn Store.beside(s: Store, pile: Pile, memory: u64, broke_down: bool, room: (u64) -> bool) -> Option<Copying> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     if !s.logged || s.is_uncounted() { return .None }
     let (segments, left_out) = Shared.with_mutex(s.pool) { mut p => ([x.id for x in p.info.pieces], p.unjoined.clone()) }
     let joining = s.noted(broke_down, segments)?
     left_out.append_copy(joining.broken)
+    for group in joining.now { left_out.append_copy(group) }
     let st = s.acquire()?
     if pile == .Learning {
         let ready = left_out.is_empty() && joining.now.is_empty() && !st.outgrown() && st.info.awaited(memory, s.expected)
@@ -100,10 +118,16 @@ priv fn Generation.only(st: Generation, start: u64, end: u64, pool: view Shared<
 priv fn Pool.set_aside(mut p: Pool, joined: Vec<u64>) -> u64 {
     let id = p.info.next
     p.info.next += 1
-    p.aside = .Some(id)
-    p.joined = joined.clone()
+    p.aside.push(id)
+    p.joined.append_copy(joined)
     for i in 0..p.idle.len() { p.idle[i].info.next = p.info.next }
     id
+}
+
+priv fn Pool.release_join(mut p: Pool, id: u64, inputs: Vec<u64>) {
+    if !p.aside.contains(id) { return }
+    p.aside.retain { x => x != id }
+    p.joined.retain { x => !inputs.contains(x) }
 }
 
 priv fn Generation.beside(st: Generation, s: Store, pile: Pile, memory: u64, left_out: Vec<u64>, room: (u64) -> bool) -> Option<(u64, u64)> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
@@ -131,6 +155,21 @@ priv fn Generation.can_join(st: Generation, i: u64, cost: JoinCost, memory: u64)
     !st.info.assets.any({ a => a.owner == .Some(st.info.pieces[i].id) && !a.is_columns() }) && cost.most(join_room(memory)) <= large_join_limit(memory)
 }
 
+/// Whether a class has filled since the last long join. Never take the original bulk segment.
+pub fn Snapshot.has_replacements(s: Snapshot) -> bool {
+    let pieces = s.pieces()
+    let least = Pile.Replacements.limits().least
+    if pieces.len() <= least { return false }
+    let (previous, count) = (0u64, 0u64)
+    for i in 1..pieces.len() {
+        let size = pieces[i].replacement_class()
+        count = if previous == size { count + 1 } else { 1 }
+        if size != 0 && count >= least { return true }
+        previous = size
+    }
+    false
+}
+
 /// Whether more than so many segments could be joined, if they were next to each other. With `apart` those that are large enough for a
 /// join of large ones don't count.
 pub fn Snapshot.has_piled(s: Snapshot, pile: Pile, memory: u64, over: u64, apart: bool = false) -> bool needs { std.tasks.Tasks } {
@@ -151,13 +190,16 @@ fn Generation.pick(st: Generation, most: Limits, memory: u64, left_out: Vec<u64>
     let costs: Vec<JoinCost> = [if st.info.pieces[i].suits(most) { st.join_memory(i, mixed[i], []) } else { JoinCost {} } for i in 0..st.info.pieces.len()]
     let (limit, room) = (large_join_limit(memory), join_room(memory))
     for start in 0..costs.len() {
+        let class = if most.classes { st.info.pieces[start].replacement_class() } else { 0 }
+        if most.classes && (start == 0 || class == 0) { continue }
         let (cost, together, stop) = (JoinCost {}, Together {}, start)
         let (size, largest, reads, writes) = (0u64, 0u64, 0u64, 0u64)
         for i in start..costs.len() {
             let p = st.info.pieces[i]
+            if most.classes && (i - start >= most.least || p.replacement_class() != class) { break }
             if left_out.contains(p.id) || !p.suits(most) || !st.can_join(i, costs[i], memory) || !st.one_model(start, i) { break }
             cost.add(costs[i])
-            size += p.weight()
+            size += if most.classes { p.docs.to_u64() } else { p.weight() }
             largest = std.num.max(largest, p.weight())
             reads += p.bytes
             writes += p.live_bytes()
@@ -174,7 +216,12 @@ pub fn Copying.stopper(c: Copying) -> Shared<std.sync.Atomic<bool>> { c.stops.sh
 
 /// Writes the new segment and makes it safe. Tells whether it's there, which it isn't if this was stopped.
 pub fn Copying.join(mut c: Copying) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    let made = try c.write()
+    c.join_while({ => false })?
+}
+
+/// The same, with a chance to yield the processor or stop at each interruption point.
+pub fn Copying.join_while(mut c: Copying, pending: || -> bool) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let made = try c.write({ => pending() })
     if made is .Err(e) {
         // A segment that's damaged isn't joined again. A disk that's full or a folder that's gone says nothing about them.
         if e.is_ours() {
@@ -187,13 +234,13 @@ pub fn Copying.join(mut c: Copying) -> bool needs { std.sys.Fs, std.tasks.Tasks 
     made?
 }
 
-priv fn Copying.write(mut c: Copying) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+priv fn Copying.write(mut c: Copying, pending: || -> bool) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let (start, end, memory) = (c.start, c.end, c.memory)
     let stops = c.stops.share()
     defer Shared.release(move stops)
     c.state.check_models()?
     if c.id == LEARNING {
-        c.model = c.state.study(memory, false, c.store.expected, { _ => true }, { => stops.with({ x => x.load(.Acquire) }) })?
+        c.model = c.state.study(memory, false, c.store.expected, { _ => true }, { => pending() || stops.with({ x => x.load(.Acquire) }) })?
         return c.model is .Some(_)
     }
     let path = segment_path(c.store.dir, c.id)
@@ -201,7 +248,7 @@ priv fn Copying.write(mut c: Copying) -> bool needs { std.sys.Fs, std.tasks.Task
     let (files, extra): (Abandoned, Vec<Upload>) = (Abandoned.new(), [])
     let bell = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move bell)
-    let piece = match try c.state.stream(start, end, memory, bell, mut files, { => stops.with({ x => x.load(.Acquire) }) }, path, mut out, mut extra) {
+    let piece = match try c.state.stream(start, end, memory, bell, mut files, { => pending() || stops.with({ x => x.load(.Acquire) }) }, path, mut out, mut extra) {
         .Ok(.Some(p)) => move p,
         .Ok(.None) => { std.sys.AtomicFile.abort(Output.into_file(move out)); return false },
         .Err(e) => { std.sys.AtomicFile.abort(Output.into_file(move out)); fail e.clone() },
@@ -251,8 +298,7 @@ priv fn Store.swap_now(s: Store, mut c: Copying) -> bool needs { std.sys.Fs } fa
     s.publish(move st, .Some(move record))
     Shared.with_mutex(s.pool) { mut p =>
         p.replaced = true
-        p.aside = .None
-        p.joined.clear()
+        p.release_join(c.id, c.inputs)
     }
     Shared.with_mutex(s.meanwhile) { mut m => m.replaced = true }
     // From now on the file is one of the index.
@@ -323,9 +369,9 @@ priv fn Generation.take_joined(mut st: Generation, c: Copying, move piece: Piece
 pub fn Copying.close(move c: Copying, same: bool = true) needs { std.sys.Fs } {
     let Copying { store, state, inputs, made, stops, id, .. } = move c
     if made is .Some(_) && same { let _ = try std.sys.Fs.remove(segment_path(store.dir, id)) }
-    // The note is about the inputs. No other join of this index was begun since.
+    // Another range may still be in use.
     store.end(inputs, true)
-    Shared.with_mutex(store.pool) { mut p => if p.aside == .Some(id) { p.aside = .None; p.joined.clear() } }
+    Shared.with_mutex(store.pool) { mut p => p.release_join(id, inputs) }
     Shared.release(move stops)
     Generation.close(move state)
     Store.close(move store)

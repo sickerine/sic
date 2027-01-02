@@ -1,7 +1,7 @@
 namespace sic.tasks
 
 // Joins between batches. No batch waits for one: another thread writes the new segment, and the worker puts it in the place of its
-// inputs before the next batch. There's one at most, of all indexes together. What this knows of it is about the opening of the index
+// inputs before the next batch. One worker handles short joins, one the older replacements. What this knows of it is about the opening of the index
 // it was begun with, for an index that's opened again may give its number to another file.
 
 /// With more small segments than this a join of them is begun, and with how many a batch waits until whatever is out is over.
@@ -61,28 +61,42 @@ fn Aside.close(move a: Aside) needs { std.sys.Fs } {
     done.drain_with { move c => sic.index.Copying.close(move c) }
 }
 
+fn Engine.place(e: Engine, long: bool) -> view Shared<Mutex<Aside>> { if long { e.longer } else { e.aside } }
+
+priv fn Engine.bell_for(e: Engine, long: bool) -> view Shared<std.sync.Channel<()>> { if long { e.folds } else { e.errands } }
+
 /// Joins what the worker leaves here, and never returns.
-pub fn Engine.join_aside(e: Engine) needs { std.sys.Fs, std.tasks.Tasks } {
-    Shared.with_mutex(e.aside) { mut a => a.hands = true }
-    e.errands.with { bell =>
+pub fn Engine.join_aside(e: Engine, long: bool = false) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    Shared.with_mutex(e.place(long)) { mut a => a.hands = true }
+    e.bell_for(long).with { bell =>
         while true {
             bell.recv() ?? return
-            e.join_next()
+            e.join_next(long)
         }
     }
 }
 
 /// The same for one, if there's one. One thread of the pool at most works on it, for searches and batches go on meanwhile.
-fn Engine.join_next(e: Engine) needs { std.sys.Fs, std.tasks.Tasks } {
-    let next: Option<(sic.index.Copying, u32)> = Shared.with_mutex(e.aside) { mut a =>
+fn Engine.join_next(e: Engine, long: bool = false) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let next: Option<(sic.index.Copying, u32)> = Shared.with_mutex(e.place(long)) { mut a =>
         let dir = a.dir ?? return .None
         match try a.waiting.pop_linear() { .Ok(c) => .Some((move c, dir)), .Err(_) => .None }
     }
     let .Some((c, dir)) = move next else { return }
     let mark = e.desk.set(dir)
-    let end = provide { std.tasks.PoolTasks, sic.index.AtMost(1), Patient(e.asking) } { try c.join() }
+    // Give runnable searches and the writer the processor regularly, including during a large dictionary.
+    let next_pause = std.sys.Clock.now() + 4_000_000
+    let end = provide { std.tasks.PoolTasks, sic.index.AtMost(1), Patient(e.asking) } {
+        try c.join_while { =>
+            if long && std.sys.Clock.now() >= next_pause {
+                std.sys.Clock.sleep(std.time.millis(1))
+                next_pause = std.sys.Clock.now() + 4_000_000
+            }
+            false
+        }
+    }
     mark.clear()
-    Shared.with_mutex(e.aside) { mut a =>
+    Shared.with_mutex(e.place(long)) { mut a =>
         if end is .Err(x) { a.failed = .Some(x.clone()) }
         a.done.push_linear(move c)
         for s in a.signs { s.over.with { f => f.notify_all() } }
@@ -92,14 +106,24 @@ fn Engine.join_next(e: Engine) needs { std.sys.Fs, std.tasks.Tasks } {
 }
 
 /// Whether a join is out, of this index or any.
-fn Engine.is_joining(e: Engine, dir: Option<u32> = .None) -> bool { Shared.with_mutex(e.aside) { mut a => a.dir.is_some() && (dir is .None || a.dir == dir) } }
+fn Engine.is_joining(e: Engine, dir: Option<u32> = .None) -> bool { e.joining(false, dir) || e.joining(true, dir) }
+
+fn Engine.joining(e: Engine, long: bool, dir: Option<u32> = .None) -> bool { Shared.with_mutex(e.place(long)) { mut a => a.dir.is_some() && (dir is .None || a.dir == dir) } }
+
+fn Engine.join_memory(e: Engine) -> u64 {
+    let short: u64 = Shared.with_mutex(e.place(false)) { mut a => if a.dir.is_some() { a.memory } else { 0u64 } }
+    short + Shared.with_mutex(e.longer, { mut a => if a.dir.is_some() { a.memory } else { 0u64 } })
+}
 
 /// What a model that's being learned beside the batches was granted of the memory, or 0. They get the rest.
-fn Engine.learning_memory(e: Engine) -> u64 { Shared.with_mutex(e.aside) { mut a => if a.dir.is_some() && a.pile == .Learning { a.memory } else { 0u64 } } }
+fn Engine.learning_memory(e: Engine) -> u64 { Shared.with_mutex(e.place(false)) { mut a => if a.dir.is_some() && a.pile == .Learning { a.memory } else { 0u64 } } }
 
 /// Begins one for an index with many small segments. False if there's nobody for it or nothing that it can do.
 fn Engine.begin_join(e: Engine, store: sic.index.Store, dir: u32, pile: sic.index.Pile, room: (u64) -> bool, memory: u64 = sic.index.BESIDE) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
-    let free: bool = Shared.with_mutex(e.aside) { mut a => a.hands && a.dir is .None && !a.refused }
+    let long = pile == .Replacements
+    if pile == .Learning && e.joining(true) { return false }
+    if long && (e.learning_memory() > 0 || e.options.memory < memory + 2 * sic.index.BESIDE) { return false }
+    let free: bool = Shared.with_mutex(e.place(long)) { mut a => a.hands && a.dir is .None && !a.refused }
     if !free || e.is_tight() || e.crowded() || e.lacks_room(.Some(dir)) || e.options.memory < 2 * sic.index.BESIDE { return false }
     // It stays open until the join is over.
     let .Some(opening) = Shared.with_mutex(e.shelf) { mut s => s.keep_open(dir) } else { return false }
@@ -108,17 +132,17 @@ fn Engine.begin_join(e: Engine, store: sic.index.Store, dir: u32, pile: sic.inde
         peak = bytes
         let yes = e.asks(bytes + MEANWHILE, room)
         // There may still be room for a small one.
-        if !yes { if pile == .Large { e.rest_from_large() } else { e.note_tight() } }
+        if !yes { if long { Shared.with_mutex(e.longer) { mut a => a.rests = std.sys.Clock.now() + AGAIN } } else if pile == .Large { e.rest_from_large() } else { e.note_tight() } }
         yes
     } }? catch { x => {
-        Shared.with_mutex(e.shelf) { mut s => s.joined = .None }
+        Shared.with_mutex(e.shelf) { mut s => s.unpin(dir) }
         fail from_index(x)
     } }
     let .Some(c) = move found else {
-        Shared.with_mutex(e.shelf) { mut s => s.joined = .None }
+        Shared.with_mutex(e.shelf) { mut s => s.unpin(dir) }
         return false
     }
-    Shared.with_mutex(e.aside) { mut a =>
+    Shared.with_mutex(e.place(long)) { mut a =>
         a.dir = .Some(dir)
         a.opening = opening
         a.pile = pile
@@ -128,14 +152,19 @@ fn Engine.begin_join(e: Engine, store: sic.index.Store, dir: u32, pile: sic.inde
         a.signs.push_linear(Signs { stops: c.stopper(), over: Shared.new(std.sync.WaitFlag.new()) })
         a.waiting.push_linear(move c)
     }
-    e.errands.with { c => { let _ = c.try_send(()) } }
+    e.bell_for(long).with { c => { let _ = c.try_send(()) } }
     true
 }
 
 /// Puts a segment that was joined in the place of its inputs, if that's over. Only between batches, when all that the index has counts.
 fn Engine.end_join(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
     if (Shared.with_mutex(e.busy) { mut b => b.unfinished is .Some(_) }) { return }
-    let .Some((c, dir, same, failed)) = e.take_joined() else { return }
+    e.take_place(false)
+    e.take_place(true)
+}
+
+priv fn Engine.take_place(e: Engine, long: bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let .Some((c, dir, same, failed)) = e.take_joined(long) else { return }
     let held = if same { Shared.with_mutex(e.shelf) { mut s => s.store_of(dir) } } else { Option<sic.index.Store>.None }
     let used: bool = false
     if move held is .Some(store) {
@@ -151,7 +180,7 @@ fn Engine.end_join(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks
         }
     }
     sic.index.Copying.close(move c, same)
-    Shared.with_mutex(e.aside) { mut a => a.refused = !used }
+    Shared.with_mutex(e.place(long)) { mut a => a.refused = !used && !long }
     // The worker asks for room before it joins them itself.
     if failed is .Some(x) && from_index(x).code == FULL { return e.note_tight() }
     if failed is .Some(x) {
@@ -161,8 +190,8 @@ fn Engine.end_join(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks
 }
 
 /// The join that's over, its index, whether that's still open as it was, and why it failed. Then none is out any more.
-priv fn Engine.take_joined(e: Engine) -> Option<(sic.index.Copying, u32, bool, Option<sic.index.Error>)> {
-    let found: Option<(sic.index.Copying, u32, u64, Option<sic.index.Error>)> = Shared.with_mutex(e.aside) { mut a =>
+priv fn Engine.take_joined(e: Engine, long: bool) -> Option<(sic.index.Copying, u32, bool, Option<sic.index.Error>)> {
+    let found: Option<(sic.index.Copying, u32, u64, Option<sic.index.Error>)> = Shared.with_mutex(e.place(long)) { mut a =>
         let dir = a.dir ?? return .None
         match try a.done.pop_linear() {
             .Ok(c) => {
@@ -177,15 +206,15 @@ priv fn Engine.take_joined(e: Engine) -> Option<(sic.index.Copying, u32, bool, O
     // What it took is known now, and its inputs may go.
     e.forget_room()
     let same: bool = Shared.with_mutex(e.shelf) { mut s =>
-        s.joined = .None
+        s.unpin(dir)
         s.opening(dir) == .Some(opening)
     }
     .Some((move c, dir, same, failed))
 }
 
 /// Waits until nobody works on the join any more.
-priv fn Engine.await_join(e: Engine) {
-    let over: Option<Shared<std.sync.WaitFlag>> = Shared.with_mutex(e.aside) { mut a => if a.done.is_empty() && !a.signs.is_empty() { .Some(a.signs[0].over.share()) } else { .None } }
+priv fn Engine.await_join(e: Engine, long: bool = false) {
+    let over: Option<Shared<std.sync.WaitFlag>> = Shared.with_mutex(e.place(long)) { mut a => if a.done.is_empty() && !a.signs.is_empty() { .Some(a.signs[0].over.share()) } else { .None } }
     if move over is .Some(f) {
         f.with { f => { let _ = f.wait_timeout(3_600_000_000_000) } }
         Shared.release_with(move f) { move f => std.sync.WaitFlag.close(move f) }
@@ -195,14 +224,19 @@ priv fn Engine.await_join(e: Engine) {
 /// Gives up the join that's out, of this index or any, and waits until all its files are gone. Not to be called with a lock held, and only
 /// by the worker. What it was of isn't to blame.
 fn Engine.give_up_join(e: Engine, dir: Option<u32> = .None) needs { std.sys.Fs } {
-    if !e.is_joining(dir) { return }
-    let begun: bool = Shared.with_mutex(e.aside) { mut a =>
+    e.stop_join(true, dir)
+    e.stop_join(false, dir)
+}
+
+fn Engine.stop_join(e: Engine, long: bool, dir: Option<u32> = .None) needs { std.sys.Fs } {
+    if !e.joining(long, dir) { return }
+    let begun: bool = Shared.with_mutex(e.place(long)) { mut a =>
         for s in a.signs { s.stops.with { x => x.store(true, .Release) } }
         // Nobody has begun it.
         match try a.waiting.pop_linear() { .Ok(c) => { a.done.push_linear(move c); false }, .Err(_) => true }
     }
-    if begun { e.await_join() }
-    if e.take_joined() is .Some((c, _, same, _)) { sic.index.Copying.close(move c, same) }
+    if begun { e.await_join(long) }
+    if e.take_joined(long) is .Some((c, _, same, _)) { sic.index.Copying.close(move c, same) }
 }
 
 /// Notes that there's too little room to join beside the batches, which isn't tried again for a while.
@@ -232,6 +266,7 @@ fn Engine.make_way(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
 /// Lets the join that's out end, of whichever index, before the worker learns a model, which takes all the memory. A large one would take
 /// too long and is given up.
 fn Engine.clear_way(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    e.stop_join(true)
     if !(Shared.with_mutex(e.aside) { mut a => a.dir.is_some() && a.pile == .Large }) { return e.finish_join() }
     e.give_up_join()
     e.rest_from_large()
@@ -239,7 +274,7 @@ fn Engine.clear_way(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Task
 
 /// Waits for the join that's out, of whichever index.
 priv fn Engine.finish_join(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
-    if !e.is_joining() { return }
+    if !e.joining(false) { return }
     // If nobody has begun it yet, it's done here.
     e.join_next()
     e.await_join()
@@ -253,11 +288,15 @@ priv fn has_piled(snap: sic.index.Snapshot, pile: sic.index.Pile, over: u64, apa
 /// worker, which gets more memory the larger they are and copies less for it. Here a long join would make the next one longer.
 fn Engine.thin_aside(e: Engine, store: sic.index.Store, dir: u32, snap: sic.index.Snapshot, room: (u64) -> bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
     let (hands, refused): (bool, bool) = Shared.with_mutex(e.aside) { mut a => (a.hands, a.refused) }
-    if !hands || refused || (Shared.with_mutex(e.busy) { mut b => b.may_learn }) { return e.is_joining(.Some(dir)) }
-    if e.is_joining() {
+    if !hands || refused || (Shared.with_mutex(e.busy) { mut b => b.may_learn }) { return e.joining(false, .Some(dir)) }
+    let available: bool = Shared.with_mutex(e.longer) { mut a => a.hands && a.dir is .None && std.sys.Clock.now() >= a.rests }
+    if available && snap.has_replacements() {
+        let _ = e.begin_join(store, dir, .Replacements, room, std.num.min(256 << 20, e.options.memory / 2))?
+    }
+    if e.joining(false) {
         // Too many come for it. The batch after this one waits.
-        if e.is_joining(.Some(dir)) && has_piled(snap, .Small, BESIDE_MOST) { e.finish_join() }
-        return e.is_joining(.Some(dir)) || !snap.needs_trim(sic.index.BESIDE, BESIDE_MOST)
+        if e.joining(false, .Some(dir)) && has_piled(snap, .Small, BESIDE_MOST) { e.finish_join() }
+        return e.joining(false, .Some(dir)) || !snap.needs_trim(sic.index.BESIDE, BESIDE_MOST)
     }
     let due: bool = has_piled(snap, .Small, BESIDE_FROM)
     if due && e.begin_join(store, dir, .Small, room)? { return true }
