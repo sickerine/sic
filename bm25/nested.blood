@@ -1,0 +1,367 @@
+namespace sic.bm25
+
+// A nested NEAR can have billions of different inner pairs in one field.
+// Keep only the places in this field and never build a list of its pairs.
+priv struct Nest {
+    sets: Vec<u64> = []
+    width: Vec<u32>
+    words: u64 = 0
+    same: bool = true
+    shortest: u32 = 65536
+    longest: u32 = 0
+}
+
+priv fn Nest.add(mut q: Nest, set: u64) {
+    if !q.sets.contains(set) { q.sets.push(set) }
+    q.words += 1
+}
+
+/// The farthest apart the ends of a match can be, including gaps inside phrases.
+priv fn Nest.prepare(mut q: Nest, t: Tree, n: u64) -> u32 {
+    let width = 0u32
+    match t.nodes[n] {
+        .Near { left, right, within, .. } => {
+            q.longest = std.num.max(q.longest, within + 1)
+            q.shortest = std.num.min(q.shortest, within + 1)
+            let a = q.prepare(t, left)
+            let b = q.prepare(t, right)
+            width = std.num.min(65535, a + b + within + 1)
+        }
+        .Any { parts } => {
+            q.same = false
+            for p in parts { width = std.num.max(width, q.prepare(t, p)) }
+        }
+        .Words { set } => q.add(set)
+        .Within { set, .. } => { q.add(set); q.same = false }
+        .Phrase { parts, last, .. } => {
+            for (set, _) in parts { q.add(set) }
+            width = last
+            q.same = false
+        }
+        _ => { q.same = false }
+    }
+    q.width[n] = width
+    width
+}
+
+priv struct Triple {
+    a: u64, b: u64, c: u64
+    l: u64, r: u64, outer: u64
+    reach: u32, other: u32
+    inner_ordered: bool, ordered: bool, reversed: bool
+    linear: bool
+}
+
+priv fn Tree.triple(t: Tree, w: Work, n: u64) -> Option<Triple> {
+    let .Near { left, right, within, ordered, .. } = t.nodes[n] else { return .None }
+    let (inner, outer) = if t.nodes[left] is .Near { .. } { (left, right) } else { (right, left) }
+    let .Near { left: l, right: r, within: gap, ordered: inner_ordered, .. } = t.nodes[inner] else { return .None }
+    let .Some(a) = t.side_set(l) else { return .None }
+    let .Some(b) = t.side_set(r) else { return .None }
+    let .Some(c) = t.side_set(outer) else { return .None }
+    // Disjoint vocabularies mean the two ends identify the order.
+    let linear = !ordered && !inner_ordered && gap == within
+    if linear {
+        let seen = Set.new<u64>()
+        for i in [a, b, c] {
+            w.sets[i].each_list { list => if !seen.insert(list.place()) { linear = false } }
+            if !linear { break }
+        }
+    }
+    .Some(Triple { a, b, c, l, r, outer, reach: gap + 1, other: within + 1, inner_ordered, ordered, reversed: outer == left, linear })
+}
+
+priv fn Triple.allowed(q: Triple, t: Tree, field: u16) -> bool {
+    for n in [q.l, q.r, q.outer] {
+        if t.nodes[n] is .Within { fields, .. } && !fields.contains(field) { return false }
+    }
+    true
+}
+
+/// For a short row defer all field checks until three distinct words fit.
+/// Even the product of the list sizes bounds how many ends can be found.
+priv fn Triple.small(q: Triple, p: [sic.index.FieldPlaces]) -> bool {
+    let (a, b, c) = (p[q.a].left(), p[q.b].left(), p[q.c].left())
+    a <= 1024 && b <= 1024 && c <= 1024 && a * b * c <= 1024
+}
+
+/// Only try neighbours within reach of the inner pair. Keep at most 1024
+/// ends, even in a field with far more combinations. If they don't fit,
+/// start over with the linear passes or the walk at each possible start.
+priv fn Triple.short(q: Triple, t: Tree, x: Place, row: u32, whole: bool, a: [u32], b: [u32], c: [u32], any: bool, mut ends: Vec<Span>) -> Option<u64> {
+    ends.clear()
+    if a.is_empty() || b.is_empty() || c.is_empty() { return .Some(0) }
+    let f = Field { row }
+    for i in a {
+        for j in b {
+            if j > i && j - i > q.reach { break }
+            if i == j || (q.inner_ordered && i > j) { continue }
+            let (lo, hi) = (std.num.min(i, j), std.num.max(i, j))
+            if hi - lo > q.reach { continue }
+            let start = if q.ordered && !q.reversed { hi + 1 } else { lo.saturating_sub(q.other) }
+            let stop = if q.ordered && q.reversed { lo } else { hi.saturating_add(q.other + 1) }
+            let first = if c.len > 16 { before(c, start) } else { 0 }
+            for z in c[first..] {
+                if z >= stop { break }
+                if z < start || z == i || z == j { continue }
+                let span = Span { first: std.num.min(lo, z), last: std.num.max(hi, z) }
+                if whole && !x.unmeasured {
+                    f.find(x.part, span.first)
+                    if span.last >= f.end || !q.allowed(t, f.field) { continue }
+                }
+                if any { return .Some(1) }
+                if ends.len() == 1024 { return .None }
+                ends.push(span)
+            }
+        }
+    }
+    if ends.len() > 1 { ends.sort_unstable(); ends.dedup() }
+    .Some(ends.len())
+}
+
+/// For each start, the middle words within reach give one interval of ends.
+/// Its lower bound follows the first middle word. Its upper bound follows
+/// the last, unless the two ends are themselves the inner pair.
+priv fn ordered_ends(a: [u32], b: [u32], c: [u32], reach: u32, inside: bool, any: bool) -> u64 {
+    let (first, after, lo, hi, count) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    for x in a {
+        while first < b.len && b[first] <= x { first += 1 }
+        if first == b.len { break }
+        if b[first] - x > reach { continue }
+        while lo < c.len && c[lo] <= b[first] { lo += 1 }
+        if lo == c.len { break }
+        let last = x
+        if !inside {
+            after = std.num.max(first + 1, after)
+            while after < b.len && b[after] - x <= reach { after += 1 }
+            last = b[after - 1]
+        }
+        hi = std.num.max(hi, lo)
+        while hi < c.len && c[hi] <= last.saturating_add(reach) { hi += 1 }
+        if any && hi > lo { return 1 }
+        count += hi - lo
+    }
+    count
+}
+
+priv fn Triple.count(q: Triple, t: Tree, x: Place, row: u32, places: [sic.index.FieldPlaces], field: u16, any: bool, mut ends: Vec<Span>) -> Option<u64> {
+    let (a, b, c): ([u32], [u32], [u32]) = (places[q.a].here, places[q.b].here, places[q.c].here)
+    if a.is_empty() || b.is_empty() || c.is_empty() { return .Some(0) }
+    if !q.allowed(t, field) { return .Some(0) }
+    if (!q.linear || q.reach <= 8) && a.len * b.len <= 16384 {
+        if q.short(t, x, row, false, a, b, c, any, mut ends) is .Some(k) { return .Some(k) }
+    }
+    if !q.linear { return .None }
+    let count = ordered_ends(a, b, c, q.reach, false, any)
+    if !any || count == 0 { count += ordered_ends(b, a, c, q.reach, false, any) }
+    if !any || count == 0 { count += ordered_ends(c, a, b, q.reach, false, any) }
+    if !any || count == 0 { count += ordered_ends(c, b, a, q.reach, false, any) }
+    if !any || count == 0 { count += ordered_ends(a, c, b, q.reach, true, any) }
+    if !any || count == 0 { count += ordered_ends(b, c, a, q.reach, true, any) }
+    .Some(count)
+}
+
+/// For copies of one word, place the leaves in query order. In a solid run
+/// every gap from one up to its join's reach is possible independently.
+/// With holes the same argument holds when even the shortest reach covers
+/// the field. In either case every pair with room for the leaves works.
+priv fn Nest.repeated(q: Nest, p: [u32], width: u32, until: u64) -> Option<u64> {
+    if p.len < q.words { return .Some(0) }
+    let span = p[p.len - 1] - p[0]
+    if span > q.shortest && span.to_u64() != p.len - 1 {
+        if q.shortest != q.longest { return .None }
+        // With equal reaches no gap can exceed that reach. Take the
+        // farthest next word at each join. Every nearer end with room
+        // also fits, by inserting the skipped words in order.
+        let cursors = Vec.filled<u64>(q.words - 1, 0)
+        let count = 0u64
+        for first in 0..p.len + 1 - q.words {
+            if first & 255 == 0 && expired(until) { return .Some(0) }
+            let last = first
+            for i in 0..cursors.len() {
+                let j = std.num.max(last, cursors[i])
+                while j + 1 < p.len && p[j + 1] - p[last] <= q.shortest { j += 1 }
+                cursors[i] = j
+                last = j
+            }
+            if last + 1 >= first + q.words { count += last + 2 - first - q.words }
+        }
+        return .Some(count)
+    }
+    let far = std.num.min(width.to_u64(), p.len - 1)
+    if far + 1 < q.words { return .Some(0) }
+    let ways = far + 2 - q.words
+    .Some(ways * (2 * p.len - far - q.words + 1) / 2)
+}
+
+/// One pending sibling or one join whose two children are being tried.
+@derive(Copy)
+priv enum Pending {
+    Other { node: u64, right: u64 }
+    Join { node: u64, left: Span }
+}
+
+priv struct Witness {
+    waiting: Vec<Pending> = []
+    used: Vec<u32> = []
+    ends: Vec<u64> = []
+    field: u16 = 0
+    start: u32 = 0
+    last: u32 = 0
+    any: bool = false
+    until: u64
+    ticks: u64 = 0
+    stop: bool = false
+}
+
+priv fn Witness.stopped(mut a: Witness) -> bool {
+    a.ticks += 1
+    if a.ticks & 1023 == 0 && expired(a.until) { a.stop = true }
+    a.stop
+}
+
+/// Only at the root is it safe to forget which positions a witness used.
+/// Two ways to make the same inner ends may leave different siblings possible.
+priv fn Witness.found(mut a: Witness, t: Tree, q: Nest, p: [sic.index.FieldPlaces], span: Span) {
+    if a.waiting.is_empty() {
+        let d = (span.last - a.start).to_u64()
+        while a.ends.len() <= d / 64 { a.ends.push(0) }
+        a.ends[d / 64] |= 1u64 << (d & 63)
+        if a.any { a.stop = true }
+        return
+    }
+    let task = a.waiting.pop() catch { _ => return }
+    match task {
+        .Other { node, right } => {
+            if t.nodes[node] is .Near { within, ordered, .. } {
+                let reach = within + 1
+                let low = if ordered { span.last + 1 } else { std.num.max(a.start, span.first.saturating_sub(reach + q.width[right])) }
+                let high = std.num.min(a.last, span.last.saturating_add(reach + q.width[right]))
+                a.waiting.push(.Join { node, left: span })
+                if low <= high { a.try_node(t, q, p, right, low, high, false) }
+                a.waiting.truncate(a.waiting.len() - 1)
+            }
+        }
+        .Join { node, left } => {
+            if t.nodes[node] is .Near { within, ordered, .. } && left.joins(span, within, ordered, true) {
+                a.found(t, q, p, Span { first: std.num.min(left.first, span.first), last: std.num.max(left.last, span.last) })
+            }
+        }
+    }
+    a.waiting.push(task)
+}
+
+/// The first leaf of an anchored subtree has to start at the chosen place.
+/// In an unordered pair either child can supply it. The other child is
+/// tried while the places of the first are still occupied.
+priv fn Witness.try_node(mut a: Witness, t: Tree, q: Nest, p: [sic.index.FieldPlaces], n: u64, low: u32, high: u32, anchored: bool) {
+    if a.stopped() { return }
+    match t.nodes[n] {
+        .Near { left, right, ordered, .. } => {
+            a.waiting.push(.Other { node: n, right })
+            a.try_node(t, q, p, left, low, high, anchored)
+            a.waiting.truncate(a.waiting.len() - 1)
+            if anchored && !ordered && !a.stop {
+                a.waiting.push(.Other { node: n, right: left })
+                a.try_node(t, q, p, right, low, high, true)
+                a.waiting.truncate(a.waiting.len() - 1)
+            }
+        }
+        .Any { parts } => for part in parts {
+            a.try_node(t, q, p, part, low, high, anchored)
+            if a.stop { break }
+        }
+        .Words { set } | .Within { set, .. } => {
+            if t.nodes[n] is .Within { fields, .. } && !fields.contains(a.field) { return }
+            let here: [u32] = p[set].here
+            for at in here[before(here, low)..] {
+                if at > high || (anchored && at != low) || a.stopped() { break }
+                if a.used.contains(at) { continue }
+                a.used.push(at)
+                a.found(t, q, p, Span { first: at, last: at })
+                a.used.truncate(a.used.len() - 1)
+            }
+        }
+        .Phrase { parts, fields, last, .. } => {
+            if !fields.is_empty() && !fields.contains(a.field) { return }
+            if high - low < last { return }
+            let (first, offset) = parts[0]
+            let here: [u32] = p[first].here
+            for at in here[before(here, low + offset)..] {
+                let start = at - offset
+                if start > high - last || (anchored && start != low) || a.stopped() { break }
+                let size = a.used.len()
+                for (set, step) in parts {
+                    let pos = start + step
+                    let list: [u32] = p[set].here
+                    let i = before(list, pos)
+                    if i == list.len || list[i] != pos || a.used.contains(pos) { break }
+                    a.used.push(pos)
+                }
+                if a.used.len() == size + parts.len() { a.found(t, q, p, Span { first: start, last: start + last }) }
+                a.used.truncate(size)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn Witness.count(mut a: Witness, t: Tree, q: Nest, p: [sic.index.FieldPlaces], n: u64, field: u16, start: u32, end: u32) -> u64 {
+    a.field = field
+    a.stop = false
+    let count = 0u64
+    // The last column may have u32.MAX as its exclusive end.
+    // Ends, including the last word of a phrase, are occupied places.
+    let limit = start
+    for set in q.sets {
+        let here: [u32] = p[set].here
+        if !here.is_empty() { limit = std.num.max(limit, here[here.len - 1] + 1) }
+    }
+    for i in start..std.num.min(limit, end) {
+        a.start = i
+        a.last = std.num.min(limit - 1, i.saturating_add(q.width[n]))
+        a.ends.clear()
+        a.try_node(t, q, p, n, i, a.last, true)
+        for bits in a.ends { count += bits.popcount() }
+        if a.stop { break }
+    }
+    count
+}
+
+fn Work.nested(mut w: Work, t: Tree, x: Place, n: u64, rows: [u32], any: bool, mut counts: [u32]) {
+    let q = Nest { width: Vec.filled<u32>(t.nodes.len(), 0) }
+    let width = q.prepare(t, n)
+    let triple = t.triple(w, n)
+    let ends: Vec<Span> = []
+    let p = [sic.index.FieldPlaces.new() for _ in 0..w.sets.len()]
+    for set in q.sets { p[set] = w.sets[set].by_field() }
+    let a = Witness { any, until: w.until }
+    for i in 0..rows.len {
+        if i & 255 == 0 && expired(w.until) { return }
+        let row = rows[i]
+        let (next, count) = (std.u32.MAX, 0u64)
+        for set in q.sets { next = std.num.min(next, p[set].through(mut w.sets[set], x.part, row, 0, 0)) }
+        if triple is .Some(three) && (x.unmeasured || !three.linear || three.reach <= 8) && three.small(p) {
+            for set in q.sets { let _ = p[set].through(mut w.sets[set], x.part, row, 0, std.u32.MAX) }
+            let found = three.short(t, x, row, true, p[three.a].here, p[three.b].here, p[three.c].here, any, mut ends)
+            assert found.is_some()
+            counts[i] = match_frequency(found ?? 0)
+            continue
+        }
+        // A prefetch that needs fields to decide should ask for them.
+        if x.unmeasured { counts[i] = 1; continue }
+        while next != std.u32.MAX {
+            if expired(w.until) { return }
+            let (field, start, end) = x.part.field_at(row, next)
+            next = std.u32.MAX
+            for set in q.sets { next = std.num.min(next, p[set].through(mut w.sets[set], x.part, row, start, end)) }
+            if triple is .Some(three) && three.count(t, x, row, p, field, any, mut ends) is .Some(k) { count += k }
+            else if q.same && !q.sets.is_empty() && q.sets.all({ j => j == q.sets[0] || p[j].here == p[q.sets[0]].here }) &&
+                q.repeated(p[q.sets[0]].here, width, w.until) is .Some(k) { count += k }
+            else { count += a.count(t, q, p, n, field, start, end) }
+            if (any && count > 0) || count >= std.u32.MAX.to_u64() { break }
+        }
+        if expired(w.until) { return }
+        counts[i] = match_frequency(count)
+    }
+}
